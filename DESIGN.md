@@ -1,0 +1,249 @@
+# Bluadio 독립 서비스 설계
+
+[공통 원칙](AGENTS.md) · [구현 순서와 시험 기록](TASKS.md)
+
+설계 기준 · Linux / Raspberry Pi OS · Python asyncio · API v1
+
+사용자가 Home Assistant에서 스피커를 선택하면 해당 방의 Bluadio가 페어링하고 오디오를 전송한다. HA는 네트워크로 접근한다. Music Assistant, MQTT, ESPHome 및 HA 호스트의 Bluetooth 어댑터는 필요하지 않다. HA 화면과 엔티티 정책은 [통합 설계](../hass-bluadio/DESIGN.md)에 정의한다.
+
+## 출시 판단 기준
+
+재생 안정성, 정확한 출력 선택과 장애 복구를 우선한다. 설치·제거 편의성도 첫 출시의 필수 조건이다. 지원 SBC에서 기본 설치·제거는 각각 한 명령으로 끝나야 한다. 정상 경로에 Docker, YAML 편집, 수동 서비스 등록이 없어야 한다. 사전 조건 실패 시 변경 없이 원인과 해결 방법을 표시한다. 설치 중단 후 재시도와 제거 후 재설치를 검증한다.
+
+## 첫 버전의 동작
+
+1. 오디오 세션 사용자로 서비스를 시작한다. 최초 실행에서 bridge_id(UUID)와 인증 정보를 별도로 생성하고 재시작 후에도 유지한다. 설치기가 등록용 일회용 코드를 표시한다.
+2. HA 등록 후 자동 검색 주기가 도래하거나 사용자가 즉시 검색을 요청하면 BlueZ에서 지정 어댑터의 Classic(BR/EDR) 검색을 최대 30초 수행한다. 스캔은 어댑터별로 공유하고 마지막 요청이 끝나면 소유한 검색 세션을 해제한다. 이름이 같으면 주소 끝자리로 구분한다. A2DP Sink 지원 미확인 후보는 표시를 구분하고 서비스 탐색 후 최종 판정한다.
+3. HA에서 사용자가 명시적으로 승인한 후보와 경로에 한해 pair 임대를 확인한 뒤 페어링한다. 제한 시간 동안 해당 장치에만 BlueZ Agent 요청을 허용한다. 첫 버전은 Just Works 방식만 지원한다. PIN 입력 등 미지원 요청은 거부하고 이유를 반환한다.
+4. 기존 bond는 재사용한다. A2DP Sink 확인과 등록 저장이 끝나면 speaker.added를 발행한다. 연결 실패와 등록 실패를 구별한다. 이번 작업이 만든 미완료 bond만 정리한다. 다른 앱이 등록한 장치를 자동 삭제하지 않는다.
+5. 재생 시 연결하고 WirePlumber가 만든 해당 스피커의 A2DP 출력 노드를 기다린다. MPV에 대상 출력을 지정한 뒤 URL을 연다. 대상이 없으면 재생을 실패시키며 기본 출력으로 우회하지 않는다. 실행 중 노드 소멸 시에도 자동 이동을 차단한다.
+6. 연결 해제는 등록을 유지한다. 등록 삭제는 확인 후 재생 및 재시도를 취소하고 Bluadio 등록을 지운다. OS 페어링 해제는 별도 명시적 선택으로만 수행한다.
+
+## 구성과 상태
+
+| 책임 | 동작 |
+|---|---|
+| API | aiohttp 비동기 HTTP와 WebSocket, 인증, 요청 검증, 작업 취소 |
+| Bluetooth | dbus-fast로 BlueZ Adapter1, Device1, Agent1 신호 구독. 서비스 재시작 시 객체 재탐색 |
+| 저장소 | 로컬 SQLite에 bridge_id, speaker_id(UUID), device_key와 선택한 adapter_id를 저장. device_key와 speaker_id 각각에 유일성 제약. OS에 Bluetooth 키 관리 위임 |
+| 재생 | 스피커별 MPV 프로세스와 전용 JSON IPC 소켓. 기본 설정·영상·외부 스크립트 비활성화. 사용자 전용 런타임 디렉터리 사용 |
+| 상태 | 연결과 재생을 별개로 관리. MPV file-loaded, pause, volume, mute, end-file 및 프로세스 종료를 관찰해 실제 상태 전달 |
+
+스피커 여러 대를 등록할 수 있다. 첫 버전은 어댑터당 활성 재생 한 대로 제한한다. 일시정지 중에도 점유한다. 같은 어댑터의 용량을 초과하는 재생 요청은 busy로 거절한다. 서로 다른 어댑터는 각각 독립 재생할 수 있도록 설계한다. 같은 어댑터의 다중 출력은 아래 검증을 통과한 조합에서만 선택적으로 허용한다. 그룹 간 정밀 동기화와 안내 후 복원은 후속 범위다.
+
+스피커별 명령을 직렬화한다. 새 재생과 정지는 진행 중인 연결을 취소할 수 있다. 동일 임대에서 곡을 바꿀 때는 command_seq로 이전 곡의 이벤트를 무시한다. 임대 세대는 HA만 부여한다. 연결 대기는 재시도 포함 최대 20초다. 재생 도중 연결이 끊기면 출력을 중단하고 오류를 전달한다. 복구 후 오래된 알림을 다시 재생하지 않는다. 서비스 재시작 시 등록과 복구 기록을 읽고 재생은 재개하지 않는다.
+
+## 스피커별 관리
+
+- 등록할 때 또는 나중에 한글과 공백을 포함한 표시 이름을 지정할 수 있다. 앞뒤 공백을 제거하고 빈 입력은 기본 이름으로 복원한다. device_name은 Bluetooth 원래 이름, display_name은 HA가 관리하는 별칭의 로컬 사본, name은 별칭을 우선한 표시값이다. OS 장치명은 변경하지 않는다.
+- GET /v1/state는 연결되지 않은 등록 기기도 반환한다. 별칭은 재부팅과 어댑터 변경 후에도 유지한다. 이름 중복을 허용하고 모든 수정과 제거는 speaker_id로 처리한다. 이름 변경 시 speaker.updated를 발행하고 재생과 연결은 유지한다.
+- 삭제는 스피커 전원이 꺼져 있어도 가능하다. 대상의 대기 작업·재연결·재생만 종료하고 해당 등록과 별칭을 제거한다. 저장 성공 후 speaker.removed를 발행한다. 지연 도착한 이벤트가 삭제된 등록을 되살리지 않도록 한다. 다른 스피커의 출력이나 공유 어댑터를 초기화하지 않는다.
+- 선택한 OS 페어링 해제가 실패하면 등록 삭제 결과와 별도로 원인과 조치 방법을 반환한다. 남은 OS bond만으로 자동 재등록하지 않는다. 재등록은 사용자가 다시 추가한 경우에만 수행한다.
+
+## 스피커 자동 발견과 승인 경계
+
+- 프록시 등록과 인증된 HA 이벤트 구독이 완료되면 자동 검색을 기본 활성화한다. 첫 유휴 시점에 검색하고 이후 유휴 어댑터별로 5분마다 약 10초간 Classic 검색을 수행한다. 여러 프록시의 시작 시각은 분산한다. 수치는 실기기 시험 후 조정한다. HA 연결이 끊기거나 사용자가 끄면 예약 검색을 중지한다.
+- 페어링·연결·버퍼링·재생·일시정지·정리 중인 어댑터는 건너뛴다. 재생 요청이 오면 서비스의 검색 세션을 먼저 양보한다. 다른 앱의 검색은 종료하지 않는다. 즉시 검색은 자동 검색을 끈 상태에서도 가능하며 점유 중인 어댑터는 busy로 안내한다.
+- Classic 검색에서 A2DP Sink 또는 오디오 출력 기기로 추정할 근거가 있는 장치만 자동 제안한다. 지원 여부가 불확실하면 미확인으로 표시한다. 캐시된 과거 bond만으로 발견을 발행하지 않는다. 사용자 승인 전에는 서비스 탐색을 위한 연결, Pair, Connect, 신뢰 설정 변경, 등록 저장, 출력 시작을 하지 않는다.
+- PUT /v1/discovery에 enabled를 전달해 프록시별 설정을 저장한다. GET /v1/state와 WebSocket snapshot에 discovery_enabled 및 유효한 candidates를 포함한다. discovery.updated는 scan_id, candidate_id, device_key, adapter_id, name, address_suffix, capability, expires_in_s와 선택적 rssi를 전달한다. 수동 검색도 같은 후보 형식을 쓴다.
+- 마지막 실제 관측 후 10분간 후보를 유지한다. 만료·취소·어댑터 제거 시 discovery.expired로 해당 scan_id와 candidate_id만 철회한다. 자동 검색 해제 시 자동 후보도 철회한다. 검색 종료 자체는 후보 만료가 아니다. 재시작 후 이전 후보는 무효다.
+- 승인 후 POST /v1/pairings에서 후보 유효 기간, device_key와 임대 경로를 대조한다. 만료 또는 불일치 시 409로 거부하고 새 검색과 승인을 요구한다. 자동 검색 작업은 임대를 요청하거나 등록 API를 호출할 수 없다.
+
+검증 시 자동·수동 검색 동시 실행, 점유 중 검색 차단, 검색 중 재생 우선, 후보 만료와 승인 경합, HA 단절을 재현한다. 승인 전 BlueZ Pair·Connect와 MPV 실행 횟수는 각각 0이어야 한다.
+
+## 프록시 모드와 단일 실행 보장
+
+프록시 한 대부터 동일한 규칙을 적용한다. 독립 SBC와 HA 앱은 각각 bridge_id를 가진 실행 노드다. 한 HA 관리자가 등록과 세션의 유일한 결정권자다. 최초 등록 시 controller_id를 고정하고 다른 관리자 등록은 거부한다. 관리자 교체는 기존 권한 폐기와 출력 종료를 확인한 뒤 명시적으로 수행한다. 분리된 HA 인스턴스나 타사 앱의 직접 재생은 보장 범위 밖이다.
+
+### 기기와 경로
+
+모든 프록시는 같은 HA가 등록 시 전달한 전용 비밀키로 정규화한 Bluetooth Classic 원격 주소 6바이트의 HMAC-SHA256을 계산해 device_key로 반환한다. 키는 관리자 단위로 영속 보관하고 검색 응답은 인증된 연결로만 보낸다. 원격 주소를 확인할 수 없으면 등록하지 않는다. 이름·RSSI·검색 임시 ID는 동일성 판정에 사용하지 않는다.
+
+HA가 device_key마다 발급한 speaker_id(UUID)는 모든 경로에서 같다. route는 (bridge_id, adapter_id)다. 첫 버전은 프록시별 스피커당 한 어댑터를 선택한다. 다른 프록시에서 같은 기기를 추가하면 같은 ID에 로컬 페어링 경로만 추가한다. 불일치하는 ID 매핑은 409로 거부한다. speaker.added와 speaker.removed는 해당 경로 변경만 뜻한다.
+
+### 임대 API와 실행 순서
+
+| 요청 | 프록시의 처리 |
+|---|---|
+| POST /v1/leases | controller_id, device_key, speaker_id, bridge_id, adapter_id, generation, lease_id, request_id, purpose(pair 또는 playback)를 확인한다. 지정 경로의 용량과 기기 잠금을 원자적으로 확보하고 201과 active, ttl_s를 반환한다. 기존 활성 임대는 더 높은 세대로도 선점할 수 없다. |
+| GET /v1/leases/{lease_id} | 현재 상태와 generation, 잔여 시간, 종료 확인 여부를 반환한다. 미확인은 종료로 해석하지 않는다. |
+| PUT /v1/leases/{lease_id} | 동일 소유자·세대의 활성 임대만 갱신한다. 만료된 임대는 되살리지 않는다. |
+| DELETE /v1/leases/{lease_id} | 인증된 요청의 device_key와 generation 쿼리를 임대와 대조한다. 생성 기록이 없을 때도 취소를 기록한다. 해당 세대를 영구 차단하고 대기·실행 작업을 종료한다. 정리 중에는 202, 출력과 연결 종료를 확인해야 released를 반환한다. 생성보다 취소가 먼저 도착해도 해당 세대를 차단한다. |
+
+- 임대 ID는 HA가 전송 전에 생성한다. 프록시는 기기별 최고 generation과 종료 기록을 영속 저장한다. 승인 거절도 해당 임대 ID의 최종 결과로 기록해 지연된 동일 생성 요청이 나중에 승인되지 않게 한다. 같은 세대의 다른 임대, 낮은 세대, 다른 프록시용 요청을 거부한다. 세대 비교는 노드 내부 방어이며 노드 간 배타성은 HA의 단일 소유권 기록과 종료 확인으로 확보한다.
+- 페어링과 모든 재생 명령에 lease_id, generation, request_id가 필요하다. pair는 선택한 후보만 허용한다. playback은 등록된 경로만 허용한다. 실행 직전과 비동기 연결 완료 후 다시 검증한다. 검색·부팅·재접속·OS 연결 신호만으로 Connect 또는 MPV 재생을 시작하지 않는다. 비소유 경로의 수동 유입 연결은 출력에 사용하지 않는다.
+- 요청 실행 전에 (speaker_id, generation, request_id)와 요청 내용의 지문을 저장한다. 재전송은 기존 작업 또는 결과를 반환하고 내용 변경은 409로 거절한다. 재시작 후 실행 여부가 불명확하면 재실행 없이 unknown을 반환한다. 닫힌 세대의 상세 기록을 정리해도 최고 세대는 보존한다.
+- 기본 임대는 15초, 갱신은 승인 직후부터 5초 간격이다. pair 작업, 연결 대기, 버퍼링, 재생과 일시정지 모두 포함한다. 로컬 단조 시계로 만료를 검사한다. 만료·취소·재시작 시 갱신을 차단하고 연결 시도, Agent, MPV와 해당 A2DP 링크를 정리한다. 자식 프로세스가 서비스 종료 후 남지 않도록 감시한다. 미확인 상태는 draining으로 유지한다. 평상시 정지와 자연 종료 후에도 임대를 반환한다.
+- 경로 삭제는 임대 종료 후 수행한다. 삭제와 재등록 사이의 지연 요청은 route_id를 검사해 거부한다. 기기와 어댑터 단위로 잠그며 다른 스피커 출력은 유지한다.
+
+## API v1 계약
+
+이 문서의 발견·인증·임대·관리·API 절이 두 프로젝트의 통신 규격 원본이다. 기본 주소는 https://호스트:8787 이며 인증서 검증과 Bearer 토큰을 사용한다. 기본 설치는 아래 등록 절차에서 인증서를 확인해 고정한다. 별도 CA를 쓰는 구성도 허용한다. mDNS는 _bluadio._tcp.local. 에 bridge_id와 api_major만 광고한다. 발견만으로 인증하지 않는다.
+
+| 메서드와 경로 | 결과 |
+|---|---|
+| DELETE /v1/session | 해당 토큰의 신규 요청과 갱신을 차단하고 소유 작업을 정리한 뒤 토큰 폐기 |
+| GET /v1/state | bridge_id, api_major, service_version, deployment, capabilities, epoch, seq, adapters, speakers, discovery_enabled, candidates, leases, maintenance를 포함한 전체 상태 |
+| POST /v1/scans | adapter_id 선택 가능, 생략 시 사용 가능한 전체 검색. scan_id 반환 |
+| GET /v1/scans/{scan_id} | 진행 상태와 discovery.updated 형식의 후보 목록 |
+| DELETE /v1/scans/{scan_id} | 검색 취소 |
+| POST /v1/pairings | scan_id, candidate_id, device_key, speaker_id, lease_id, generation, request_id, name_revision과 선택 항목 display_name을 받아 202와 job_id 반환 |
+| GET /v1/pairings/{job_id} | pending, cancelled, succeeded와 speaker_id 및 route_id 또는 failed와 오류 코드 |
+| DELETE /v1/pairings/{job_id} | 완료 전 취소. 완료와 경합하면 최종 상태 반환 |
+| POST /v1/speakers/{speaker_id}/commands | lease_id, generation, request_id, command_seq, command, args를 받아 202 반환. 결과는 이벤트로 전달 |
+| PATCH /v1/speakers/{speaker_id} | If-Match로 route_id를 확인하고 name_revision과 display_name 저장. null은 원래 이름으로 복원. 갱신된 상태 반환 |
+| DELETE /v1/speakers/{speaker_id} | If-Match로 route_id를 확인 후 경로 제거. unpair=true일 때 Bluadio가 만든 bond만 해제 시도 |
+| GET /v1/events | WebSocket 연결 후 첫 메시지는 전체 snapshot, 이후 변경 이벤트 |
+
+명령은 switch_to(expected_active_id), connect, disconnect, play_url(url), pause, resume, stop, volume_set(volume 0~1), mute_set(muted)이다. play_url은 기존 트랙을 교체한다. 명령은 위 영속 중복 방지 규칙을 따른다. 202는 접수만 뜻한다.
+
+스피커 상태 필드는 bond_state(paired/missing/unknown), device_key, speaker_id, route_id, adapter_id, name_revision, name, display_name, device_name, connection(disconnected/connecting/connected), playback(idle/buffering/playing/paused), volume, muted, error_code와 활성 작업의 lease_id, generation, command_seq(없으면 null)다. 이벤트는 epoch, seq, type, data를 담는다. speaker.added와 speaker.updated는 전체 스피커 상태, speaker.removed는 speaker_id와 route_id, command.finished는 request_id, speaker_id, lease_id, generation, command_seq, error_code(성공 시 null)를 전달한다. 재시작마다 epoch를 바꾸고 이벤트별 seq를 증가시킨다. 간격이 생기면 재구독하여 snapshot으로 교체한다.
+
+401은 인증 실패, 404는 대상 없음, 409는 busy 또는 만료된 후보, 422는 잘못된 인자다. 비동기 오류는 pairing_rejected, unsupported_profile, timeout, sink_missing, playback_failed, disconnected 등으로 구분한다.
+
+### 요청 결과와 순서
+
+- 요청과 응답은 UTF-8 JSON이다. 오류는 error_code, retryable, request_id(있는 경우)를 반환한다. 403은 권한 부족, 412는 경로 불일치다. 재시도 가능 표시는 새 재생을 허가하지 않는다.
+- request_id는 작업별 UUID다. 임대 생성, 페어링, 재생은 서로 다른 ID를 쓰며 같은 작업의 전송 재시도만 같은 ID를 쓴다. 중복 조회를 순번 검사보다 먼저 수행한다. GET /v1/requests/{request_id}는 동일 관리자에게 kind, status(pending/succeeded/failed/cancelled/unknown), job_id 또는 lease_id, error_code를 반환한다. 서명 URL은 포함하지 않는다. 실행 증거가 없는 404/unknown은 미실행 증거가 아니다.
+- 같은 임대의 command_seq는 1부터 증가한다. 마지막 수락값 이하인 새 요청은 거부한다. stop이 먼저 도착하면 늦게 온 재생은 실행하지 않는다. 긴 연결 작업과 별도로 취소·갱신을 처리한다. stop, disconnect, switch_to, 자연 종료 및 최종 실패 시 draining으로 전환하고 해제 결과를 보관한다. command.finished는 명령 처리 결과이며 임대 해제 증거가 아니다.
+- lease.updated는 device_key, speaker_id, lease_id, generation, purpose, adapter_id, status(active/draining/released), ttl_s를 보낸다. snapshot의 leases는 미종료 임대 목록이다. 종료는 GET 또는 DELETE 응답의 released로 확정한다. 생성 응답을 잃었을 때도 같은 ID로 취소할 수 있다. 생성 전 취소 시 해당 기기·세대·임대 ID에 종료 기록을 남긴다. 이전 세대의 취소는 최신 소유자에게 영향을 주지 않는다.
+- 최초 snapshot은 GET /v1/state와 같은 구조이며 seq 시점까지의 상태를 담는다. 이후 변경을 유실 없이 이어 보낸다. 같은 epoch에서 중복 seq는 무시한다. 이벤트 누락 시 요청 결과와 임대 상태도 다시 조회한다.
+
+### 등록과 변경의 복구
+
+- pair 성공 시마다 해당 경로에 새 route_id(UUID)를 부여한다. 같은 요청의 재전송은 기존 결과를 반환한다. 한 프록시에서 어댑터를 바꿀 때는 기존 route_id를 If-Match에 넣고 새 페어링 성공 후 원자적으로 교체한다. 실패하면 기존 경로를 유지한다. playback 임대 생성에는 현재 route_id가 필요하다.
+- 등록 직후 name_revision은 HA가 보낸 초기값을 쓴다. HA가 부여한 더 최신 값만 적용하고 같은 버전의 같은 내용은 성공으로 응답한다. 삭제된 route_id의 반복 삭제는 저장한 결과를 돌려준다. 이전 ID로 새 경로를 수정·삭제할 수 없다. OS bond 해제 결과는 unpair_status로 분리한다.
+- 페어링의 취소·시간 초과·임대 종료가 저장과 경합하면 저장 전에는 미완료 작업을 취소하고 저장 후에는 성공 결과를 보존한다. HA가 취소를 선택한 신규 경로는 해당 route_id만 보상 삭제한다. 어댑터 교체가 이미 확정된 경우 새 경로를 유지하고 결과를 알린다.
+
+## 운영과 검증
+
+- systemd 사용자 서비스로 운영한다. PipeWire와 WirePlumber는 같은 사용자 세션, BlueZ는 시스템 버스를 사용한다. 헤드리스 부팅과 세션 권한을 확인한다.
+- 토큰은 접근 권한을 제한한 파일에 보관한다. HA 미디어 주소와 관리자가 허용한 HTTP(S) 출처만 사용한다. 리디렉션과 재생목록 내부 요청에도 정책을 적용할 수 없으면 차단한다. 셸을 거치지 않고 서명 URL과 토큰을 로그·DB에 남기지 않는다.
+- 자동 테스트는 가짜 BlueZ/MPV로 취소·중복·순서 역전·프로세스 장애를 재현하고 실제 MPV 무음 출력과 로컬 HTTP 음원으로 재생 종료까지 확인한다.
+- 실기기 합격 기준은 Pi 재부팅 뒤 등록 유지, 전원이 꺼진 스피커의 시간 초과, 연결 대기 중 정지, 동명 스피커 구별, 출력 분리와 연결 단절 시 다른 출력 무음이다.
+
+## SBC 설치와 제거
+
+Raspberry Pi OS Lite와 Debian 계열 ARM64 SBC를 우선 대상으로 한다. Wi-Fi 또는 유선 LAN으로 명령과 음원을 받고 내장 Bluetooth 또는 USB 동글로 A2DP를 송신한다. SBC에서 HA의 음원 URL에 직접 접근할 수 있어야 한다.
+
+- 원터치 설치는 단일 명령으로 OS·권한·BlueZ·오디오 세션을 점검하고 검증된 고정 버전과 격리 환경, 사용자 서비스를 구성한다. 기존 세션과 충돌하지 않게 하며 기존 무인 부팅 환경을 사용한다. 추가 설정이 필요한 경우 아래 정책을 따른다. 관리자 권한은 설치에 한정한다.
+- 설치기는 API 응답, mDNS 광고, 어댑터와 오디오 상태를 검사하고 주소·인증서 지문·일회용 코드를 표시한다. 어댑터가 없으면 동글 연결을 안내하며 대기한다. 재실행은 ID와 설정을 보존하고 중복 설치를 피한다. 실패 시 이번 변경만 되돌린다.
+- 단일 제거 명령으로 광고·프로세스·자동 시작·전용 프로그램과 인증을 정리한다. 기본 제거 시 전용 설정과 등록 DB도 정리하며 보존 옵션을 제공한다. 공유 패키지와 기존 OS bond는 유지한다.
+
+## 발견과 인증
+
+사용 가능한 LAN 인터페이스에 mDNS를 광고하고 주소 변경 시 갱신한다. HA에서 발견한 장치를 선택하거나 주소를 입력한다. 사용자가 설치 화면과 인증서 지문을 대조한 뒤 확인한 인증서로만 POST /v1/enroll에 코드를 보낸다. 이 경로는 최초 등록 및 로컬 코드로 승인한 재인증용으로 Bearer 인증에서 제외한다. 10분 만료, 시도 횟수 제한, 일회용 코드 폐기와 로컬 재발급을 지원한다. 요청은 code, controller_id, device_key_secret, media_origins를 담는다. 성공 시 bridge_id, api_major, token, scopes를 반환한다. 일반 제어와 업데이트 권한을 분리하고 업데이트 권한은 설치 장치에서 허용한 경우에만 부여한다. 지문 변경 시 자동 신뢰하지 않는다.
+
+### 미디어 전달과 복구
+
+- HA가 허용한 media_origins는 스킴·호스트·포트 단위로 비교한다. 변경은 인증된 관리자만 PUT /v1/media-origins로 수행한다. HA가 원본 URL을 발급하고 프록시가 직접 가져온다. 서비스 토큰을 미디어 서버로 전송하지 않는다. 출처를 검증하는 다운로드 계층을 거쳐 MPV에 오디오를 전달한다. 임의 파일·외부 프로토콜과 검증되지 않은 재생목록은 차단한다.
+- play_url의 args는 url, volume(0~1), muted를 포함한다. 첫 프레임 전에 목표 노드와 MPV 소프트웨어 볼륨을 적용하며 시스템 전체 볼륨을 바꾸지 않는다. 대상이 사라지면 출력 이동을 차단하고 sink_missing으로 종료한다. 노드 고정이 검증되지 않은 백엔드는 재생을 허용하지 않는다. MPV 자식 프로세스의 PipeWire 스트림에 node.dont-fallback=true, node.dont-reconnect=true, node.dont-move=true, node.follow-default-target=false를 적용하고 실제 링크를 대조한다. 전역 설정은 변경하지 않는다.
+- 정책 거부는 origin_denied, 음원 인증 만료는 media_unauthorized, 형식 오류는 unsupported_media, bond 유실은 bond_missing으로 구분한다. URL 인증 실패를 HA 제어 토큰 오류로 처리하지 않는다. 파일 종료·접속 중 정지·소스 오류 모두 동일한 임대 정리 절차를 거친다.
+- 로컬 revoke는 토큰과 진행 중인 등록 코드를 폐기하고 갱신을 차단한다. 발급했던 임대는 종료 확인 전까지 격리한다. 같은 관리자 재인증 시 기존 키와 등록을 대조한다. --keep-data 복원은 재인증과 기존 device_key 대조가 끝날 때까지 재생하지 않는다. 관리자 변경 시 기존 매핑을 다른 관리자의 키로 자동 덮어쓰지 않는다.
+- SBC 제거는 신규 임대를 막고 출력과 연결이 종료됐는지 확인한 다음 서비스와 파일을 정리한다. HA에 오프라인 경로가 남을 수 있으므로 정상 제거는 HA의 프록시 제거 후 SBC 제거 순서를 안내한다. HA에 접속할 수 없어도 로컬 제거가 가능해야 한다.
+
+## 내장 Bluetooth와 USB 동글
+
+- adapters는 adapter_id, name, transport(onboard/usb/unknown), available, capacity, active_speaker_ids를 제공한다. 컨트롤러 주소에 영속 ID를 매핑한다. hci 번호는 식별자로 쓰지 않는다. 변경 시 adapter.updated를 발행한다. BLE 전용은 제외 사유를 표시한다.
+- 여러 어댑터에서 발견한 동일 기기는 검색 방식과 무관하게 device_key로 묶고 경로별 candidate_id를 제공한다. 모든 프록시가 동일한 원격 주소에 HA가 부여한 동일 speaker_id를 사용한다. 경로 변경은 확인 후 재페어링하며 ID를 유지한다. 동글 제거 시 해당 출력만 중지하고 재삽입 시 등록을 복구한다.
+- 기본 capacity는 어댑터당 1이다. 내장에 A, 동글에 B를 연결하면 독립 MPV와 출력 노드에서 동시 재생하는 것이 목표다. 같은 음원도 시간 동기화는 보장하지 않는다.
+- 용량이 부족하면 A를 정지한 뒤 B를 선택한다. 기존 소유자의 임대로 보낸 switch_to 명령은 args.expected_active_id가 현재 점유자와 일치할 때만 기존 출력을 정지·해제한다. 새 대상 연결은 기존 임대 종료 확인 후 새 대상의 임대로만 허용한다. 경합 시 409를 반환한다. 이후 play_url로 재생한다.
+- 한 어댑터의 다중 출력은 기본 비활성이다. 두 A2DP 링크, 독립 볼륨과 라우팅, 장시간 재생, 2.4GHz Wi-Fi 부하와 한쪽 전원 차단을 실측한 조합에서만 capacity를 확대한다. 불안정하면 선택 재생으로 복귀한다.
+
+## 배포 경계와 향후 Home Assistant 앱
+
+동일한 Python 실행 파일과 API v1을 사용한다. 코어는 실행 환경에서 설정·데이터·소켓 경로와 BlueZ, 오디오 백엔드를 주입받는다. 설치기, systemd, Supervisor에 직접 의존하지 않는다.
+
+| 항목 | 독립 SBC | 향후 HA 앱(애드온) |
+|---|---|---|
+| 실행·제거 | 단일 명령과 systemd 사용자 서비스 | 앱 이미지와 Supervisor 수명주기, 포그라운드 실행 |
+| 영속 상태 | 전용 데이터 디렉터리 | 앱의 /data에 ID·설정·인증 저장, 복원 시 OS bond 별도 확인 |
+| 등록 | mDNS 또는 수동 주소, 설치 화면 | Supervisor discovery 지원 검토, 수동 주소 대체, 앱 설정 화면에서 코드 발급 |
+| 출력 | SBC의 BlueZ와 PipeWire | HA 호스트의 BlueZ 및 제공되는 오디오 경로에 접근하는 어댑터 구현 |
+
+앱은 HACS 통합과 별도 배포한다. 앱 안에서 호스트 패키지를 설치하거나 두 번째 bluetoothd를 시작하지 않는다. 최소 권한으로 시스템 D-Bus, 페어링 Agent, 내장 및 USB 어댑터 선택, A2DP 출력 지정, 기존 HA Bluetooth 작업과의 공존을 실측해야 한다. 호스트 기본 출력만 보이거나 독점 접근이 필요한 경우 해당 구성의 직접 송신 지원을 보류하고 외부 SBC 연결을 유지한다. HA 앱 설치 없이도 전체 SBC 기능이 동작해야 한다.
+
+인수 시험은 깨끗한 OS 설치·재설치·재부팅·제거, Wi-Fi/LAN 전환, 내장 단독·동글 단독·병용, 앱 재시작과 외부 SBC 동시 등록을 포함한다.
+
+
+## 기본 설치의 변경 범위
+
+Docker 없이 사용자 권한으로 운영한다. 아래는 설치기 인터페이스 계약이다.
+
+| 작업 | 계약 |
+|---|---|
+| install | 배포용 설치 파일을 한 번 실행한다. 사전 검사 결과와 변경 경로를 표시한다. 전용 런타임과 Python 의존성, MPV를 검증된 사용자 전용 번들로 배포한다. 지원되지 않는 OS/ABI는 변경 전에 중단한다. |
+| uninstall | 설치된 bluadio uninstall 한 번으로 서비스 중지·비활성화, 소유한 유닛과 전용 파일·토큰·기본 데이터 제거를 수행한다. --keep-data는 인증 비밀을 제외한 설정과 등록 정보를 남긴다. |
+| doctor | 변경 없이 권한·세션·오디오·네트워크·자동 시작 조건을 확인한다. |
+
+- 기본 쓰기 범위는 사용자 XDG 데이터·설정·상태·캐시·런타임 경로의 bluadio 하위, 사용자 systemd의 bluadio.service와 활성화 링크, 사용자 bin의 전용 실행 링크다. 기존 파일과 충돌하면 덮어쓰지 않는다. 설치 내역으로 소유권을 확인하고 무관한 파일과 사용자가 수정한 파일은 보존한다.
+- 전역 pip, apt 변경, Docker 설치, 방화벽·그룹·기본 오디오 출력·BlueZ 설정 수정과 공유 데몬 재시작을 하지 않는다. BlueZ, PipeWire, WirePlumber, Bluetooth 오디오 플러그인 또는 권한이 없으면 필요한 항목을 안내하고 중단한다. 최소 OS용 의존성 설치는 별도 선택 절차로 분리한다.
+- 사용자 서비스의 무인 부팅에 linger가 필요하면 기존 값을 확인하고 별도 동의가 있을 때만 변경한다. 다른 사용자 서비스에도 영향을 주므로 제거 시 원복 가능 여부를 확인하고 공유 중이면 유지 사유를 알린다.
+- 실제 페어링은 OS에 기록된다. 명시적 해제를 선택한 경우에만 서비스가 새로 만든 bond를 해제한다. 제거 결과에 남은 기록과 수동 설치한 패키지를 구분해 표시한다.
+- 검증 시 설치 전후와 제거 후의 패키지, 활성 서비스, 기본 출력, 기존 페어링 및 사용자 파일 목록을 비교한다. 중간 실패와 두 번째 제거도 시험한다.
+
+## 관리 화면과 업데이트
+
+첫 버전은 상주 백그라운드 서비스와 인증된 API로 운영한다. 별도 웹 관리 페이지나 관리자 포트를 열지 않는다. 여러 프록시를 한곳에서 관리하고, 이중 등록이나 임대 우회를 막기 위해 사용자 조작은 HA에 모은다. HA 없이 초기 연결과 장애 복구가 가능하도록 설치 완료 화면과 로컬 명령을 제공한다. 독립 웹 UI는 HA 없는 운영 수요가 생길 때 재검토한다.
+
+bluadio status는 버전·주소·연결 상태, bluadio enroll은 지문과 새 등록 코드, bluadio revoke는 로컬 권한 폐기, bluadio doctor는 진단, bluadio update는 업데이트, bluadio rollback은 이전 정상 버전 복구를 담당한다. 로컬 명령도 직접 재생과 강제 임대 탈취를 허용하지 않는다.
+
+| 관리 API | 계약 |
+|---|---|
+| GET /v1/update | installed_version, deployment, latest_version, supported_api_majors(대상 버전 기준), release_url, request_id, status(idle/pending/installing/succeeded/rolled_back/failed), error_code |
+| POST /v1/update | 독립 설치에서 관리 권한과 self_update 기능이 있을 때만 version, request_id로 작업을 접수하고 202와 request_id를 반환한다. 요청자가 URL·명령·파일 경로를 지정할 수 없다. |
+
+1. 기본은 새 버전 알림 후 사용자 선택 설치다. HA와 CLI는 동일한 사용자 권한 업데이트 도구를 호출한다. 고정된 공식 배포처의 서명된 릴리스 목록과 파일 해시, CPU·OS·API·저장 공간을 검사한다. 검증 실패 시 현 버전을 유지한다.
+2. 업데이트 잠금과 임대 발급을 같은 임계 구역에서 처리한다. 페어링·재생·일시정지·정리 중이면 busy를 반환하고 중단하지 않는다. 유지보수 중 새 임대는 거부한다. HA는 한 번에 한 프록시씩 처리한다.
+3. 별도 사용자 프로세스가 새 버전을 다른 디렉터리에 준비한다. 설정과 DB를 백업하고 실행 경로를 원자적으로 전환한 뒤 재시작한다. 브리지 ID, 관리자 키, 인증서, 등록과 이름을 유지한다. API, DB, 관리자 인증 및 장치 조회 상태를 검사한다. 실패하면 이전 실행 파일과 호환 데이터를 복구한다. 세대 상한·종료 기록·중복 방지 기록은 되돌리지 않는다.
+4. 작업 ID와 결과를 재시작 너머로 보존한다. 동일 요청은 새 설치를 시작하지 않는다. 전원 차단 후에도 전환 기록으로 복구하고 불확실한 임대가 있으면 재생을 차단한다. 앱 배포판은 자체 업데이트를 끄고 Supervisor가 이미지를 관리한다.
+
+검증은 변조된 파일, 용량 부족, 동시 업데이트 및 임대 요청, 전환 중 전원 차단, 상태 검사 실패와 복구, 구버전 요청 재전송을 포함한다. 프록시 세 대에서 동일 기기 검색 시 등록 키가 같고 임대 없는 연결·재생 호출이 0회인지 계측한다.
+
+## GitHub 운영과 배포 설계
+
+[chirp의 서비스 릴리스](https://github.com/eigger/chirp/tree/8bee4f791cb1432439fe4084de0f9e5b8a6f1258/.github/workflows)에서 설치용 압축 파일과 체크섬 배포 방식을, [blesession의 Python CI](https://github.com/eigger/blesession/tree/f915916f0e8c90a831f8f00e8e73c248ade8ca95/.github/workflows)에서 린트·최소 의존성·빌드 검증 분리를 참고한다. 첫 배포 채널은 GitHub Releases다. PyPI와 컨테이너 레지스트리 공개는 별도 결정 사항이다.
+
+### 자동화와 산출물
+
+| 파일 | 실행 조건과 책임 |
+|---|---|
+| .github/workflows/ci.yml | PR, 실제 기본 브랜치 push, 수동, 주간 실행. Ruff 검사·포맷, mypy, pytest, 지원 Python 하한과 최신 지원 조합, 최소 의존성, pip check와 wheel 설치 시험 |
+| .github/workflows/audio.yml | PR·기본 브랜치·수동. 격리된 D-Bus, PipeWire와 가짜 출력에서 B05·B06 검증. 전용 장치 작업은 신뢰한 커밋만 수동 실행하며 공개 PR 코드를 직접 실행하지 않는다. |
+| .github/workflows/release.yml | 승인된 후보 SHA로 수동 실행. 태그와 패키지 버전 검증, 지원 아키텍처별 번들 생성·설치 시험, 보호된 서명 작업과 draft 첨부를 분리한다. 공개는 후보 검수 후 별도 단계다. |
+| .github/dependabot.yml | GitHub Actions와 Python 의존성을 주 단위로 확인한다. 런타임 변경은 실제 설치와 오디오 회귀 검사를 거친다. |
+
+버전 원본은 pyproject.toml이다. 태그 vX.Y.Z와 프로그램이 보고하는 service_version은 접두어 v를 제외하고 일치한다. 사용자 파일은 install.sh, bluadio-X.Y.Z-linux-arm64.tar.gz, SHA256SUMS, release.json 및 release.json.sig로 구성한다. 배포 대상은 검증된 OS·ABI 조합만 추가한다. 런타임·MPV 및 라이브러리의 재배포 조건, 소스 제공 의무와 고지를 검토해 번들에 반영한다. 허용되지 않는 파일은 배포하지 않는다.
+
+release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 크기·SHA-256을 기록한다. 설치기는 사전 신뢰된 공개키로 서명과 자산 해시를 검증한 후에만 압축을 푼다. 첫 설치기의 출처와 서명 검증 경로, 키 교체와 폐기 절차를 별도로 문서화한다. 같은 다운로드 위치의 체크섬만으로 출처를 신뢰하지 않는다. 서명 키는 빌드 job과 번들에 포함하지 않는다.
+
+### README와 운영 자료
+
+README.md(영문)와 README.ko.md(한국어)의 순서와 기능 범위를 일치시킨다. 첫 화면에는 한 줄 소개, 언어 전환, 실제 Release·CI·License 배지, 신호 흐름, 지원 OS와 첫 실행을 둔다. 이어서 단일 명령 설치·제거, 사전 진단, HA 등록과 HACS 상대 링크, 재인증, 업데이트·롤백, OS 변경 범위, 문제 해결을 제공한다. 실측한 기기와 미검증 조합을 분리하고 미발행 PyPI·Docker 배지를 표시하지 않는다.
+
+CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비공개 신고와 지원 버전, CHANGELOG.md는 사용자 변경과 마이그레이션을 설명한다. LICENSE와 제3자 고지, GitHub 소개·topics, 이슈 및 PR 양식도 배포 구성에 포함한다.
+
+### 변경 관리와 배포 원칙
+
+실제 GitHub 원격, 기본 브랜치, 공개 범위, 라이선스와 권한은 저장소 정보와 소유자의 결정으로 확정한다. 프로젝트별 버전은 독립적인 SemVer를 사용한다. 프로토콜과 호환되는 기능은 minor, 수정은 patch, 호환성을 깨는 변경은 major로 구분한다. 프로토콜 주 버전과 프로그램 버전을 별도로 기록한다.
+
+- 기능별 브랜치와 PR에 사용자 영향, 연결된 이슈, 상대 저장소의 호환 커밋, 테스트 결과와 복구 방법을 남긴다. 기본 브랜치에 필요한 검사를 지정하고 실제 상태 검사 이름으로 확인한다. 의존성·표준 갱신은 기능 PR과 분리한다.
+- 검증은 읽기 전용이고 외부 PR에 서명 키와 배포 토큰을 제공하지 않는다. checkout 자격 증명은 남기지 않는다. 외부 액션은 검토한 전체 SHA로 고정하고 버전을 주석에 기록한다. 쓰기 권한은 해당 업데이트·릴리스 작업에만 준다. 검증에 시간 제한과 중복 실행 취소를 적용하되 배포 중인 작업을 자동 취소하지 않는다.
+- 버그 신고 양식은 두 제품 버전, API 주 버전, OS·어댑터, 재현 순서, 기대·실제 결과, 가린 진단 정보를 받는다. 보안 신고는 비공개 경로를 안내한다. 기기 주소, 지문, 토큰, 등록 코드와 서명 URL을 이슈나 CI 로그에 올리지 않는다.
+- 릴리스 기록에는 양쪽 태그와 전체 SHA, 지원 API 범위, 시험 환경, 산출물 해시, 알려진 제한, 이전 버전 복귀 방법을 남긴다. 실패한 검사는 공개 성공으로 표시하지 않는다. 공개한 태그는 이동하거나 재사용하지 않는다.
+- 첫 공동 출시는 양쪽 후보의 설치·연동 확인 후 독립 서비스를 먼저 공개하고 HACS 통합을 이어서 공개한다. 이후 API 전환은 구·신 API를 동시에 읽는 통합을 먼저 보급한 뒤 서비스와 구버전 지원 종료를 차례로 진행한다. 사용자 공지는 두 배포 경로의 실제 설치를 확인한 뒤에 한다.
+
+## 두 프로젝트 공동 인수 시험
+
+서비스의 API v1 계약을 기준으로 두 저장소에서 동일한 입력과 기대 결과를 시험한다. 아래는 구현 전 검증 계획이다. 가짜 전송 계층만 통과한 항목은 실기기 결과와 분리한다.
+
+| ID | 시나리오 | 통과 조건 |
+|---|---|---|
+| B01 | 같은 기기를 세 프록시가 발견하고 두 화면에서 승인 | 제안·첫 등록·엔티티 각 하나, 승인 전 연결 0회 |
+| B02 | 페어링 또는 연결이 15초를 넘고 갱신 응답 유실 | 갱신 성공 시 작업 유지, 만료 시 정리, 미확인 전환 0회 |
+| B03 | 생성 전 취소, 명령 응답 유실, 재부팅, 늦은 재생 명령 | 정지한 곡이 살아나지 않고 요청당 MPV 실행 최대 1회 |
+| B04 | 동명 기기, 오프라인 이름 변경, 삭제·재등록 뒤 과거 삭제 도착 | 새 경로·최신 이름·다른 스피커 재생 유지 |
+| B05 | 내장과 USB 동시 출력 중 한 동글 제거 | 무관한 출력 유지, 기본 출력 유출 0회, 같은 기기의 중복 출력 0회 |
+| B06 | 미디어 출처 거부, 짧은 TTS, 종료 직후 두 번째 요청 | 잘못된 재인증과 중복 알림 없음, 종료 후 점유 해제 |
+| B07 | 업데이트 실패와 롤백, 제거·재설치 | 자격 증명 재검증, 구세대 명령 차단, 시스템 설정과 기존 bond 보존 |
+| B08 | 프록시 오프라인·분실, HA 재로드와 토큰 폐기 | 임의 인계 없음, 다른 프록시 사용 가능, 격리된 장치의 무단 복귀 차단 |
