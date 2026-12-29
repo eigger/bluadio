@@ -82,7 +82,13 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 - 서비스 2ce2c46 + hass-bluadio 4b50698 api.py. 서비스 CLI가 PATH에 있는 상태에서 각 HA 환경의 python -B tools/ha_smoke.py ../hass-bluadio/custom_components/bluadio/api.py 실행. HA 2026.6.4, 2026.10.4, 2026.12.4 모두 HTTPS 등록, REST와 WS snapshot, discovery.settings, 재시작 후 지문·토큰 유지, 로컬 폐기 후 401 통과. 실제 클라이언트 전송 계층만 사용했다. 전체 HA 설정 흐름과 B01~B08은 미실행.
 - H2 참고 변경. 7fb793f fixture에서 예시 hci0를 adapter-demo로 바꾸고 설계의 어댑터 필드를 보충했다. 메서드와 경로는 동일하다. 현재 HA는 최초 지문과 코드 모두 입력한다. 사용자 요청에 따라 HA가 등록 전 인증서 지문을 자동 표시하고 사용자가 대조·확인 후 코드만 입력하도록 상대 프로젝트에 반영 필요. 확인 전 코드를 전송하지 않는다.
 - 개발 실행은 uv sync --locked 후 uv run bluadio serve, 별도 터미널에서 uv run bluadio enroll 또는 status, doctor, revoke. 기본 127.0.0.1:8787, LAN 시험 시 --host에 해당 IPv4를 지정한다. 등록값을 로그에 남기지 않는다. 인증서는 최초 자동 생성·보존까지 구현했다. 인증서 교체 절차와 장기 갱신 정책은 미확정이다.
-- 다음 작업은 설치 사전 검사와 사용자 systemd 유닛 및 변경 내역에 기반한 제거·복원이다. 설치용 서명 번들과 실제 무인 부팅은 미검증이다.
+
+### S2 사용자 설치와 자동 시작 시험
+
+- [x] 1ab31be → 6b1d28c → 530e470에서 Linux 단일 실행 파일, install/preflight/uninstall, 사용자 systemd 유닛과 default.target.wants, 시작 실패 시 이번 설치 철회, 등록 정보 제외 보존, 일반 사용자 재설치와 반복 제거 시험을 구현했다. [시험 안내](INSTALL.ko.md)
+- Codex 구현, 별도 Codex 검토자 review가 파일 변경 범위와 중단 복구를 정적 독립 검토했다. 유닛 파일 유실 시에도 실제 systemd FragmentPath와 상태를 확인하도록 수정하고 상위 디렉터리 쓰기 권한과 소유자를 검사했다. 표식 기록 중 중단 문제는 표식 포함 디렉터리의 원자적 게시로 수정했다. 세 지적 모두 변경분 재검토 완료.
+- WSL2 Ubuntu 26.04 x86_64 Python 3.14.4, 530e470에서 ruff check ., ruff format --check ., mypy src, pytest -q 46 passed. sh tools/build-linux.sh 후 python tools/install_smoke.py dist/bluadio 통과. systemd-analyze --user verify와 systemd-run --user 임시 유닛으로 실제 실행 파일과 HTTPS 401 응답, 인증서 대조, 재시작 지문 유지, --keep-data 후 지문 교체, 기본 제거와 반복 제거 확인. 첫 수동 시험은 PrivateTmp로 /tmp 소켓이 격리돼 실패했다. 사용자 런타임 경로로 변경해 재검증했다.
+- 호스트 사전 검사에서 BlueZ, PipeWire, WirePlumber, Bluetooth 오디오 플러그인이 확인되지 않아 실제 상시 설치를 하지 않았다. 시험 전후 Linger=no. 자동 시작 링크와 권한 분기, 실패·중단은 격리 시험이며 실제 로그인 전 부팅과 LAN 광고, ARM64/MPV 번들, 서명된 버전 전환·이전 버전 복원은 미검증이다. S2 상위 체크 유지. 이번 변경은 API 계약에 영향이 없으며 HA 공동 인수 시험은 별도다.
 
 ## S3. 검색·등록과 단일 실행
 
