@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -7,7 +8,18 @@ from typing import Protocol
 from uuid import uuid4
 
 
+@dataclass(frozen=True, repr=False)
+class Session:
+    controller: str
+    secret: bytes
+    token_hash: str
+    origins: list[str]
+
+
 class Store(Protocol):
+    def session(self) -> Session | None: ...
+    def save(self, session: Session) -> None: ...
+    def discovery(self, enabled: bool | None = None) -> bool: ...
     def identity(self) -> str: ...
 
 
@@ -40,7 +52,7 @@ class Database:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 1:
+                if version > 2:
                     raise RuntimeError(
                         "Newer database schema. Restore the matching service version."
                     )
@@ -49,7 +61,15 @@ class Database:
                         "CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), bridge_id TEXT UNIQUE NOT NULL)"
                     )
                     self.db.execute("INSERT INTO identity VALUES(1,?)", (str(uuid4()),))
-                    self.db.execute("PRAGMA user_version=1")
+                if version < 2:
+                    self.db.execute("ALTER TABLE identity ADD COLUMN fingerprint TEXT")
+                    self.db.execute(
+                        "ALTER TABLE identity ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"
+                    )
+                    self.db.execute(
+                        "CREATE TABLE session(id INTEGER PRIMARY KEY CHECK(id=1),controller TEXT NOT NULL,secret BLOB NOT NULL,token_hash TEXT NOT NULL,origins TEXT NOT NULL)"
+                    )
+                    self.db.execute("PRAGMA user_version=2")
         except BaseException:
             self.db.close()
             raise
@@ -58,3 +78,46 @@ class Database:
         return self.db.execute("SELECT bridge_id FROM identity WHERE id=1").fetchone()[
             0
         ]
+
+    def session(self) -> Session | None:
+        row = self.db.execute(
+            "SELECT controller,secret,token_hash,origins FROM session WHERE id=1"
+        ).fetchone()
+        return Session(row[0], row[1], row[2], json.loads(row[3])) if row else None
+
+    def save(self, session: Session) -> None:
+        with self.db:
+            result = self.db.execute(
+                """INSERT INTO session VALUES(1,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, origins=excluded.origins
+                WHERE controller=excluded.controller AND secret=excluded.secret""",
+                (
+                    session.controller,
+                    session.secret,
+                    session.token_hash,
+                    json.dumps(session.origins),
+                ),
+            )
+            if result.rowcount != 1:
+                raise RuntimeError(
+                    "Controller mismatch. Restore the original controller credentials."
+                )
+
+    def discovery(self, enabled: bool | None = None) -> bool:
+        if enabled is not None:
+            with self.db:
+                self.db.execute("UPDATE identity SET enabled=? WHERE id=1", (enabled,))
+        return bool(
+            self.db.execute("SELECT enabled FROM identity WHERE id=1").fetchone()[0]
+        )
+
+    def fingerprint(self, pin: str | None = None) -> str | None:
+        if pin:
+            with self.db:
+                self.db.execute(
+                    "UPDATE identity SET fingerprint=? WHERE id=1 AND fingerprint IS NULL",
+                    (pin,),
+                )
+        return self.db.execute(
+            "SELECT fingerprint FROM identity WHERE id=1"
+        ).fetchone()[0]

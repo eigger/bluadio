@@ -20,7 +20,7 @@ from uuid import UUID
     update,
 ) = [str(UUID(int=i, version=4)) for i in range(1, 14)]
 key = "ab" * 32
-device = {"device_key": key, "adapter_id": "hci0"}
+device = {"device_key": key, "adapter_id": "adapter-demo"}
 owner = dict(controller_id=controller, bridge_id=bridge, speaker_id=speaker, **device)
 ref = {"lease_id": lease, "generation": 2}
 active = dict(
@@ -68,7 +68,17 @@ state = dict(
     capabilities=["self_update"],
     epoch=epoch,
     seq=0,
-    adapters=[{"adapter_id": "hci0", "powered": True}],
+    adapters=[
+        {
+            "adapter_id": "adapter-demo",
+            "powered": True,
+            "transport": "unknown",
+            "name": "Demo adapter",
+            "available": True,
+            "capacity": 1,
+            "active_speaker_ids": [],
+        }
+    ],
     speakers=[sp],
     discovery_enabled=True,
     candidates=[],
@@ -99,7 +109,7 @@ add("GET", "state", state)
 add("GET", "events", status=101)
 add("PUT", "media-origins", origins, 200, origins)
 add("PUT", "discovery", {"enabled": True}, 200, {"enabled": True})
-add("POST", "scans", {"scan_id": scan}, 202, {"adapter_id": "hci0"})
+add("POST", "scans", {"scan_id": scan}, 202, {"adapter_id": "adapter-demo"})
 add(
     "GET",
     "scans/{scan_id}",

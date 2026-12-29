@@ -1,34 +1,113 @@
 import argparse
 import asyncio
+import fcntl
+import json
 import os
 import signal
+import sqlite3
+import subprocess
 import time
 from importlib.metadata import version
 from pathlib import Path
 
+from aiohttp import web
+
+from .api import Control
 from .runtime import Database, Runtime
+from .tls import server_context
 
 
-async def serve(runtime: Runtime, stop: asyncio.Event) -> None:
-    runtime.store.identity()
-    print("Local runtime ready (network disabled)", flush=True)
-    await stop.wait()
+async def local_request(socket: Path, action: str) -> None:
+    async with asyncio.timeout(8):
+        reader, writer = await asyncio.open_unix_connection(socket)
+        try:
+            writer.write((action + "\n").encode())
+            await writer.drain()
+            line = await reader.readline()
+            if not line:
+                raise RuntimeError("No reply. Check service status before retrying.")
+            print(line.decode().strip())
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
-async def run(path: Path) -> None:
+async def serve(
+    runtime: Runtime,
+    stop: asyncio.Event,
+    path: Path,
+    host: str,
+    port: int,
+    store: Database,
+) -> None:
+    ctx, pin = server_context(path, store.fingerprint())
+    store.fingerprint(pin)
+    api = Control(runtime)
+    runner = web.AppRunner(api.app(), access_log=None)
+    await runner.setup()
+    socket = path / "control.sock"
+
+    async def local(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            action = await asyncio.wait_for(reader.readline(), 3)
+            if action == b"enroll\n":
+                data = {"fingerprint": pin, "code": api.issue(), "expires_in_s": 600}
+            elif action == b"revoke\n":
+                await api.revoke()
+                data = {"revoked": True}
+            elif action in (b"status\n", b"doctor\n"):
+                data = {
+                    "version": version("bluadio"),
+                    "address": runner.addresses,
+                    "registered": bool(api.session and api.session.token_hash),
+                    "subscribers": len(api.clients),
+                }
+                if action == b"doctor\n":
+                    data.update(
+                        sqlite=store.db.execute("PRAGMA quick_check").fetchone()[0]
+                        == "ok",
+                        tls=True,
+                        bluetooth_backend=runtime.bluetooth is not None,
+                        audio_backend=runtime.audio is not None,
+                    )
+            else:
+                return
+            writer.write((json.dumps(data) + "\n").encode())
+            await writer.drain()
+        finally:
+            writer.close()
+
+    try:
+        await web.TCPSite(runner, host, port, ssl_context=ctx).start()
+        if socket.is_socket():
+            socket.unlink()
+        async with await asyncio.start_unix_server(local, path=socket):
+            print("HTTPS ready", flush=True)
+            await stop.wait()
+    finally:
+        await runner.cleanup()
+
+
+async def run(path: Path, action: str, host: str, port: int) -> None:
+    if action == "serve":
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SystemExit("Use a private data directory owned by this user (mode 0700).")
+    if action != "serve":
+        await local_request(path / "control.sock", action)
+        return
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
-    if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise SystemExit("Use a private data directory owned by this user (mode 0700).")
-    store = Database(path / "state.sqlite")
-    try:
-        await serve(Runtime(store, time.monotonic), stop)
-    finally:
-        store.db.close()
+    with (path / "service.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        store = Database(path / "state.sqlite")
+        try:
+            await serve(Runtime(store, time.monotonic), stop, path, host, port, store)
+        finally:
+            store.db.close()
 
 
 def main() -> None:
@@ -40,7 +119,21 @@ def main() -> None:
         default=Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         / "bluadio",
     )
-    parser.add_argument("action", choices=["serve"])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument(
+        "action", choices=["serve", "status", "doctor", "enroll", "revoke"]
+    )
     args = parser.parse_args()
     os.umask(0o077)
-    asyncio.run(run(args.data_dir))
+    try:
+        asyncio.run(run(args.data_dir, args.action, args.host, args.port))
+    except BlockingIOError:
+        parser.exit(1, "Already running. Use bluadio status.\n")
+    except RuntimeError as exc:
+        parser.exit(1, str(exc) + "\n")
+    except (OSError, sqlite3.Error, subprocess.SubprocessError):
+        parser.exit(
+            1,
+            "Check the running service, data directory, OpenSSL and port. Preserve existing data.\n",
+        )

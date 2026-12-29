@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
-from bluadio.cli import serve
+from bluadio.api import Control
 from bluadio.runtime import Database, Runtime
 
 
@@ -29,12 +29,10 @@ def test_examples():
 
 
 async def test_no_host_actions():
-    stop = asyncio.Event()
     fake = Mock()
-    stop.set()
-    await serve(Runtime(fake, lambda: 0, fake, fake, fake), stop)
-    assert len(fake.mock_calls) == 1
-    fake.identity.assert_called_once()
+    device = Mock()
+    Control(Runtime(fake, lambda: 0, device, device, device)).state()
+    assert not device.mock_calls
 
 
 async def test_cli(tmp_path):
@@ -43,7 +41,13 @@ async def test_cli(tmp_path):
     ids = []
     for _ in range(2):
         proc = await asyncio.create_subprocess_exec(
-            "bluadio", "serve", "--data-dir", str(path), stdout=asyncio.subprocess.PIPE
+            "bluadio",
+            "serve",
+            "--port",
+            "0",
+            "--data-dir",
+            str(path),
+            stdout=asyncio.subprocess.PIPE,
         )
         try:
             assert proc.stdout and b"ready" in await asyncio.wait_for(

@@ -4,12 +4,38 @@ import asyncio
 import base64
 import hashlib
 import secrets
+from dataclasses import replace
 from importlib.metadata import version
 from uuid import UUID, uuid4
 
 from aiohttp import web
+from yarl import URL
 
-from .runtime import Runtime
+from .runtime import Runtime, Session
+
+
+def origins(values: object) -> list[str]:
+    if not isinstance(values, list) or len(values) > 32:
+        raise ValueError
+    result = []
+    for value in values:
+        if (
+            not isinstance(value, str)
+            or any(c.isspace() or ord(c) < 32 for c in value)
+            or any(c in value for c in "?#@\\")
+        ):
+            raise ValueError
+        url = URL(value)
+        if (
+            url.scheme not in ("http", "https")
+            or not url.host
+            or not url.port
+            or url.raw_path != "/"
+            or value.rstrip("/") != str(url.origin()).rstrip("/")
+        ):
+            raise ValueError
+        result.append(str(url.origin()))
+    return result
 
 
 def digest(value: str) -> str:
@@ -22,10 +48,9 @@ class Control:
         self.code_hash = ""
         self.deadline = 0.0
         self.attempts = 0
-        self.token_hash = ""
-        self.owner: tuple[str, bytes] | None = None
+        self.session = runtime.store.session()
         self.clients: set[web.WebSocketResponse] = set()
-        self.enabled = True
+        self.enabled = runtime.store.discovery()
         self.seq = 0
         self.epoch = str(uuid4())
 
@@ -37,7 +62,7 @@ class Control:
         return code
 
     async def close(self, app: web.Application) -> None:
-        await asyncio.gather(*(ws.close(code=1008) for ws in tuple(self.clients)))
+        await self.disconnect_clients()
 
     async def enroll(self, r: web.Request) -> web.Response:
         if not r.secure:
@@ -47,12 +72,9 @@ class Control:
             code = body["code"]
             controller = str(UUID(str(body["controller_id"])))
             secret = base64.b64decode(body["device_key_secret"], validate=True)
-            if (
-                not isinstance(code, str)
-                or len(secret) != 32
-                or body["media_origins"] != []
-            ):
+            if not isinstance(code, str) or len(secret) != 32 or not code.isascii():
                 raise ValueError
+            allowed = origins(body["media_origins"])
         except (KeyError, TypeError, ValueError):
             return error(422, "invalid_argument")
         if self.attempts <= 0 or self.runtime.clock() >= self.deadline:
@@ -60,12 +82,14 @@ class Control:
         self.attempts -= 1
         if not secrets.compare_digest(self.code_hash, digest(code)):
             return error(401, "unauthorized")
-        if self.owner and self.owner != (controller, secret):
+        if self.session and (
+            self.session.controller != controller
+            or not secrets.compare_digest(self.session.secret, secret)
+        ):
             return error(403, "forbidden")
         self.attempts = 0
-        self.owner = (controller, secret)
         token = secrets.token_urlsafe(32)
-        self.token_hash = digest("Bearer " + token)
+        self.persist(Session(controller, secret, digest("Bearer " + token), allowed))
         await self.close(r.app)
         return web.json_response(
             {
@@ -76,6 +100,20 @@ class Control:
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    def persist(self, session: Session) -> None:
+        self.runtime.store.save(session)
+        self.session = session
+
+    async def revoke(self) -> None:
+        self.attempts = 0
+        self.code_hash = ""
+        if self.session:
+            self.persist(replace(self.session, token_hash=""))
+        await self.disconnect_clients()
+
+    async def disconnect_clients(self) -> None:
+        await asyncio.gather(*(ws.close(code=1008) for ws in tuple(self.clients)))
 
     def state(self) -> dict:
         return {
@@ -98,8 +136,12 @@ class Control:
         return {"epoch": self.epoch, "seq": self.seq, "type": kind, "data": data}
 
     def authorized(self, r: web.Request) -> bool:
-        return r.secure and secrets.compare_digest(
-            self.token_hash, digest(r.headers.get("Authorization", ""))
+        return (
+            self.session is not None
+            and r.secure
+            and secrets.compare_digest(
+                self.session.token_hash, digest(r.headers.get("Authorization", ""))
+            )
         )
 
     async def handle(self, r: web.Request) -> web.StreamResponse:
@@ -108,9 +150,31 @@ class Control:
         if r.path == "/v1/state":
             return web.json_response(self.state())
         if r.path == "/v1/session":
-            self.token_hash = ""
-            await self.close(r.app)
+            await self.revoke()
             return web.Response(status=204)
+        if r.method == "PUT":
+            try:
+                body = await r.json()
+                if not self.authorized(r) or not self.session:
+                    return error(401, "unauthorized")
+                if r.path == "/v1/media-origins":
+                    allowed = origins(body["media_origins"])
+                    self.persist(replace(self.session, origins=allowed))
+                    return web.json_response({"media_origins": allowed})
+                enabled = body["enabled"]
+                if type(enabled) is not bool:
+                    raise ValueError
+            except (TypeError, ValueError, KeyError):
+                return error(422, "invalid_argument")
+            if enabled != self.enabled:
+                self.enabled = self.runtime.store.discovery(enabled)
+                self.seq += 1
+                event = self.event("discovery.settings", {"enabled": enabled})
+                await asyncio.gather(
+                    *(ws.send_json(event) for ws in tuple(self.clients)),
+                    return_exceptions=True,
+                )
+            return web.json_response({"enabled": enabled})
         ws = web.WebSocketResponse(heartbeat=30, timeout=2)
         await ws.prepare(r)
         if not self.authorized(r):
@@ -127,6 +191,8 @@ class Control:
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=8192)
+        app.router.add_put("/v1/media-origins", self.handle)
+        app.router.add_put("/v1/discovery", self.handle)
         app.router.add_post("/v1/enroll", self.enroll)
         app.router.add_get("/v1/state", self.handle, allow_head=False)
         app.router.add_get("/v1/events", self.handle, allow_head=False)
