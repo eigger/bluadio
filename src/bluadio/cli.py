@@ -6,6 +6,7 @@ import os
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 from importlib.metadata import version
 from pathlib import Path
@@ -27,7 +28,14 @@ async def local_request(socket: Path, action: str) -> None:
             line = await reader.readline()
             if not line:
                 raise RuntimeError("No reply. Check service status before retrying.")
-            print(line.decode().strip())
+            if action == "enroll" and sys.stdout.isatty():
+                setup = json.loads(line)
+                print("Home Assistant / Bluadio")
+                print("Fingerprint", setup["fingerprint"], sep="  ")
+                print("One-time code", setup["code"], sep="  ")
+                print("Valid for 10 minutes. Run bluadio enroll to replace this code.")
+            else:
+                print(line.decode().strip())
         finally:
             writer.close()
             await writer.wait_closed()
