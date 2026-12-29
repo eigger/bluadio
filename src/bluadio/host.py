@@ -1,10 +1,12 @@
 """Read-only Linux host checks and explicit, per-user service operations."""
 
+import http.client
 import json
 import os
 import platform
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -14,8 +16,11 @@ UNIT = "bluadio.service"
 
 
 def command(*args: str) -> str:
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        env["LD_LIBRARY_PATH"] = env.get("LD_LIBRARY_PATH_ORIG", "")
     result = subprocess.run(
-        args, timeout=30, capture_output=True, text=True, check=True
+        args, timeout=30, capture_output=True, text=True, check=True, env=env
     )
     return result.stdout.strip()
 
@@ -125,12 +130,40 @@ class Host:
                 "Service is still running. Check systemctl --user status bluadio.service."
             )
 
+    def probe(self, state: Path, port: int) -> bool:
+        # No credentials are sent. Verify both the private certificate and API challenge.
+        end = "-----END CERTIFICATE-----"
+        cert = (state / "server.pem").read_text().split(end)[0] + end
+        ctx = ssl.create_default_context(cadata=cert)
+        ctx.check_hostname = False
+        conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=2)
+        try:
+            conn.connect()
+            expected = ssl.PEM_cert_to_DER_cert(cert)
+            if (
+                not isinstance(conn.sock, ssl.SSLSocket)
+                or conn.sock.getpeercert(binary_form=True) != expected
+            ):
+                return False
+            conn.request("GET", "/v1/state")
+            reply = conn.getresponse()
+            return (
+                reply.status == 401
+                and json.loads(reply.read(4096)).get("error_code") == "unauthorized"
+            )
+        finally:
+            conn.close()
+
     def ready(self, exe: Path, state: Path) -> bool:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             try:
                 data = json.loads(command(str(exe), "--data-dir", str(state), "doctor"))
-                if data["sqlite"] and data["tls"]:
+                if (
+                    data["sqlite"]
+                    and data["tls"]
+                    and self.probe(state, data["address"][0][1])
+                ):
                     return bool(data["registered"])
             except (subprocess.CalledProcessError, OSError):
                 pass

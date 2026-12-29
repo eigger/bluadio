@@ -9,7 +9,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .host import UNIT, Host
 from .runtime import Database
@@ -176,6 +176,32 @@ class Installer:
                     f"Preserved conflicting path {link}. Check the installation first."
                 )
 
+    def stage(self, owner: str) -> Path:
+        return self.state.with_name(".bluadio-" + str(UUID(owner)))
+
+    def discard_stage(self, owner: str) -> None:
+        folder = self.stage(owner)
+        if folder.is_symlink() or not folder.is_dir():
+            return
+        marker = folder / self.marker.name
+        if marker.is_file() and not marker.is_symlink() and marker.read_text() == owner:
+            marker.unlink()
+        if not any(folder.iterdir()):
+            folder.rmdir()
+
+    def prepare_state(self, owner: str) -> None:
+        folder = self.stage(owner)
+        folder.mkdir(mode=0o700, parents=True)
+        with (folder / self.marker.name).open("x") as out:
+            out.write(owner)
+            out.flush()
+            os.fsync(out.fileno())
+        if exists(self.state):
+            raise RuntimeError(
+                "State directory already exists. Check for another installation."
+            )
+        folder.rename(self.state)
+
     def install(self, source: Path, approved: bool = False) -> bool:
         with self.locked():
             retained = False
@@ -194,8 +220,16 @@ class Installer:
                         raise RuntimeError(
                             "Incomplete install. Uninstall with --keep-data and reinstall."
                         )
+                    need = not self.host.linger()
+                    if need:
+                        self.host.consent(approved)
                     self.start()
-                    return self.host.ready(self.exe, self.state)
+                    registered = self.host.ready(self.exe, self.state)
+                    if need:
+                        self.host.enable_linger()
+                        data["linger_requested"] = True
+                        self.write(data, "installed")
+                    return registered
                 if data["phase"] != "kept":
                     self.cleanup(data, data["retained"])
                 retained = exists(self.record)
@@ -224,8 +258,7 @@ class Installer:
             self.write(data, "staging")
             try:
                 if not retained:
-                    self.state.mkdir(mode=0o700, parents=True)
-                    publish(self.marker, owner.encode())
+                    self.prepare_state(owner)
                 publish(self.exe, source)
                 publish(self.unit, self.content)
                 for link, target in self.links:
@@ -261,6 +294,7 @@ class Installer:
         self.verify(data)
         if data["phase"] != "kept" and self.host.bound(self.unit):
             self.host.stop()
+        self.discard_stage(data["owner"])
         data["retained"] = keep
         self.write(data, "removing")
         if self.state.exists():

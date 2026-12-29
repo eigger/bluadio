@@ -14,7 +14,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .api import Control
-from .discovery import advertise
+from .discovery import addresses, advertise
 from .host import Host, diagnostics
 from .install import Installer
 from .runtime import Database, Runtime
@@ -33,6 +33,8 @@ async def local_request(socket: Path, action: str) -> None:
             if action == "enroll" and sys.stdout.isatty():
                 setup = json.loads(line)
                 print("Home Assistant / Bluadio")
+                for address in setup["addresses"]:
+                    print("HTTPS", address, sep="  ")
                 print("Fingerprint", setup["fingerprint"], sep="  ")
                 print("One-time code", setup["code"], sep="  ")
                 print("Valid for 10 minutes. Run bluadio enroll to replace this code.")
@@ -62,7 +64,15 @@ async def serve(
         try:
             action = await asyncio.wait_for(reader.readline(), 3)
             if action == b"enroll\n":
-                data = {"fingerprint": pin, "code": api.issue(), "expires_in_s": 600}
+                ips = addresses(host) if host == "0.0.0.0" else [host]
+                data = {
+                    "addresses": [
+                        f"https://{ip}:{runner.addresses[0][1]}" for ip in ips
+                    ],
+                    "fingerprint": pin,
+                    "code": api.issue(),
+                    "expires_in_s": 600,
+                }
             elif action == b"revoke\n":
                 await api.revoke()
                 data = {"revoked": True}
@@ -203,6 +213,11 @@ def main() -> None:
         asyncio.run(run(args.data_dir, args.action, args.host, args.port))
     except BlockingIOError:
         parser.exit(1, "Already running. Use bluadio status.\n")
+    except (ValueError, KeyError, TypeError):
+        parser.exit(
+            1,
+            "Invalid local state. Restore the installation record or database from a private backup.\n",
+        )
     except RuntimeError as exc:
         parser.exit(1, str(exc) + "\n")
     except (OSError, sqlite3.Error, subprocess.SubprocessError):

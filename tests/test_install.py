@@ -192,3 +192,46 @@ def test_unit_identity(monkeypatch, tmp_path):
     show("FragmentPath=/other/bluadio.service")
     with pytest.raises(RuntimeError):
         Host().bound(unit)
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_interrupted_state_creation(setup, marked):
+    app, source, host = setup
+    from uuid import uuid4
+
+    owner = str(uuid4())
+    folder = app.stage(owner)
+    app.write(
+        {
+            "format": 1,
+            "owner": owner,
+            "unit": "",
+            "binary": "",
+            "retained": False,
+            "linger_requested": False,
+        },
+        "staging",
+    )
+    folder.mkdir(parents=True)
+    if marked:
+        (folder / app.marker.name).write_text(owner)
+    app.install(source)
+    assert not folder.exists()
+    assert app.marker.exists()
+    app.uninstall()
+
+
+def test_state_publish_failure(setup, monkeypatch):
+    app, source, host = setup
+    from pathlib import Path
+
+    def fail(*args):
+        raise OSError("publish failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail)
+        with pytest.raises(OSError, match="publish failed"):
+            app.install(source)
+    assert not app.record.exists() and not app.state.exists()
+    app.install(source)
+    app.uninstall()
