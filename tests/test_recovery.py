@@ -21,6 +21,7 @@ def test_migration_and_interrupted_commit(tmp_path):
         old.execute("INSERT INTO identity VALUES(1,?)", (bridge,))
         old.execute("PRAGMA user_version=1")
     old.close()
+    path.chmod(0o600)
     db = Database(path)
     assert db.identity() == bridge
     first = Session(str(uuid4()), bytes(32), "original", [])
@@ -80,3 +81,23 @@ def test_invalid_origin(value):
 def test_allowed_origins():
     allowed = ["http://ha.local:8123", "https://[::1]"]
     assert origins(allowed) == allowed
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "permissions", "journal"])
+def test_unsafe_restore(tmp_path, kind):
+    path = tmp_path / "state.sqlite"
+    other = tmp_path / "other"
+    other.write_bytes(b"untouched")
+    other.chmod(0o600)
+    if kind == "symlink":
+        path.symlink_to(other)
+    elif kind == "hardlink":
+        path.hardlink_to(other)
+    elif kind == "permissions":
+        path.touch()
+        path.chmod(0o644)
+    else:
+        (tmp_path / "state.sqlite-journal").symlink_to(other)
+    with pytest.raises(RuntimeError, match="private database"):
+        Database(path)
+    assert other.read_bytes() == b"untouched"

@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import sqlite3
+import stat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +49,30 @@ class Runtime:
 
 class Database:
     def __init__(self, path: Path):
+        try:
+            fd = os.open(
+                path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+            )
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        for suffix in ("", "-wal", "-journal", "-shm"):
+            try:
+                info = path.with_name(path.name + suffix).lstat()
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+                or info.st_mode & 0o077
+            ):
+                raise RuntimeError(
+                    "Restore a private database owned by this user (regular files, mode 0600)."
+                )
         self.db = sqlite3.connect(path)
         try:
             with self.db:

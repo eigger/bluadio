@@ -107,6 +107,7 @@ async def test_https(tmp_path):
             ) as ws:
                 assert (await ws.receive_json())["data"] == snapshot
 
+                body["code"] = service.issue()
                 revoke = asyncio.create_task(
                     client.delete(
                         server.make_url("/v1/session"), ssl=pin, headers=headers
@@ -115,6 +116,10 @@ async def test_https(tmp_path):
                 assert (await ws.receive(timeout=2)).type == WSMsgType.CLOSE
                 assert (await revoke).status == 204
             assert (await client.get(state, ssl=pin, headers=headers)).status == 401
+            assert (await enroll()).status == 200
+            body["code"] = service.issue()
+            await service.revoke()
+            assert (await enroll()).status == 401
     finally:
         await server.close()
         db.db.close()

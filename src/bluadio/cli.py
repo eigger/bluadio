@@ -13,6 +13,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .api import Control
+from .discovery import advertise
 from .runtime import Database, Runtime
 from .tls import server_context
 
@@ -83,7 +84,11 @@ async def serve(
             socket.unlink()
         async with await asyncio.start_unix_server(local, path=socket):
             print("HTTPS ready", flush=True)
-            await stop.wait()
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(
+                    advertise(host, runner.addresses[0][1], store.identity(), stop)
+                )
+                await stop.wait()
     finally:
         await runner.cleanup()
 

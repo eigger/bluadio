@@ -108,6 +108,9 @@ class Control:
     async def revoke(self) -> None:
         self.attempts = 0
         self.code_hash = ""
+        await self.end_session()
+
+    async def end_session(self) -> None:
         if self.session:
             self.persist(replace(self.session, token_hash=""))
         await self.disconnect_clients()
@@ -150,7 +153,7 @@ class Control:
         if r.path == "/v1/state":
             return web.json_response(self.state())
         if r.path == "/v1/session":
-            await self.revoke()
+            await self.end_session()
             return web.Response(status=204)
         if r.method == "PUT":
             try:
