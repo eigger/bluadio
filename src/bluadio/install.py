@@ -1,0 +1,271 @@
+"""Install a local single-file build. Only fixed paths can be removed."""
+
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from .host import UNIT, Host
+from .runtime import Database
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def exists(path: Path) -> bool:
+    return os.path.lexists(path)
+
+
+def quote(path: Path) -> str:
+    value = str(path)
+    if not path.is_absolute() or any(ord(c) < 32 for c in value):
+        raise RuntimeError("Use an absolute home directory without control characters.")
+    return (
+        '"'
+        + value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+        .replace("$", "$$")
+        + '"'
+    )
+
+
+def unit_text(exe: Path, state: Path) -> str:
+    return f"""[Unit]
+Description=Bluadio Bluetooth audio service
+After=pipewire.service wireplumber.service
+
+[Service]
+Type=exec
+ExecStart={quote(exe)} serve --data-dir {quote(state)} --host 0.0.0.0
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def publish(path: Path, source: bytes | Path, replace: bool = False) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temp = Path(file.name)
+        try:
+            if isinstance(source, bytes):
+                file.write(source)
+            else:
+                with source.open("rb") as src:
+                    shutil.copyfileobj(src, file)
+                os.fchmod(file.fileno(), 0o700)
+            file.flush()
+            os.fsync(file.fileno())
+            if replace:
+                os.replace(temp, path)
+            else:
+                os.link(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+class Installer:
+    def __init__(self, home: Path, host: Host):
+        self.host = host
+        self.root = home / ".local/share/bluadio"
+        self.exe = self.root / "bluadio"
+        self.record = self.root / "install.json"
+        self.link = home / ".local/bin/bluadio"
+        self.unit = home / ".config/systemd/user" / UNIT
+        self.boot = self.unit.parent / "default.target.wants" / UNIT
+        self.state = home / ".local/state/bluadio"
+        self.links = ((self.link, self.exe), (self.boot, self.unit))
+        self.content = unit_text(self.exe, self.state).encode()
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        # The home directory remains available across install and removal.
+        fd = os.open(self.root.parents[2], os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for folder in (
+                self.root,
+                self.state,
+                self.unit.parent,
+                self.boot.parent,
+                self.link.parent,
+            ):
+                if folder.resolve() != folder:
+                    raise RuntimeError(
+                        "Linked installation directory. Check paths before retrying."
+                    )
+            yield
+        finally:
+            os.close(fd)
+
+    def read(self) -> dict:
+        if self.record.is_symlink() or not self.record.is_file():
+            raise RuntimeError(
+                "Missing installation record. Preserve existing files and restore install.json."
+            )
+        data = json.loads(self.record.read_text())
+        if data.get("format") != 1 or data.get("phase") not in (
+            "staging",
+            "starting",
+            "installed",
+            "removing",
+            "kept",
+        ):
+            raise RuntimeError("Unknown installation record. Restore install.json.")
+        return data
+
+    def write(self, data: dict, phase: str) -> None:
+        data["phase"] = phase
+        publish(self.record, json.dumps(data).encode(), replace=exists(self.record))
+
+    def verify(self, data: dict) -> None:
+        for path, checksum in ((self.exe, data["binary"]), (self.unit, data["unit"])):
+            if exists(path) and (
+                path.is_symlink() or not path.is_file() or digest(path) != checksum
+            ):
+                raise RuntimeError(
+                    f"Preserved modified file {path}. Back it up and restore the installed version first."
+                )
+        for link, target in self.links:
+            if exists(link) and (not link.is_symlink() or link.readlink() != target):
+                raise RuntimeError(
+                    f"Preserved conflicting path {link}. Check the installation first."
+                )
+
+    def install(self, source: Path, approved: bool = False) -> bool:
+        with self.locked():
+            retained = False
+            if exists(self.record):
+                data = self.read()
+                self.verify(data)
+                if data["phase"] == "installed":
+                    if digest(source) != data["binary"]:
+                        raise RuntimeError(
+                            "Different version installed. Use the signed update workflow."
+                        )
+                    if not all(
+                        exists(p) for p in (self.unit, self.exe, self.boot, self.link)
+                    ):
+                        raise RuntimeError(
+                            "Incomplete install. Uninstall with --keep-data and reinstall."
+                        )
+                    self.host.start()
+                    return self.host.ready(self.exe, self.state)
+                if data["phase"] != "kept":
+                    self.cleanup(data, data["retained"])
+                retained = exists(self.record)
+            for path in [self.unit, self.exe, self.boot, self.link] + (
+                [] if retained else [self.state, self.root]
+            ):
+                if exists(path):
+                    raise RuntimeError(
+                        f"Existing path {path} preserved. Check for an earlier installation."
+                    )
+            self.host.check()
+            need = not self.host.linger()
+            if need:
+                self.host.consent(approved)
+            print("Installing", self.exe, self.unit, self.link, self.boot, self.state)
+            data = {
+                "format": 1,
+                "binary": digest(source),
+                "unit": hashlib.sha256(self.content).hexdigest(),
+                "retained": retained,
+                "linger_requested": need,
+            }
+            self.write(data, "staging")
+            try:
+                publish(self.exe, source)
+                publish(self.unit, self.content)
+                for link, target in self.links:
+                    link.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+                    link.symlink_to(target)
+                self.verify(data)
+                self.host.reload()
+                self.write(data, "starting")
+                self.host.start()
+                registered = self.host.ready(self.exe, self.state)
+                if need:
+                    self.host.enable_linger()
+                self.write(data, "installed")
+                return registered
+            except BaseException:
+                self.cleanup(data, retained)
+                raise
+
+    def uninstall(self, keep: bool = False) -> None:
+        with self.locked():
+            if not exists(self.record):
+                print("No managed installation found. No files changed.")
+                return
+            data = self.read()
+            self.cleanup(data, keep)
+            print("Bluadio removed. OS pairings and shared packages preserved.")
+            if data["linger_requested"]:
+                print(
+                    "Shared user startup preserved because other user services may depend on it."
+                )
+
+    def cleanup(self, data: dict, keep: bool) -> None:
+        self.verify(data)
+        if data["phase"] in ("starting", "installed", "removing") and exists(self.unit):
+            self.host.stop()
+        data["retained"] = keep
+        self.write(data, "removing")
+        if self.state.exists():
+            self.clear_state(keep)
+        for link, _ in self.links:
+            link.unlink(missing_ok=True)
+        self.unit.unlink(missing_ok=True)
+        self.host.reload()
+        self.exe.unlink(missing_ok=True)
+        if keep and self.state.exists():
+            self.write(data, "kept")
+        else:
+            self.record.unlink()
+            try:
+                self.root.rmdir()
+            except OSError:
+                pass
+
+    def clear_state(self, keep: bool) -> None:
+        state = self.state
+        dbfile = state / "state.sqlite"
+        with (state / "service.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if dbfile.exists():
+                store = Database(dbfile)
+                try:
+                    with store.db:
+                        store.db.execute("PRAGMA secure_delete=ON")
+                        store.db.execute("DELETE FROM session")
+                        store.db.execute("UPDATE identity SET fingerprint=NULL")
+                finally:
+                    store.db.close()
+                if not keep:
+                    dbfile.unlink()
+            (state / "server.pem").unlink(missing_ok=True)
+            sock = state / "control.sock"
+            if sock.is_socket():
+                sock.unlink()
+        (state / "service.lock").unlink()
+        if not keep:
+            try:
+                state.rmdir()
+            except OSError:
+                print("Other files preserved in", state)

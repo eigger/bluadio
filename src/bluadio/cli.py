@@ -15,6 +15,8 @@ from aiohttp import web
 
 from .api import Control
 from .discovery import advertise
+from .host import Host, diagnostics
+from .install import Installer
 from .runtime import Database, Runtime
 from .tls import server_context
 
@@ -132,14 +134,72 @@ def main() -> None:
         default=Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         / "bluadio",
     )
+    parser.add_argument(
+        "--keep-data",
+        action="store_true",
+        help="Remove authentication but keep identity and preferences",
+    )
+    parser.add_argument(
+        "--enable-linger",
+        action="store_true",
+        help="Allow all user services to start without login",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument(
-        "action", choices=["serve", "status", "doctor", "enroll", "revoke"]
+        "action",
+        choices=[
+            "serve",
+            "status",
+            "doctor",
+            "enroll",
+            "revoke",
+            "install",
+            "uninstall",
+            "preflight",
+        ],
     )
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        if args.action == "preflight":
+            report = diagnostics()
+            print(json.dumps(report))
+            if not all(report.values()):
+                parser.exit(1, "Resolve the missing components before installation.\n")
+            return
+        if args.action in ("install", "uninstall"):
+            if os.getuid() == 0:
+                parser.exit(1, "Run as the audio session user without sudo.\n")
+            installer = Installer(Path.home(), Host())
+            if args.action == "uninstall":
+                installer.uninstall(args.keep_data)
+                return
+            if not getattr(sys, "frozen", False):
+                parser.exit(1, "Run install from the standalone Linux build.\n")
+            if (
+                args.data_dir != installer.state
+                or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+                != Path.home() / ".config"
+            ):
+                parser.exit(
+                    1,
+                    "Custom XDG paths are not supported by this build. No files changed.\n",
+                )
+            registered = installer.install(Path(sys.executable), args.enable_linger)
+            print("Automatic startup enabled. Remove with", installer.link, "uninstall")
+            if not registered:
+                if sys.stdout.isatty():
+                    asyncio.run(
+                        local_request(installer.state / "control.sock", "enroll")
+                    )
+                else:
+                    print(
+                        "Run",
+                        installer.link,
+                        "enroll in a terminal to pair Home Assistant.",
+                    )
+            return
         asyncio.run(run(args.data_dir, args.action, args.host, args.port))
     except BlockingIOError:
         parser.exit(1, "Already running. Use bluadio status.\n")
