@@ -74,6 +74,10 @@ H2 인수 기준은 로컬 3c3af75의 tests/fixtures/v1.json과 DESIGN.md S1 전
 - [ ] mDNS, HTTPS 등록, 토큰 범위와 폐기, WebSocket snapshot·증분 이벤트, status/enroll/revoke/doctor를 구현한다. HA 미연결 상태에서는 임의 스캔과 연결을 시작하지 않는다.
 - [ ] installer와 사용자 systemd 유닛의 사전 검사, 설치 내역, 이전 버전 복원, uninstall 및 --keep-data를 구현한다. 일반 사용자 실행과 반복 제거를 시험한다.
 
+S2 진행 기록 / 6c38ac3 → 42c3a40 / Codex 구현, 별도 Codex 검토자 review가 인증·권한 변경을 정적 독립 검토. 다중 WebSocket 순차 종료 지연을 동시 종료로 수정. WSL2 Ubuntu Python 3.14.4에서 ruff check ., ruff format --check ., mypy src, pytest -q 6 passed, uv build --wheel --offline 성공. 임시 OpenSSL 인증서와 모의 HA로 HTTPS 지문 고정, 코드 만료·5회 제한, 타 관리자·다른 키 거부, 재인증과 폐기, snapshot 일치와 평문 거부 확인. 다중 종료는 모의 연결 3개로 검증. 실제 HA 공동 시험과 ARM64 번들은 미실행.
+
+현재 serve는 로컬 DB만 시작한다. 테스트 전용 API는 빈 media_origins만 허용하고 인증 정보가 메모리에만 있다. 다음 작업은 관리자·키·토큰 검증값과 인증서 보존 및 중단 복구 시험이다. 이후 CLI와 HTTPS를 연결한다.
+
 ## S3. 검색·등록과 단일 실행
 
 - [ ] 내장·USB 어댑터 열거, 자동·수동 검색 공유, 후보 만료, 승인된 Just Works 페어링과 취소를 구현한다. 가짜 BlueZ 호출 기록에서 승인 전 Pair와 Connect가 0회여야 한다.
