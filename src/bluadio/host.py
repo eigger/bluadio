@@ -91,6 +91,28 @@ class Host:
     def reload(self) -> None:
         command("systemctl", "--user", "daemon-reload")
 
+    def bound(self, unit: Path) -> bool:
+        output = command(
+            "systemctl",
+            "--user",
+            "show",
+            UNIT,
+            "-p",
+            "FragmentPath,LoadState,ActiveState,DropInPaths",
+        )
+        props = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        if (
+            props.get("LoadState") == "not-found"
+            and props.get("ActiveState") == "inactive"
+            and not props.get("FragmentPath")
+        ):
+            return False
+        if props.get("FragmentPath") != str(unit) or props.get("DropInPaths"):
+            raise RuntimeError(
+                "Unexpected systemd unit or override. Check systemctl --user cat bluadio.service before retrying."
+            )
+        return True
+
     def start(self) -> None:
         command("systemctl", "--user", "start", UNIT)
 

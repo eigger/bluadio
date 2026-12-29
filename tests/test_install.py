@@ -135,3 +135,60 @@ def test_symlink_directory(setup):
     with pytest.raises(RuntimeError):
         app.install(source)
     assert not (source.parent / app.unit.name).exists()
+
+
+def test_missing_unit_still_stops_loaded_service(setup):
+    app, source, host = setup
+    app.install(source)
+    app.unit.unlink()
+    host.bound.return_value = True
+    app.uninstall()
+    host.stop.assert_called_once()
+
+
+def test_foreign_unit(setup):
+    app, source, host = setup
+    app.install(source)
+    host.bound.side_effect = RuntimeError("foreign")
+    with pytest.raises(RuntimeError, match="foreign"):
+        app.uninstall()
+    host.stop.assert_not_called()
+    assert app.exe.exists() and app.unit.exists()
+
+
+def test_unsafe_parent(setup):
+    app, source, host = setup
+    folder = app.home / ".local"
+    folder.mkdir()
+    folder.chmod(0o775)
+    with pytest.raises(RuntimeError, match="Unsafe path"):
+        app.install(source)
+    host.start.assert_not_called()
+
+
+def test_replaced_state_preserved(setup):
+    app, source, host = setup
+    app.install(source)
+    app.marker.unlink()
+    other = app.state / "server.pem"
+    other.write_text("personal")
+    with pytest.raises(RuntimeError, match="ownership"):
+        app.uninstall()
+    assert other.read_text() == "personal"
+
+
+def test_unit_identity(monkeypatch, tmp_path):
+    from bluadio import host
+
+    unit = tmp_path / "bluadio.service"
+
+    def show(props):
+        monkeypatch.setattr(host, "command", lambda *args: props)
+
+    show("LoadState=not-found\nActiveState=inactive")
+    assert not Host().bound(unit)
+    show(f"FragmentPath={unit}\nActiveState=activating")
+    assert Host().bound(unit)
+    show("FragmentPath=/other/bluadio.service")
+    with pytest.raises(RuntimeError):
+        Host().bound(unit)

@@ -9,6 +9,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from .host import UNIT, Host
 from .runtime import Database
@@ -81,6 +82,7 @@ def publish(path: Path, source: bytes | Path, replace: bool = False) -> None:
 
 class Installer:
     def __init__(self, home: Path, host: Host):
+        self.home = home
         self.host = host
         self.root = home / ".local/share/bluadio"
         self.exe = self.root / "bluadio"
@@ -89,13 +91,14 @@ class Installer:
         self.unit = home / ".config/systemd/user" / UNIT
         self.boot = self.unit.parent / "default.target.wants" / UNIT
         self.state = home / ".local/state/bluadio"
+        self.marker = self.state / ".installation"
         self.links = ((self.link, self.exe), (self.boot, self.unit))
         self.content = unit_text(self.exe, self.state).encode()
 
     @contextmanager
     def locked(self) -> Iterator[None]:
         # The home directory remains available across install and removal.
-        fd = os.open(self.root.parents[2], os.O_DIRECTORY)
+        fd = os.open(self.home, os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             for folder in (
@@ -109,9 +112,26 @@ class Installer:
                     raise RuntimeError(
                         "Linked installation directory. Check paths before retrying."
                     )
+                while True:
+                    if exists(folder):
+                        info = folder.lstat()
+                        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                            raise RuntimeError(
+                                f"Unsafe path {folder}. Check ownership and remove group or public write access."
+                            )
+                    if folder == self.home:
+                        break
+                    folder = folder.parent
             yield
         finally:
             os.close(fd)
+
+    def start(self) -> None:
+        if not self.host.bound(self.unit):
+            raise RuntimeError(
+                "Unit unavailable. Check systemctl --user status bluadio.service."
+            )
+        self.host.start()
 
     def read(self) -> dict:
         if self.record.is_symlink() or not self.record.is_file():
@@ -134,6 +154,15 @@ class Installer:
         publish(self.record, json.dumps(data).encode(), replace=exists(self.record))
 
     def verify(self, data: dict) -> None:
+        if exists(self.state):
+            if (
+                self.marker.is_symlink()
+                or not self.marker.is_file()
+                or self.marker.read_text() != data["owner"]
+            ):
+                raise RuntimeError(
+                    "State directory ownership changed. Restore the original directory before removal."
+                )
         for path, checksum in ((self.exe, data["binary"]), (self.unit, data["unit"])):
             if exists(path) and (
                 path.is_symlink() or not path.is_file() or digest(path) != checksum
@@ -150,6 +179,7 @@ class Installer:
     def install(self, source: Path, approved: bool = False) -> bool:
         with self.locked():
             retained = False
+            owner = str(uuid4())
             if exists(self.record):
                 data = self.read()
                 self.verify(data)
@@ -164,11 +194,13 @@ class Installer:
                         raise RuntimeError(
                             "Incomplete install. Uninstall with --keep-data and reinstall."
                         )
-                    self.host.start()
+                    self.start()
                     return self.host.ready(self.exe, self.state)
                 if data["phase"] != "kept":
                     self.cleanup(data, data["retained"])
                 retained = exists(self.record)
+                if retained:
+                    owner = data["owner"]
             for path in [self.unit, self.exe, self.boot, self.link] + (
                 [] if retained else [self.state, self.root]
             ):
@@ -183,6 +215,7 @@ class Installer:
             print("Installing", self.exe, self.unit, self.link, self.boot, self.state)
             data = {
                 "format": 1,
+                "owner": owner,
                 "binary": digest(source),
                 "unit": hashlib.sha256(self.content).hexdigest(),
                 "retained": retained,
@@ -190,6 +223,9 @@ class Installer:
             }
             self.write(data, "staging")
             try:
+                if not retained:
+                    self.state.mkdir(mode=0o700, parents=True)
+                    publish(self.marker, owner.encode())
                 publish(self.exe, source)
                 publish(self.unit, self.content)
                 for link, target in self.links:
@@ -198,7 +234,7 @@ class Installer:
                 self.verify(data)
                 self.host.reload()
                 self.write(data, "starting")
-                self.host.start()
+                self.start()
                 registered = self.host.ready(self.exe, self.state)
                 if need:
                     self.host.enable_linger()
@@ -223,7 +259,7 @@ class Installer:
 
     def cleanup(self, data: dict, keep: bool) -> None:
         self.verify(data)
-        if data["phase"] in ("starting", "installed", "removing") and exists(self.unit):
+        if data["phase"] != "kept" and self.host.bound(self.unit):
             self.host.stop()
         data["retained"] = keep
         self.write(data, "removing")
@@ -246,6 +282,16 @@ class Installer:
     def clear_state(self, keep: bool) -> None:
         state = self.state
         dbfile = state / "state.sqlite"
+        for item in (state / "service.lock", state / "server.pem", dbfile):
+            if exists(item) and (
+                item.is_symlink()
+                or not item.is_file()
+                or item.stat().st_nlink != 1
+                or item.stat().st_uid != os.getuid()
+            ):
+                raise RuntimeError(
+                    "Unsafe state file. Restore regular private files before removal."
+                )
         with (state / "service.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if dbfile.exists():
@@ -266,6 +312,7 @@ class Installer:
         (state / "service.lock").unlink()
         if not keep:
             try:
+                self.marker.unlink()
                 state.rmdir()
             except OSError:
                 print("Other files preserved in", state)
