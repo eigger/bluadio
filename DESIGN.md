@@ -247,3 +247,7 @@ CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비�
 | B06 | 미디어 출처 거부, 짧은 TTS, 종료 직후 두 번째 요청 | 잘못된 재인증과 중복 알림 없음, 종료 후 점유 해제 |
 | B07 | 업데이트 실패와 롤백, 제거·재설치 | 자격 증명 재검증, 구세대 명령 차단, 시스템 설정과 기존 bond 보존 |
 | B08 | 프록시 오프라인·분실, HA 재로드와 토큰 폐기 | 임의 인계 없음, 다른 프록시 사용 가능, 격리된 장치의 무단 복귀 차단 |
+
+### S1 전송 형식 보충
+
+[예시](tests/fixtures/v1.json)의 http 항목은 독립적인 요청·응답 예다. 인증 값은 자리표시자다. device_key는 소문자 64자리 hex, device_key_secret은 32바이트의 표준 Base64로 전송한다. scopes는 control과 선택적인 update 문자열 배열이다. If-Match는 큰따옴표로 감싼 route_id다. snapshot도 이벤트 봉투를 사용하고 data에 전체 상태를 담는다. gap은 재구독 시험용이다. 임대 상태는 status, 종료 확인은 termination_confirmed로 표시한다. 204에는 본문이 없다.
