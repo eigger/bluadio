@@ -251,3 +251,9 @@ CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비�
 ### S1 전송 형식 보충
 
 [예시](tests/fixtures/v1.json)의 http 항목은 독립적인 요청·응답 예다. 인증 값은 자리표시자다. device_key는 소문자 64자리 hex, device_key_secret은 32바이트의 표준 Base64로 전송한다. scopes는 control과 선택적인 update 문자열 배열이다. If-Match는 큰따옴표로 감싼 route_id다. snapshot도 이벤트 봉투를 사용하고 data에 전체 상태를 담는다. gap은 재구독 시험용이다. 임대 상태는 status, 종료 확인은 termination_confirmed로 표시한다. 204에는 본문이 없다.
+
+### S2 등록과 검색 설정
+
+최초 설치에서 개인 키와 인증서를 사용자 전용 경로에 함께 생성한다. HA가 대조하는 지문은 DER 인증서의 SHA-256 소문자 hex다. 첫 등록에서 HA가 지문을 미리 표시하고 사용자가 설치 화면과 대조한 뒤 코드만 입력하는 흐름을 목표로 한다. 현행 수동 지문 입력도 지원한다. 재시작과 일반 업데이트에서 같은 인증서를 유지한다. 인증서가 사라지거나 바뀌면 기존 신뢰를 임의로 교체하지 않는다. 로컬 등록 코드는 재시작 시 폐기한다. 원격 세션 삭제는 새 로컬 등록 코드를 유지한다.
+
+인증된 PUT /v1/discovery로 설정이 실제 변경되면 discovery.settings 이벤트의 data에 enabled 불리언을 전달한다. 기존 구독자는 모르는 이벤트도 seq에 포함하고 다음 snapshot의 discovery_enabled로 동기화할 수 있다.

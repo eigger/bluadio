@@ -76,7 +76,13 @@ H2 인수 기준은 로컬 3c3af75의 tests/fixtures/v1.json과 DESIGN.md S1 전
 
 S2 진행 기록 / 6c38ac3 → 42c3a40 / Codex 구현, 별도 Codex 검토자 review가 인증·권한 변경을 정적 독립 검토. 다중 WebSocket 순차 종료 지연을 동시 종료로 수정. WSL2 Ubuntu Python 3.14.4에서 ruff check ., ruff format --check ., mypy src, pytest -q 6 passed, uv build --wheel --offline 성공. 임시 OpenSSL 인증서와 모의 HA로 HTTPS 지문 고정, 코드 만료·5회 제한, 타 관리자·다른 키 거부, 재인증과 폐기, snapshot 일치와 평문 거부 확인. 다중 종료는 모의 연결 3개로 검증. 실제 HA 공동 시험과 ARM64 번들은 미실행.
 
-현재 serve는 로컬 DB만 시작한다. 테스트 전용 API는 빈 media_origins만 허용하고 인증 정보가 메모리에만 있다. 다음 작업은 관리자·키·토큰 검증값과 인증서 보존 및 중단 복구 시험이다. 이후 CLI와 HTTPS를 연결한다.
+S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토자 review가 영속화와 권한 변경을 독립 검토. 원격 DELETE가 로컬 코드까지 무효화한 문제와 복원한 SQLite 파일 권한·링크 검증 누락을 수정하고 변경분 재검토 완료. 로컬 revoke는 코드도 폐기한다.
+
+- WSL2 Ubuntu x86_64 Python 3.14.4에서 ruff check ., ruff format --check ., mypy src, pytest -q 22 passed, uv build --wheel --offline 성공. v1 DB 마이그레이션, 트랜잭션 도중 os._exit 이후 복구, 인증서 손실·교체 시 자동 신뢰 거부, 모의 IPv4 mDNS 광고·해제 확인. 실제 LAN, 전원 차단, OS 재부팅, 재설치, Pi 시험은 남았다.
+- 서비스 2ce2c46 + hass-bluadio 4b50698 api.py. 서비스 CLI가 PATH에 있는 상태에서 각 HA 환경의 python -B tools/ha_smoke.py ../hass-bluadio/custom_components/bluadio/api.py 실행. HA 2026.6.4, 2026.10.4, 2026.12.4 모두 HTTPS 등록, REST와 WS snapshot, discovery.settings, 재시작 후 지문·토큰 유지, 로컬 폐기 후 401 통과. 실제 클라이언트 전송 계층만 사용했다. 전체 HA 설정 흐름과 B01~B08은 미실행.
+- H2 참고 변경. 7fb793f fixture에서 예시 hci0를 adapter-demo로 바꾸고 설계의 어댑터 필드를 보충했다. 메서드와 경로는 동일하다. 현재 HA는 최초 지문과 코드 모두 입력한다. 사용자 요청에 따라 HA가 등록 전 인증서 지문을 자동 표시하고 사용자가 대조·확인 후 코드만 입력하도록 상대 프로젝트에 반영 필요. 확인 전 코드를 전송하지 않는다.
+- 개발 실행은 uv sync --locked 후 uv run bluadio serve, 별도 터미널에서 uv run bluadio enroll 또는 status, doctor, revoke. 기본 127.0.0.1:8787, LAN 시험 시 --host에 해당 IPv4를 지정한다. 등록값을 로그에 남기지 않는다. 인증서는 최초 자동 생성·보존까지 구현했다. 인증서 교체 절차와 장기 갱신 정책은 미확정이다.
+- 다음 작업은 설치 사전 검사와 사용자 systemd 유닛 및 변경 내역에 기반한 제거·복원이다. 설치용 서명 번들과 실제 무인 부팅은 미검증이다.
 
 ## S3. 검색·등록과 단일 실행
 
