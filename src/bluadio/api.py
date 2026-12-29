@@ -1,5 +1,6 @@
 """Single-process enrollment and state API. No hardware permissions."""
 
+import asyncio
 import base64
 import hashlib
 import secrets
@@ -36,8 +37,7 @@ class Control:
         return code
 
     async def close(self, app: web.Application) -> None:
-        for ws in tuple(self.clients):
-            await ws.close(code=1008)
+        await asyncio.gather(*(ws.close(code=1008) for ws in tuple(self.clients)))
 
     async def enroll(self, r: web.Request) -> web.Response:
         if not r.secure:
@@ -111,7 +111,7 @@ class Control:
             self.token_hash = ""
             await self.close(r.app)
             return web.Response(status=204)
-        ws = web.WebSocketResponse(heartbeat=30)
+        ws = web.WebSocketResponse(heartbeat=30, timeout=2)
         await ws.prepare(r)
         if not self.authorized(r):
             await ws.close(code=1008)

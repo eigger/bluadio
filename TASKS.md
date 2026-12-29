@@ -66,6 +66,8 @@
 - [x] API v1의 HTTP 경로 22개와 이벤트 예시를 버전 관리한다. 정상 응답, 401·403·404·409·412·422, 순서 누락, 만료, 중복 ID를 포함한다. H2가 참조할 커밋과 비밀 없는 fixture를 제공한다.
 - [x] 시계, 상태 저장소, BlueZ, 오디오, 업데이트 실행기를 대체 가능한 경계로 분리하고 테스트에서 실제 호스트를 변경하지 않는지 확인한다.
 
+H2 인수 기준은 로컬 3c3af75의 tests/fixtures/v1.json과 DESIGN.md S1 전송 형식 보충. tools/examples.py로 재생성한다. HTTP 22조합과 예시를 고정했으며 실제 구현 범위는 별도다. WSL2 Ubuntu x86_64 Python 3.14.4에서 uv sync 후 ruff check ., ruff format --check ., mypy src, pytest -q (3 passed). 빈 경로에서 CLI 버전과 SIGTERM 종료, 재시작 ID 유지, 가짜 장치 무호출 확인. Python 3.12 하한은 잠정이며 OS별 번들 미검증.
+
 ## S2. 설치 기반과 프록시 등록
 
 - [ ] 전용 데이터 경로·SQLite 마이그레이션, bridge_id와 인증서 보존, 상태 복구를 구현한다. 재부팅·재설치·중단된 쓰기를 시험한다.

@@ -1,9 +1,11 @@
+import asyncio
 import base64
 import hashlib
 import ssl
 import subprocess
 from uuid import uuid4
 
+import pytest
 from aiohttp import ClientSession, Fingerprint, WSMsgType
 from aiohttp.test_utils import TestServer
 
@@ -72,12 +74,38 @@ async def test_https(tmp_path):
             headers = {"Authorization": "Bearer " + result["token"]}
             state = server.make_url("/v1/state")
             assert (await client.get(state, ssl=pin)).status == 401
+            assert (
+                await client.delete(server.make_url("/v1/session"), ssl=pin)
+            ).status == 401
+            from aiohttp import WSServerHandshakeError
+
+            events = server.make_url("/v1/events")
+            with pytest.raises(WSServerHandshakeError) as refused:
+                await client.ws_connect(events, ssl=pin)
+            assert refused.value.status == 401
+            for field, value in (
+                ("controller_id", str(uuid4())),
+                ("device_key_secret", base64.b64encode(bytes(range(32))).decode()),
+            ):
+                body["code"] = service.issue()
+                old = body[field]
+                body[field] = value
+                assert (await enroll()).status == 403
+                body[field] = old
+                assert (await client.get(state, ssl=pin, headers=headers)).status == 200
+            async with client.ws_connect(events, ssl=pin, headers=headers) as previous:
+                await previous.receive_json()
+                body["code"] = service.issue()
+                pending = asyncio.create_task(enroll())
+                assert (await previous.receive(timeout=3)).type == WSMsgType.CLOSE
+                replacement = await (await pending).json()
+            assert (await client.get(state, ssl=pin, headers=headers)).status == 401
+            headers = {"Authorization": "Bearer " + replacement["token"]}
             snapshot = await (await client.get(state, ssl=pin, headers=headers)).json()
             async with client.ws_connect(
                 server.make_url("/v1/events"), ssl=pin, headers=headers
             ) as ws:
                 assert (await ws.receive_json())["data"] == snapshot
-                import asyncio
 
                 revoke = asyncio.create_task(
                     client.delete(
@@ -89,4 +117,32 @@ async def test_https(tmp_path):
             assert (await client.get(state, ssl=pin, headers=headers)).status == 401
     finally:
         await server.close()
+        db.db.close()
+
+
+async def test_plain_http(tmp_path):
+    db = Database(tmp_path / "plain.db")
+    service = Control(Runtime(db, lambda: 0))
+    try:
+        async with TestServer(service.app()) as server, ClientSession() as client:
+            assert (
+                await client.post(server.make_url("/v1/enroll"), json={})
+            ).status == 403
+    finally:
+        db.db.close()
+
+
+async def test_close_concurrently(tmp_path):
+    db = Database(tmp_path / "close.db")
+    service = Control(Runtime(db, lambda: 0))
+    barrier = asyncio.Barrier(3)
+
+    class Slow:
+        async def close(self, code):
+            await barrier.wait()
+
+    try:
+        service.clients.update(Slow() for _ in range(3))
+        await asyncio.wait_for(service.close(service.app()), 1)
+    finally:
         db.db.close()
