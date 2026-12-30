@@ -25,6 +25,7 @@ class Fake:
         self.powered = []
         self.pairs = []
         self.connections = []
+        self.disconnected = []
         self.removed = []
         self.bonds = []
         self.confirm = True
@@ -68,6 +69,7 @@ class Fake:
         await self.gate.wait()
 
     async def disconnect(self, a, address):
+        self.disconnected.append((a, address))
         return self.confirm
 
     async def remove(self, a, address):
@@ -181,7 +183,7 @@ def command(grant, n=1, cmd="play_url"):
     }
 
 
-async def test_discovery(lab):
+async def test_discovery(lab, monkeypatch):
     x = await lab()
     p = x.p
     p.tick(True, False)
@@ -189,9 +191,10 @@ async def test_discovery(lab):
     p.tick(True, True)
     x.clock[0] = 4
     p.tick(True, True)
+    assert not p.scans.tasks and not x.radio.started
     c = await candidate(x)
-    assert sorted(x.radio.started) == ["onboard", "usb"]
-    assert len(p.state()["candidates"]) == 3
+    assert x.radio.started == ["onboard"]
+    assert len(p.state()["candidates"]) == 1
     assert "12:34:56" not in json.dumps(p.state())
     p.tick(False, True)
     assert p.state()["candidates"] == [c]
@@ -199,6 +202,24 @@ async def test_discovery(lab):
     p.tick(False, False)
     assert not p.state()["candidates"]
     assert not x.radio.connections and not x.radio.pairs and not x.radio.plays
+
+    api = Control(x.p.runtime)
+    monkeypatch.setattr(api, "authorized", lambda r: True)
+    async with TestServer(api.app()) as server, ClientSession() as client:
+        assert (await (await client.get(server.make_url("/v1/state"))).json())[
+            "discovery_enabled"
+        ] is False
+        reply = await client.put(
+            server.make_url("/v1/discovery"), json={"enabled": True}
+        )
+        assert reply.status == 200 and await reply.json() == {"enabled": False}
+        assert (await (await client.get(server.make_url("/v1/state"))).json())[
+            "discovery_enabled"
+        ] is False
+        bad = await client.put(
+            server.make_url("/v1/discovery"), json={"enabled": "yes"}
+        )
+        assert bad.status == 422
 
 
 async def test_tombstone_busy_renew(lab):
@@ -232,13 +253,12 @@ async def test_route_retry_and_delete(lab):
     assert x.p.speaker(sid)["name"] == "방"
     assert len(x.radio.pairs) == 1
     with pytest.raises(Fault, match="route_mismatch"):
-        x.p.edit(sid, uid(), {})
+        await x.p.edit(sid, uid(), {})
     assert (
-        x.p.edit(sid, grant["route_id"], {"name_revision": 2, "display_name": None})[
-            "name"
-        ]
-        == "Room"
-    )
+        await x.p.edit(
+            sid, grant["route_id"], {"name_revision": 2, "display_name": None}
+        )
+    )["name"] == "Room"
     result = await x.p.delete(sid, grant["route_id"], True)
     assert result == await x.p.delete(sid, grant["route_id"], True)
     assert len(x.radio.removed) == 1
@@ -727,7 +747,7 @@ async def test_manual_scan_includes_bonded_speakers_only(lab, monkeypatch):
     ):
         await ws.receive_json()
         await api.proxy.refresh()
-        auto_id = api.proxy.scans.start({"onboard"}, auto=True)
+        other_id = api.proxy.scans.start({"onboard"})
         reply = await client.post(
             server.make_url("/v1/scans"), json={"adapter_id": "onboard"}
         )
@@ -742,10 +762,10 @@ async def test_manual_scan_includes_bonded_speakers_only(lab, monkeypatch):
         assert paired[0]["capability"] == "a2dp_sink"
         assert paired[0]["name"] == "Paired Speaker"
         assert not any(c["address_suffix"] == "EE:02" for c in result["candidates"])
-        # Auto scans never include bonded-only entries.
-        auto_result = api.proxy.scans.result(auto_id)
-        assert not any(c.get("paired") for c in auto_result["candidates"])
-        # Subsequent RSSI observation keeps paired=True only on the manual scan.
+        # Other concurrent scans never receive bonded-only entries.
+        other_result = api.proxy.scans.result(other_id)
+        assert not any(c.get("paired") for c in other_result["candidates"])
+        # Subsequent RSSI observation keeps paired=True only on the owning scan.
         api.proxy.scans.observe(
             "onboard",
             {
@@ -758,9 +778,9 @@ async def test_manual_scan_includes_bonded_speakers_only(lab, monkeypatch):
         updated = api.proxy.scans.result(scan_id)["candidates"]
         (entry,) = [c for c in updated if c["address_suffix"] == "EE:01"]
         assert entry["paired"] is True and entry["rssi"] == -50
-        auto_after = api.proxy.scans.result(auto_id)["candidates"]
-        assert not any(c.get("paired") for c in auto_after)
-        # Deleting the manual scan expires its bonded candidate (keeping auto's RSSI find).
+        other_after = api.proxy.scans.result(other_id)["candidates"]
+        assert not any(c.get("paired") for c in other_after)
+        # Deleting the scan expires its bonded candidate (keeping the other's RSSI find).
         assert (
             await client.delete(server.make_url(f"/v1/scans/{scan_id}"))
         ).status == 204
@@ -897,3 +917,414 @@ async def test_service_restart_drains_interrupted_playback_lease(lab):
         assert restarted.acquire(replacement, x.controller)["status"] == "active"
     finally:
         await restarted.stop()
+
+
+async def test_keep_connected_survives_pair_playback_and_stop(lab, monkeypatch):
+    x = await lab()
+    api = Control(x.p.runtime)
+    monkeypatch.setattr(api, "authorized", lambda r: True)
+    async with TestServer(api.app()) as server, ClientSession() as client:
+        await api.proxy.refresh()
+        p = api.proxy
+        c = await candidate(SimpleNamespace(p=p))
+        pair_lease = lease(x)
+        p.acquire(pair_lease, x.controller)
+        sid = pair_lease["speaker_id"]
+        b = {
+            k: pair_lease[k]
+            for k in ("lease_id", "generation", "device_key", "speaker_id")
+        }
+        b.update(
+            request_id=uid(),
+            scan_id=c["scan_id"],
+            candidate_id=c["candidate_id"],
+            name_revision=1,
+            display_name=" 방 ",
+            keep_connected=True,
+        )
+        job = p.pair(b, None)["job_id"]
+        await p.work[pair_lease["lease_id"]]
+        assert p.job(job)["status"] == "succeeded"
+        route_id = p.job(job)["route_id"]
+        assert (await p.wait_release(pair_lease["lease_id"]))["termination_confirmed"]
+        # Stays connected after pairing.
+        assert not x.radio.disconnected
+        assert p.speaker(sid)["connection"] == "connected"
+        assert p.speaker(sid)["keep_connected"] is True
+
+        # Play and finish naturally: MPV stops, lease releases, Bluetooth stays connected.
+        stopped = []
+
+        async def track_stop(target_sid):
+            stopped.append(target_sid)
+
+        x.radio.stop = track_stop
+        x.radio.connections.clear()
+        play1 = lease(x, 2, speaker_id=sid, purpose="playback", route_id=route_id)
+        p.acquire(play1, x.controller)
+        cmd1 = command(play1)
+        p.command(sid, cmd1)
+        await p.work[play1["lease_id"]]
+        assert len(x.radio.connections) == 1
+        await p.finish_playback(play1, cmd1["request_id"], {"error_code": None})
+        assert (await p.wait_release(play1["lease_id"]))["termination_confirmed"]
+        assert stopped == [sid]
+        assert not x.radio.disconnected
+        assert p.speaker(sid)["connection"] == "connected"
+
+        # New playback lease re-verifies connection (AlreadyConnected/reconnect).
+        play2 = lease(x, 3, speaker_id=sid, purpose="playback", route_id=route_id)
+        p.acquire(play2, x.controller)
+        p.command(sid, command(play2))
+        await p.work[play2["lease_id"]]
+        assert len(x.radio.connections) == 2
+
+        # DELETE /v1/leases/{id} without disconnect=true keeps Bluetooth connected.
+        reply = await client.delete(
+            server.make_url(f"/v1/leases/{play2['lease_id']}"),
+            params={"device_key": play2["device_key"], "generation": "3"},
+        )
+        assert reply.status == 200
+        assert (await reply.json())["termination_confirmed"] is True
+        assert not x.radio.disconnected
+        assert p.speaker(sid)["connection"] == "connected"
+
+        # DELETE /v1/leases/{id}?disconnect=true forces Bluetooth disconnect.
+        play3 = lease(x, 4, speaker_id=sid, purpose="playback", route_id=route_id)
+        p.acquire(play3, x.controller)
+        p.command(sid, command(play3))
+        await p.work[play3["lease_id"]]
+        reply = await client.delete(
+            server.make_url(f"/v1/leases/{play3['lease_id']}"),
+            params={
+                "device_key": play3["device_key"],
+                "generation": "4",
+                "disconnect": "true",
+            },
+        )
+        assert reply.status == 200
+        assert (await reply.json())["termination_confirmed"] is True
+        assert x.radio.disconnected == [("onboard", "12:34:56:78:90:AB")]
+        assert p.speaker(sid)["connection"] == "disconnected"
+
+
+async def test_disabling_keep_connected_disconnects_idle_speaker(lab):
+    x = await lab()
+    grant = lease(x)
+    c = await candidate(x)
+    x.p.acquire(grant, x.controller)
+    sid = grant["speaker_id"]
+    b = {k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")}
+    b.update(
+        request_id=uid(),
+        scan_id=c["scan_id"],
+        candidate_id=c["candidate_id"],
+        name_revision=1,
+        display_name="방",
+        keep_connected=True,
+    )
+    job = x.p.pair(b, None)["job_id"]
+    await x.p.work[grant["lease_id"]]
+    await x.p.wait_release(grant["lease_id"])
+    route_id = x.p.job(job)["route_id"]
+    assert x.p.speaker(sid)["connection"] == "connected"
+    assert not x.radio.disconnected
+
+    updated = await x.p.edit(
+        sid,
+        route_id,
+        {"name_revision": 2, "display_name": "방", "keep_connected": False},
+    )
+    assert updated["keep_connected"] is False
+    assert updated["connection"] == "disconnected"
+    assert x.radio.disconnected == [("onboard", "12:34:56:78:90:AB")]
+
+
+async def test_single_connection_adapter_fallback_disconnects_idle_peer(lab):
+    x = await lab()
+    # Register speaker A with keep_connected=True (stays idle & connected on onboard).
+    addr_a = "12:34:56:78:90:AB"
+    addr_b = "12:34:56:78:90:AC"
+    scan = x.p.scans.start({"onboard"})
+    x.p.scans.observe("onboard", {"address": addr_a, "sink": True, "name": "A"})
+    x.p.scans.observe("onboard", {"address": addr_b, "sink": True, "name": "B"})
+    found = {c["address_suffix"]: c for c in x.p.scans.result(scan)["candidates"]}
+
+    async def pair_one(gen, cand, keep):
+        grant = lease(x, gen, device_key=cand["device_key"], speaker_id=uid())
+        x.p.acquire(grant, x.controller)
+        b = {
+            k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")
+        }
+        b.update(
+            request_id=uid(),
+            scan_id=scan,
+            candidate_id=cand["candidate_id"],
+            name_revision=1,
+            keep_connected=keep,
+        )
+        jid = x.p.pair(b, None)["job_id"]
+        await x.p.work[grant["lease_id"]]
+        await x.p.wait_release(grant["lease_id"])
+        return grant["speaker_id"], x.p.job(jid)["route_id"], cand["device_key"]
+
+    sid_a, _, _ = await pair_one(1, found["90:AB"], True)
+    sid_b, route_b, key_b = await pair_one(1, found["90:AC"], False)
+    # Force A to appear idle & connected on onboard, and make first connect to B fail.
+    x.p.speakers[sid_a] = {"connection": "connected"}
+    x.radio.disconnected.clear()
+    attempts = 0
+
+    async def connect_after_free(a, address, valid):
+        nonlocal attempts
+        if address == addr_b:
+            attempts += 1
+            if attempts == 1:
+                raise Fault("disconnected")
+        x.radio.connections.append((a, address))
+
+    x.radio.connect = connect_after_free
+    play_b = lease(
+        x,
+        2,
+        device_key=key_b,
+        speaker_id=sid_b,
+        purpose="playback",
+        route_id=route_b,
+    )
+    x.p.acquire(play_b, x.controller)
+    x.p.command(sid_b, command(play_b))
+    await x.p.work[play_b["lease_id"]]
+    assert attempts == 2
+    assert x.radio.disconnected == [("onboard", addr_a)]
+    assert x.p.speaker(sid_a)["connection"] == "disconnected"
+    assert x.p.speaker(sid_b)["playback"] == "playing"
+
+
+async def test_keep_connected_still_disconnects_on_cancelled_connect(lab):
+    x = await lab()
+    grant = lease(x)
+    c = await candidate(x)
+    x.p.acquire(grant, x.controller)
+    sid = grant["speaker_id"]
+    b = {k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")}
+    b.update(
+        request_id=uid(),
+        scan_id=c["scan_id"],
+        candidate_id=c["candidate_id"],
+        name_revision=1,
+        keep_connected=True,
+    )
+    jid = x.p.pair(b, None)["job_id"]
+    await x.p.work[grant["lease_id"]]
+    await x.p.wait_release(grant["lease_id"])
+    route_id = x.p.job(jid)["route_id"]
+    x.radio.gate.clear()
+    play = lease(x, 2, speaker_id=sid, purpose="playback", route_id=route_id)
+    x.p.acquire(play, x.controller)
+    x.p.command(sid, command(play))
+    await asyncio.sleep(0)
+    x.p.command(sid, command(play, 2, "stop"))
+    assert (await x.p.wait_release(play["lease_id"]))["termination_confirmed"]
+    assert x.radio.disconnected == [("onboard", "12:34:56:78:90:AB")]
+
+
+async def test_keep_connected_failed_reconnect_clears_connected_and_disconnects(lab):
+    x = await lab()
+    grant = lease(x)
+    c = await candidate(x)
+    x.p.acquire(grant, x.controller)
+    sid = grant["speaker_id"]
+    b = {k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")}
+    b.update(
+        request_id=uid(),
+        scan_id=c["scan_id"],
+        candidate_id=c["candidate_id"],
+        name_revision=1,
+        keep_connected=True,
+    )
+    jid = x.p.pair(b, None)["job_id"]
+    await x.p.work[grant["lease_id"]]
+    await x.p.wait_release(grant["lease_id"])
+    route_id = x.p.job(jid)["route_id"]
+    assert x.p.speaker(sid)["connection"] == "connected"
+
+    async def fail_connect(a, address, valid):
+        raise Fault("disconnected")
+
+    x.radio.connect = fail_connect
+    play = lease(x, 2, speaker_id=sid, purpose="playback", route_id=route_id)
+    x.p.acquire(play, x.controller)
+    x.p.command(sid, command(play))
+    await x.p.work[play["lease_id"]]
+    assert (await x.p.wait_release(play["lease_id"]))["termination_confirmed"]
+    assert x.radio.disconnected == [("onboard", "12:34:56:78:90:AB")]
+    assert x.p.speaker(sid)["connection"] == "disconnected"
+    assert x.p.speaker(sid)["error_code"] == "disconnected"
+
+
+async def test_keep_connected_disconnect_query_validation_and_no_leak(lab, monkeypatch):
+    x = await lab()
+    api = Control(x.p.runtime)
+    monkeypatch.setattr(api, "authorized", lambda r: True)
+    p = api.proxy
+    await p.refresh()
+    async with TestServer(api.app()) as server, ClientSession() as client:
+        grant = lease(x)
+        scan = p.scans.start({"onboard"})
+        await asyncio.sleep(0)
+        c = p.scans.result(scan)["candidates"][0]
+        p.acquire(grant, x.controller)
+        sid = grant["speaker_id"]
+        b = {
+            k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")
+        }
+        b.update(
+            request_id=uid(),
+            scan_id=c["scan_id"],
+            candidate_id=c["candidate_id"],
+            name_revision=1,
+            keep_connected=True,
+        )
+        jid = p.pair(b, None)["job_id"]
+        await p.work[grant["lease_id"]]
+        await p.wait_release(grant["lease_id"])
+        route_id = p.job(jid)["route_id"]
+
+        play = lease(x, 2, speaker_id=sid, purpose="playback", route_id=route_id)
+        p.acquire(play, x.controller)
+        p.command(sid, command(play))
+        await p.work[play["lease_id"]]
+        bad = await client.delete(
+            server.make_url(f"/v1/leases/{play['lease_id']}"),
+            params={
+                "device_key": play["device_key"],
+                "generation": "2",
+                "disconnect": "maybe",
+            },
+        )
+        assert bad.status == 422
+        assert p.book.get(play["lease_id"])["status"] == "active"
+        assert play["lease_id"] not in p.disconnecting
+
+        ok = await client.delete(
+            server.make_url(f"/v1/leases/{play['lease_id']}"),
+            params={
+                "device_key": play["device_key"],
+                "generation": "2",
+                "disconnect": "true",
+            },
+        )
+        assert ok.status == 200
+        assert play["lease_id"] not in p.disconnecting
+
+        # Tombstone (no prior acquire) does not leak into disconnecting.
+        ghost = lease(x, 3, speaker_id=sid, purpose="playback", route_id=route_id)
+        reply = await client.delete(
+            server.make_url(f"/v1/leases/{ghost['lease_id']}"),
+            params={
+                "device_key": ghost["device_key"],
+                "generation": "3",
+                "disconnect": "true",
+            },
+        )
+        assert reply.status == 200
+        assert ghost["lease_id"] not in p.disconnecting
+
+
+async def test_edit_disconnect_skipped_when_adapter_busy(lab):
+    x = await lab()
+    grant = lease(x)
+    c = await candidate(x)
+    x.p.acquire(grant, x.controller)
+    sid = grant["speaker_id"]
+    b = {k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")}
+    b.update(
+        request_id=uid(),
+        scan_id=c["scan_id"],
+        candidate_id=c["candidate_id"],
+        name_revision=1,
+        keep_connected=True,
+    )
+    jid = x.p.pair(b, None)["job_id"]
+    await x.p.work[grant["lease_id"]]
+    await x.p.wait_release(grant["lease_id"])
+    route_id = x.p.job(jid)["route_id"]
+
+    # Another speaker owns the adapter while editing keep_connected -> False.
+    other = lease(x, 1, device_key="af" * 32, speaker_id=uid(), purpose="pair")
+    x.p.acquire(other, x.controller)
+    updated = await x.p.edit(
+        sid,
+        route_id,
+        {"name_revision": 2, "display_name": "방", "keep_connected": False},
+    )
+    assert updated["keep_connected"] is False
+    assert not x.radio.disconnected
+    assert updated["connection"] == "connected"
+
+
+async def test_peer_fallback_succeeds_even_if_peer_deleted_mid_disconnect(lab):
+    x = await lab()
+    addr_a = "12:34:56:78:90:AB"
+    addr_b = "12:34:56:78:90:AC"
+    scan = x.p.scans.start({"onboard"})
+    x.p.scans.observe("onboard", {"address": addr_a, "sink": True, "name": "A"})
+    x.p.scans.observe("onboard", {"address": addr_b, "sink": True, "name": "B"})
+    found = {c["address_suffix"]: c for c in x.p.scans.result(scan)["candidates"]}
+
+    async def pair_one(gen, cand, keep):
+        grant = lease(x, gen, device_key=cand["device_key"], speaker_id=uid())
+        x.p.acquire(grant, x.controller)
+        b = {
+            k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")
+        }
+        b.update(
+            request_id=uid(),
+            scan_id=scan,
+            candidate_id=cand["candidate_id"],
+            name_revision=1,
+            keep_connected=keep,
+        )
+        jid = x.p.pair(b, None)["job_id"]
+        await x.p.work[grant["lease_id"]]
+        await x.p.wait_release(grant["lease_id"])
+        return grant["speaker_id"], x.p.job(jid)["route_id"], cand["device_key"]
+
+    sid_a, _, _ = await pair_one(1, found["90:AB"], True)
+    sid_b, route_b, key_b = await pair_one(1, found["90:AC"], False)
+    x.p.speakers[sid_a] = {"connection": "connected"}
+    x.radio.disconnected.clear()
+    attempts = 0
+
+    async def delete_peer_on_disconnect(a, address):
+        x.radio.disconnected.append((a, address))
+        if address == addr_a:
+            with x.p.db:
+                x.p.db.execute("DELETE FROM routes WHERE sid=?", (sid_a,))
+        return True
+
+    async def connect_after_free(a, address, valid):
+        nonlocal attempts
+        if address == addr_b:
+            attempts += 1
+            if attempts == 1:
+                raise Fault("disconnected")
+        x.radio.connections.append((a, address))
+
+    x.radio.disconnect = delete_peer_on_disconnect
+    x.radio.connect = connect_after_free
+    play_b = lease(
+        x,
+        2,
+        device_key=key_b,
+        speaker_id=sid_b,
+        purpose="playback",
+        route_id=route_b,
+    )
+    x.p.acquire(play_b, x.controller)
+    x.p.command(sid_b, command(play_b))
+    await x.p.work[play_b["lease_id"]]
+    assert attempts == 2
+    assert x.radio.disconnected == [("onboard", addr_a)]
+    assert x.p.speaker(sid_b)["playback"] == "playing"
