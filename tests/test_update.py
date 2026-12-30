@@ -560,6 +560,9 @@ class Radio:
     async def bonded(self):
         return []
 
+    def linked(self, adapter, address):
+        return None
+
     async def close(self):
         pass
 

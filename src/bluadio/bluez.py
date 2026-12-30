@@ -73,6 +73,7 @@ class BlueZ:
         self.paths: dict[str, str] = {}
         self.devices: dict[str, dict] = {}
         self.observers: dict[str, Callable[[dict], None]] = {}
+        self.listed = False  # BlueZ has answered, even if it had no adapter.
         self.trace: Callable[[str, dict], None] | None = None
         self.repeated = ("", "")
 
@@ -250,6 +251,7 @@ class BlueZ:
         objects = await self.objects()
         self.devices = {p: props(o[DEVICE]) for p, o in objects.items() if DEVICE in o}
         self.paths = {}
+        self.listed = True
         result = []
         for path, o in objects.items():
             if ADAPTER not in o:
@@ -300,6 +302,17 @@ class BlueZ:
             and SINK in d.get("UUIDs", [])
             and d.get("Adapter") in names
         ]
+
+    def linked(self, adapter: str, address: str) -> bool | None:
+        """Whether BlueZ last reported this speaker connected. None before it did."""
+        if not self.listed:
+            return None
+        path = self.paths.get(adapter)
+        return path is not None and any(
+            d.get("Adapter") == path and bool(d.get("Connected"))
+            for d in self.devices.values()
+            if d.get("Address", "").upper() == address.upper()
+        )
 
     def verify(self, adapter: str, obj: dict) -> dict:
         """The path may belong to another adapter after one was unplugged."""
