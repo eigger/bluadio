@@ -1,4 +1,4 @@
-name: ARM64 package rehearsal
+name: ARM64 package
 on:
   workflow_dispatch:
     inputs:
@@ -7,8 +7,12 @@ on:
         required: true
         type: string
       tag:
-        description: Optional stable tag for the version gate (empty for dev smoke)
+        description: Beta or stable tag for the version gate (empty for dev smoke)
         type: string
+      draft:
+        description: Attach the archive to a draft prerelease. Requires main and a tag
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -21,12 +25,19 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: '3.14'
+          python-version: '3.14.11'
           enable-cache: false
       - name: Check the selected revision
         env:
           CANDIDATE: ${{ inputs.candidate }}
-        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          DRAFT: ${{ inputs.draft }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          if [ "$DRAFT" = true ] && { [ "$GITHUB_REF" != refs/heads/main ] || [ -z "$TAG" ]; }; then
+            echo 'A draft needs the main branch and a tag.' >&2
+            exit 1
+          fi
       - name: Build and exercise the archive with a disposable key
         env:
           CANDIDATE_TAG: ${{ inputs.tag }}
@@ -43,3 +54,34 @@ jobs:
             exit 1
           }
           .venv/bin/python tools/install_smoke.py dist/bluadio
+      - name: Pack the archive
+        run: .venv/bin/python tools/package.py out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+  draft:
+    if: inputs.draft
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: out
+      - name: Create the draft without publishing it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          gh release create "$TAG" out/* --draft --prerelease --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file .github/release-notes.md

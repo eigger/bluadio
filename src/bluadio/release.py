@@ -23,6 +23,7 @@ from .ledger import Fault, require
 from .media import REDIRECTS
 
 API = 1
+STABLE = 2  # Follows development builds and betas of the same version
 LIMIT = 512 * 2**20
 TIMEOUT = ClientTimeout(total=900, connect=10, sock_connect=10, sock_read=30)
 
@@ -52,13 +53,14 @@ def trust() -> Trust | None:
 
 def order(version: str) -> tuple[int, ...]:
     match = re.fullmatch(
-        r"(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:\.dev(\d{1,9}))?",
+        r"(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:(\.dev|b)(\d{1,9}))?",
         version,
     )
     require(match, "manifest_invalid")
     assert match
-    major, minor, patch, dev = match.groups()
-    return (int(major), int(minor), int(patch), dev is None, int(dev or 0))
+    major, minor, patch, kind, number = match.groups()
+    stage = {".dev": 0, "b": 1, None: STABLE}[kind]
+    return (int(major), int(minor), int(patch), stage, int(number or 0))
 
 
 def verify(keys: tuple[str, ...], body: bytes, signature: bytes) -> None:
@@ -107,7 +109,10 @@ def parse(body: bytes) -> Offer:
     """Runs only after the signature has been accepted."""
     try:
         data = json.loads(body)
-        require(data["format"] == 1 and order(data["version"])[3], "manifest_invalid")
+        require(
+            data["format"] == 1 and order(data["version"])[3] == STABLE,
+            "manifest_invalid",
+        )
         apis = tuple(data["supported_api_majors"])
         require(apis and all(type(x) is int for x in apis), "manifest_invalid")
         require(URL(data["release_url"]).scheme == "https", "manifest_invalid")

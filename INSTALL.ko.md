@@ -23,7 +23,9 @@ Linux에서 uv와 Python 빌드 환경을 준비하고 저장소 루트에서 `s
 
 ## 업데이트와 되돌리기
 
-공식 배포가 시작되기 전의 개발 빌드에는 배포 주소와 공개키가 없다. 아래 업데이트 명령은 update_unavailable로 끝나며 아무것도 바꾸지 않는다.
+개발 빌드와 서명 없는 베타에는 배포 주소와 공개키가 없다. 아래 업데이트 명령은 update_unavailable로 끝나며 아무것도 바꾸지 않는다. 설치기는 다른 버전 위에 덮어 설치하지 않는다. 버전을 바꾸려면 재생을 멈추고 `~/.local/bin/bluadio uninstall --keep-data`를 실행한 뒤 새 파일을 설치하고 HA에 다시 등록한다.
+
+다음 명령은 서명 배포가 시작된 뒤 사용한다.
 
 ```sh
 ~/.local/bin/bluadio update --check

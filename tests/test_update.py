@@ -472,6 +472,7 @@ async def test_rejected_list(keys, case):
     [
         {"format": 2},
         {"version": "2.0.0.dev1"},
+        {"version": "2.0.0b1"},
         {"version": "2.0"},
         {"supported_api_majors": []},
         {"release_url": "http://example.org"},
@@ -533,7 +534,15 @@ async def test_failed_preparation_changes_nothing(
 
 @pytest.mark.parametrize(
     "older,newer",
-    [("1.9.0", "1.10.0"), ("1.0.0.dev0", "1.0.0"), ("1.0.0", "1.0.1.dev1")],
+    [
+        ("1.9.0", "1.10.0"),
+        ("1.0.0.dev0", "1.0.0"),
+        ("1.0.0", "1.0.1.dev1"),
+        ("1.0.0.dev9", "1.0.0b1"),
+        ("1.0.0b2", "1.0.0b10"),
+        ("1.0.0b10", "1.0.0"),
+        ("1.0.0", "1.0.1b1"),
+    ],
 )
 def test_version_order(older, newer):
     assert release.order(older) < release.order(newer)

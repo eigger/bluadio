@@ -18,6 +18,8 @@ On Debian trixie install pipewire, pipewire-bin, wireplumber, mpv and ffmpeg. In
 
 ## ARM64 rehearsal
 
-On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass a stable candidate tag check. Never distribute these files.
+On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass the candidate tag check. Never distribute these files.
+
+The manual ARM64 package workflow runs both tests and uploads the archive as a workflow artifact. From main with a tag it can also create a draft prerelease from `.github/release-notes.md`. Publishing stays a separate manual step.
 
 With an active user systemd session run `.venv/bin/python tools/install_smoke.py dist/bluadio` to check installation in a temporary home. Record missing coverage and independently review sensitive changes as described in TASKS.md.

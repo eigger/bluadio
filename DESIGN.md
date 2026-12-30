@@ -214,6 +214,8 @@ bluadio status는 버전·주소·연결 상태, bluadio enroll은 지문과 새
 | .github/dependabot.yml | GitHub Actions와 Python 의존성을 주 단위로 확인한다. 런타임 변경은 실제 설치와 오디오 회귀 검사를 거친다. |
 | .github/workflows/dependabot-auto-merge.yml | main 대상 Dependabot PR의 patch·minor 갱신만 필수 검사 통과 후 스쿼시 병합을 예약한다. PR 코드를 내려받거나 실행하지 않는다. |
 
+첫 베타(vX.Y.ZbN)는 소유자 결정에 따라 서명 없이 GitHub prerelease로 낸다. 압축 파일과 SHA256SUMS만 제공하고 trust.json을 넣지 않으므로 self_update를 알리지 않는다. 아래 서명 요건은 정식 버전부터 적용한다.
+
 버전 원본은 pyproject.toml이다. 태그 vX.Y.Z와 프로그램이 보고하는 service_version은 접두어 v를 제외하고 일치한다. 사용자 파일은 install.sh, bluadio-X.Y.Z-linux-arm64.tar.gz, SHA256SUMS, release.json 및 release.json.sig로 구성한다. 배포 대상은 검증된 OS·ABI 조합만 추가한다. 런타임·MPV 및 라이브러리의 재배포 조건, 소스 제공 의무와 고지를 검토해 번들에 반영한다. 허용되지 않는 파일은 배포하지 않는다.
 
 release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 크기·SHA-256을 기록한다. 설치기는 사전 신뢰된 공개키로 서명과 자산 해시를 검증한 후에만 압축을 푼다. 첫 설치기의 출처와 서명 검증 경로, 키 교체와 폐기 절차를 별도로 문서화한다. 같은 다운로드 위치의 체크섬만으로 출처를 신뢰하지 않는다. 서명 키는 빌드 job과 번들에 포함하지 않는다.

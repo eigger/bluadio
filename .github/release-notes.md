@@ -1,0 +1,14 @@
+**Beta. Not yet tested on real hardware.** Playback through a physical Bluetooth speaker, Raspberry Pi boot, adapter removal and power loss have not been verified. Tests used ARM64 Linux containers, simulated Bluetooth and virtual speakers.
+
+**베타입니다. 실제 기기에서 검증하지 않았습니다.** 실제 Bluetooth 스피커 재생, Raspberry Pi 부팅, 어댑터 제거, 전원 차단은 확인하지 못했습니다. ARM64 Linux 컨테이너와 모의 Bluetooth, 가상 스피커로 시험했습니다.
+
+## Install · 설치
+
+64-bit ARM Debian-based Linux only. Sign in as the audio user and do not use sudo. Follow the [README](https://github.com/eigger/bluadio#first-run) for required packages.
+
+64비트 ARM Debian 계열 Linux 전용입니다. 오디오 사용자로 로그인하고 sudo는 사용하지 마세요. 필요한 패키지는 [README](https://github.com/eigger/bluadio/blob/main/README.ko.md)를 참고하세요.
+
+## Known limits · 제한
+
+- This build is unsigned and cannot update itself. `SHA256SUMS` detects a damaged download. It does not prove who made the file. To move to another version, run `~/.local/bin/bluadio uninstall --keep-data`, install the new file and enroll again in Home Assistant.
+- 서명하지 않은 빌드이며 자동 업데이트를 지원하지 않습니다. `SHA256SUMS`는 다운로드 손상만 확인하며 배포자를 증명하지 않습니다. 다른 버전으로 바꾸려면 `~/.local/bin/bluadio uninstall --keep-data`를 실행하고 새 파일을 설치한 뒤 Home Assistant에 다시 등록하세요.
