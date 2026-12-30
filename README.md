@@ -33,4 +33,4 @@ Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one.
 - Development builds have no update feed. Once signed releases are available, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
 - Remove the HA entry, then run `~/.local/bin/bluadio uninstall`. Add `--keep-data` to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
 
-[Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md)
+[Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md) · [MIT License](LICENSE)
