@@ -330,3 +330,11 @@ M1–M5 검증 기록
 - [x] Linux Docker(`python:3.14-slim`, 비루트 사용자, `dbus-daemon`, `openssl`, `curl`)에서 `ruff check .`, `ruff format --check .`, `mypy src`, `pip check`, `pytest -q` **336개 통과**. `shellcheck install.sh tools/*.sh` 통과.
 - [x] 구현에 참여하지 않은 별도 검토자가 독립 리뷰 후 차단 지적 2건(`45s` vs `55s` 통합 폴링 타임아웃 불일치, `POST /v1/scans` 8초 예산·`busy` 선검사·예외 처리)을 반영했고 재검토에서 `APPROVE`를 받았다.
 - [ ] 실기기에서 페어링 중 A2DP 연결 확인, 실패 시 재추가, 이미 페어링된 스피커의 수동 검색·등록을 확인한다.
+
+## 다중 프로필 스피커 연결 해제(`Disconnect`) 폴백
+
+- [x] `BlueZ.disconnect()`에서 `DisconnectProfile(A2DP Sink)` 이후에도 `Connected`가 `True`이거나 프로필 해제가 실패(`adapter_unavailable` 제외)하면 `Device1.Disconnect()`로 전체 연결을 끊도록 수정했다. `STEPS`에 `"Disconnect"`를 추가해 로그/추적에 남기고, `Proxy.drain()` 제한 시간을 8초에서 12초로 올려 순차 해제 호출이 중간 취소되지 않게 했다.
+- [x] 실기기(`B0:AA`)에서 `DisconnectProfile B0:AA done`이 0.2초 간격으로 반복되며 임대가 `draining`에 고정되던 문제의 근본 원인을 수정했다.
+- [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus-daemon`, `openssl`, `curl`)에서 `ruff check/format`, `mypy src`, `pip check`, `pytest -q` **340개 통과**. `shellcheck` 통과.
+- [x] 별도 검토자의 독립 리뷰 차단 지적 2건(`drain()` 8초 → 12초 상향, `TimeoutError` 시 `Disconnect` 미호출 단언 추가)과 `adapter_unavailable` 즉시 재전달을 반영한 뒤 재검토에서 `APPROVE`를 받았다.
+- [ ] 실기기(`B0:AA`)에서 재생 종료·정지·페어링 확인 직후 정상 해제되는지 검증한다.

@@ -22,7 +22,14 @@ LIMIT = 32  # For the search and Pair. Ending them must fit in the 55 s job.
 
 
 NOTED = ("Paired", "Connected", "ServicesResolved")
-STEPS = ("Pair", "CancelPairing", "ConnectProfile", "DisconnectProfile", "RemoveDevice")
+STEPS = (
+    "Pair",
+    "CancelPairing",
+    "ConnectProfile",
+    "DisconnectProfile",
+    "Disconnect",
+    "RemoveDevice",
+)
 
 
 def ending(path: str) -> str:
@@ -494,7 +501,14 @@ class BlueZ:
         try:
             path, d = await self.device(adapter, address)
             if d.get("Connected"):
-                await self.call(path, DEVICE, "DisconnectProfile", "s", [SINK])
+                try:
+                    await self.call(path, DEVICE, "DisconnectProfile", "s", [SINK])
+                except Fault as exc:
+                    if exc.code == "adapter_unavailable":
+                        raise
+                path, d = await self.device(adapter, address)
+            if d.get("Connected"):
+                await self.call(path, DEVICE, "Disconnect")
                 _, d = await self.device(adapter, address)
             return d.get("Connected") is False
         except Fault as exc:
