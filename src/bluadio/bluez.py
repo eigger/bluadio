@@ -101,6 +101,13 @@ class BlueZ:
         if not reply:
             raise TimeoutError
         if reply.message_type != MessageType.METHOD_RETURN:
+            if (
+                member == "ConnectProfile"
+                and reply.sender == self.owner
+                and reply.error_name == "org.bluez.Error.AlreadyConnected"
+            ):
+                self.note(member, path, body, "")
+                return []
             self.note(member, path, body, str(reply.error_name))
             if member in ("Pair", "ConnectProfile") and (
                 reply.sender != self.owner
