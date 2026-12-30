@@ -70,6 +70,7 @@ class Runtime:
     audio: Audio | None = None
     update: "Updater | None" = None
     outputs: Callable[[], Awaitable[list[dict]]] | None = None
+    output_options: Callable[[str, str], list[str]] | None = None
 
 
 class Database:

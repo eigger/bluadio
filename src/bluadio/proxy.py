@@ -11,6 +11,7 @@ from uuid import uuid4
 from .ledger import Fault, Ledger, integer, lookup, require, signature, uuid
 from .media import allowed
 from .player import FILTERS
+from .quality import CODECS, WIRED
 from .runtime import Database, Runtime
 from .scans import Scans
 
@@ -67,12 +68,14 @@ class Proxy:
         self.local: set[str] = set()  # Adapters used from the terminal.
         self.disconnecting: set[str] = set()
         self.told: dict[str, str] = {}  # Each speaker's connection last announced.
+        self.reported_options: dict[str, list[str]] = {}
         self.output_misses = 0
         self.missed = 0  # Refreshes in a row that BlueZ did not answer.
 
     def emit(self, kind: str, data: dict) -> None:
         if kind in ("speaker.added", "speaker.updated") and "connection" in data:
             self.told[data["speaker_id"]] = data["connection"]
+            self.reported_options[data["speaker_id"]] = data.get("output_options", [])
         self.publish(kind, data)
 
     def linked(self, adapter: str, address: str) -> bool | None:
@@ -161,13 +164,20 @@ class Proxy:
         live = {x["speaker_id"] for x in self.book.live()}
         rows = self.db.execute("SELECT sid, body, address FROM routes").fetchall()
         self.told = {sid: self.told[sid] for sid, *_ in rows if sid in self.told}
+        self.reported_options = {
+            sid: self.reported_options[sid]
+            for sid, *_ in rows
+            if sid in self.reported_options
+        }
         for sid, body, address in rows:
             route = json.loads(body)
-            if sid in live or self.linked(route["adapter_id"], address) is None:
+            if sid not in live and self.linked(route["adapter_id"], address) is None:
                 continue
             speaker = self.speaker(sid)
             known = {**route, **self.speakers.get(sid, {})}["connection"]
-            if speaker["connection"] != self.told.get(sid, known):
+            if (
+                sid not in live and speaker["connection"] != self.told.get(sid, known)
+            ) or speaker["output_options"] != self.reported_options.get(sid, []):
                 self.emit("speaker.updated", speaker)
 
     async def monitor(self) -> None:
@@ -271,20 +281,28 @@ class Proxy:
             **route,
             **self.speakers.get(sid, {}),
             "player_extensions": 1,
+            "output_preferences": 1,
             "position": None,
             "duration": None,
             "seekable": None,
         }
+        (address,) = self.db.execute(
+            "SELECT address FROM routes WHERE sid=?", (sid,)
+        ).fetchone()
         if "connection" not in self.speakers.get(sid, {}) or not any(
             x["speaker_id"] == sid for x in self.book.live()
         ):
             # Only reported. Playback decides from what it connected itself.
-            (address,) = self.db.execute(
-                "SELECT address FROM routes WHERE sid=?", (sid,)
-            ).fetchone()
             linked = self.linked(route["adapter_id"], address)
             if linked is not None:
                 state["connection"] = "connected" if linked else "disconnected"
+        state["output_options"] = (
+            self.runtime.output_options(route["adapter_id"], address)
+            if self.runtime.output_options
+            and not self.output_misses
+            and state["connection"] == "connected"
+            else []
+        )
         if self.runtime.audio and state["playback"] != "idle":
             state.update(self.runtime.audio.progress(sid))
         return state
@@ -746,6 +764,8 @@ class Proxy:
             mode = args.get("sound_mode", "Flat" if cmd == "play_url" else None)
             require(isinstance(mode, str) and mode in FILTERS)
         if cmd == "play_url":
+            options = WIRED if lease["adapter_id"].startswith("pw-") else CODECS
+            require(args.get("output_preference", "auto") in ("auto", *options))
             require(type(args.get("hold_at_end", False)) is bool)
             volume = args.get("volume", 0)
             require(type(volume) in (float, int) and 0 <= volume <= 1)

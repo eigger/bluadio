@@ -184,7 +184,7 @@ class Graph:
             await process.wait()
 
 
-async def wired_outputs() -> list[dict]:
+async def snapshot() -> Graph:
     process = await asyncio.create_subprocess_exec(
         "pw-dump",
         "--no-colors",
@@ -203,6 +203,10 @@ async def wired_outputs() -> list[dict]:
         raise Fault("sink_missing")
     graph = Graph()
     graph.apply(json.loads(raw))
+    return graph
+
+
+def wired_outputs(graph: Graph) -> list[dict]:
     return [
         {
             "adapter_id": key,

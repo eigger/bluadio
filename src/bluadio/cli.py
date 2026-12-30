@@ -17,12 +17,13 @@ from aiohttp import web
 from .api import Control
 from .bluez import BlueZ
 from .discovery import addresses, advertise
-from .graph import wired_outputs
+from .graph import Graph, snapshot, wired_outputs
 from .host import Host, diagnostics
 from .install import Installer
 from .ledger import Fault
 from .local import Local
 from .player import Player
+from .quality import supported
 from .release import trust
 from .runtime import Database, Runtime
 from .terminal import LOCAL, converse, debug, logs
@@ -192,6 +193,19 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                 return session.origins if session and session.token_hash else []
 
             player = Player(lambda a: radio.paths.get(a), origins)
+            current = Graph()
+
+            async def outputs() -> list[dict]:
+                nonlocal current
+                current = await snapshot()
+                return wired_outputs(current)
+
+            def options(adapter: str, address: str) -> list[str]:
+                wired = adapter.startswith("pw-")
+                path = adapter if wired else radio.paths.get(adapter)
+                sink = current.sink(path, address) if path else None
+                return supported(current, sink, wired) if sink else []
+
             installer = Installer(Path.home(), Host())
             updater = (
                 Updater(installer, trust(), version("bluadio"))
@@ -199,7 +213,9 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                 else None
             )
             await serve(
-                Runtime(store, time.monotonic, radio, player, updater, wired_outputs),
+                Runtime(
+                    store, time.monotonic, radio, player, updater, outputs, options
+                ),
                 stop,
                 path,
                 host,
