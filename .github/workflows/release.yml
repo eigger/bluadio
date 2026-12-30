@@ -29,6 +29,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
+          # Rerunning this for a finished release must not withdraw it.
+          if [ "$(gh release view "$TAG" --json assets --jq '.assets | length')" != 0 ]; then
+            echo "::error::$TAG already has files. To finish it, run this workflow from main with the tag."
+            exit 1
+          fi
           # As the latest release it would break installs and updates while empty.
           gh release edit "$TAG" --prerelease
           gh workflow run release.yml --ref main -f tag="$TAG"
@@ -59,17 +64,10 @@ jobs:
             git merge-base --is-ancestor HEAD origin/main || fail "$TAG is not on main."
             grep -Fqx "version = \"${TAG#v}\"" pyproject.toml ||
               fail "pyproject.toml at $TAG has another version."
-            state=$(gh release view "$TAG" --json isDraft,isPrerelease,assets \
-              --jq '"\(.isDraft) \(.isPrerelease) \(.assets | length)"') ||
-              fail "Publish a release for $TAG first."
-            # Never replace files that users may already have.
-            case "$TAG $state" in
-              *' true true '* | *' true false '*) fail "$TAG is still a draft. Publish it first." ;;
-              *b*' false true '[0-2]) ;;
-              *b*) fail "$TAG already has its files." ;;
-              *' false true '* | *' false false 0') ;;
-              *) fail "$TAG has already been distributed." ;;
-            esac
+            # GitHub refuses release edits by this workflow in that case.
+            git diff --quiet HEAD origin/main -- .github/workflows ||
+              fail "Workflows on main changed after $TAG. Release a new version from main."
+            sh tools/release_ready.sh "$TAG"
           fi
           echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
   package:
@@ -173,6 +171,8 @@ jobs:
               notes=.github/release-notes.md
               ;;
           esac
+          # Another run may have finished this release since the first check.
+          sh tools/release_ready.sh "$TAG"
           # Text written by the owner stays.
           body=$(gh release view "$TAG" --json body --jq .body)
           if [ -z "$(printf %s "$body" | tr -d '[:space:]')" ]; then
@@ -182,5 +182,12 @@ jobs:
           gh release upload "$TAG" out/* --clobber
           case $TAG in
             *b*) ;;
-            *) gh release edit "$TAG" --prerelease=false --latest ;;
+            *)
+              # Finishing an older version late must not replace a newer one.
+              current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) || current=v0
+              newest=$(printf '%s\n' "$current" "$TAG" | sort -V | tail -n 1)
+              latest=false
+              if [ "$newest" = "$TAG" ]; then latest=true; fi
+              gh release edit "$TAG" --prerelease=false --latest="$latest"
+              ;;
           esac
