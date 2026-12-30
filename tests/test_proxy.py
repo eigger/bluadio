@@ -26,6 +26,7 @@ class Fake:
         self.pairs = []
         self.connections = []
         self.removed = []
+        self.bonds = []
         self.confirm = True
         self.new = True
         self.plays = []
@@ -46,6 +47,9 @@ class Fake:
 
     async def power(self, a):
         self.powered.append(a)
+
+    async def bonded(self):
+        return list(self.bonds)
 
     async def scan(self, a, observe):
         self.started.append(a)
@@ -155,6 +159,7 @@ async def register(x, sid=None):
     b, j = await submit(x, grant)
     await x.p.work[grant["lease_id"]]
     assert x.p.job(j)["status"] == "succeeded"
+    assert x.radio.connections[-1] == ("onboard", "12:34:56:78:90:AB")
     assert (await x.p.wait_release(grant["lease_id"]))["termination_confirmed"]
     return lease(
         x,
@@ -293,6 +298,7 @@ async def test_replay_and_restart(lab):
 async def test_cancel_connect(lab):
     x = await lab()
     grant = await register(x)
+    x.radio.connections.clear()
     p = x.p
     p.acquire(grant, x.controller)
     sid = grant["speaker_id"]
@@ -334,6 +340,7 @@ async def test_three_proxies(lab):
 async def test_immediate_stop_before_scheduler(lab):
     x = await lab()
     grant = await register(x)
+    x.radio.connections.clear()
     p = x.p
     p.acquire(grant, x.controller)
     x.radio.confirm = False
@@ -649,3 +656,189 @@ async def test_waking_an_adapter_ends_when_bluez_hangs(lab, monkeypatch):
     async with real(2):
         await x.p.wake({"onboard"})
     assert limits == [8] and x.p.off() == {"onboard"}
+
+
+async def test_pair_requires_connect_and_cleans_new_bond(lab):
+    x = await lab()
+
+    async def refuse(*args):
+        raise Fault("disconnected")
+
+    x.radio.connect = refuse
+    grant = lease(x)
+    _, j = await submit(x, grant)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.job(j)["status"] == "failed"
+    assert x.p.job(j)["error_code"] == "disconnected"
+    assert not x.p.state()["speakers"]
+    assert x.radio.removed == [("onboard", "12:34:56:78:90:AB")]
+
+
+async def test_pair_connect_failure_keeps_existing_bond(lab):
+    x = await lab()
+    x.radio.new = False
+
+    async def refuse(*args):
+        raise Fault("disconnected")
+
+    x.radio.connect = refuse
+    grant = lease(x)
+    _, j = await submit(x, grant)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.job(j)["status"] == "failed"
+    assert x.p.job(j)["error_code"] == "disconnected"
+    assert not x.p.state()["speakers"]
+    assert not x.radio.removed
+
+
+async def test_pair_connect_timeout_quarantines_without_remove(lab):
+    x = await lab()
+
+    async def hang(*args):
+        raise TimeoutError
+
+    x.radio.connect = hang
+    grant = lease(x)
+    _, j = await submit(x, grant)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.job(j)["status"] == "failed"
+    assert x.p.job(j)["error_code"] == "timeout"
+    assert not x.p.state()["speakers"]
+    assert not x.radio.removed
+    assert x.p.db.execute(
+        "SELECT 1 FROM radio_pending WHERE lid=?", (grant["lease_id"],)
+    ).fetchone()
+    assert not (await x.p.wait_release(grant["lease_id"]))["termination_confirmed"]
+
+
+async def test_manual_scan_includes_bonded_speakers_only(lab, monkeypatch):
+    x = await lab()
+    bonded_addr = "AA:BB:CC:DD:EE:01"
+    x.radio.bonds = [
+        ("onboard", bonded_addr, "Paired Speaker", True),
+        ("usb", "AA:BB:CC:DD:EE:02", "Other Adapter", False),
+    ]
+    api = Control(x.p.runtime)
+    monkeypatch.setattr(api, "authorized", lambda r: True)  # No TLS here.
+    async with (
+        TestServer(api.app()) as server,
+        ClientSession() as client,
+        client.ws_connect(server.make_url("/v1/events")) as ws,
+    ):
+        await ws.receive_json()
+        await api.proxy.refresh()
+        auto_id = api.proxy.scans.start({"onboard"}, auto=True)
+        reply = await client.post(
+            server.make_url("/v1/scans"), json={"adapter_id": "onboard"}
+        )
+        assert reply.status == 202
+        scan_id = (await reply.json())["scan_id"]
+        result = await (
+            await client.get(server.make_url(f"/v1/scans/{scan_id}"))
+        ).json()
+        paired = [c for c in result["candidates"] if c["address_suffix"] == "EE:01"]
+        assert len(paired) == 1
+        assert paired[0]["paired"] is True
+        assert paired[0]["capability"] == "a2dp_sink"
+        assert paired[0]["name"] == "Paired Speaker"
+        assert not any(c["address_suffix"] == "EE:02" for c in result["candidates"])
+        # Auto scans never include bonded-only entries.
+        auto_result = api.proxy.scans.result(auto_id)
+        assert not any(c.get("paired") for c in auto_result["candidates"])
+        # Subsequent RSSI observation keeps paired=True only on the manual scan.
+        api.proxy.scans.observe(
+            "onboard",
+            {
+                "address": bonded_addr,
+                "name": "Paired Speaker",
+                "sink": True,
+                "rssi": -50,
+            },
+        )
+        updated = api.proxy.scans.result(scan_id)["candidates"]
+        (entry,) = [c for c in updated if c["address_suffix"] == "EE:01"]
+        assert entry["paired"] is True and entry["rssi"] == -50
+        auto_after = api.proxy.scans.result(auto_id)["candidates"]
+        assert not any(c.get("paired") for c in auto_after)
+        # Deleting the manual scan expires its bonded candidate (keeping auto's RSSI find).
+        assert (
+            await client.delete(server.make_url(f"/v1/scans/{scan_id}"))
+        ).status == 204
+        assert not any(
+            c["scan_id"] == scan_id or c.get("paired")
+            for c in api.proxy.state()["candidates"]
+        )
+
+
+async def test_manual_scan_bonded_errors_and_busy_guards(lab, monkeypatch):
+    x = await lab()
+    bonded_calls = 0
+
+    async def broken_bonded():
+        nonlocal bonded_calls
+        bonded_calls += 1
+        raise RuntimeError("dbus hiccup")
+
+    x.radio.bonded = broken_bonded
+    api = Control(x.p.runtime)
+    monkeypatch.setattr(api, "authorized", lambda r: True)
+    async with TestServer(api.app()) as server, ClientSession() as client:
+        await api.proxy.refresh()
+        # Unexpected bonded() failure still returns 202 and starts the scan.
+        reply = await client.post(
+            server.make_url("/v1/scans"), json={"adapter_id": "onboard"}
+        )
+        assert reply.status == 202 and bonded_calls == 1
+        # Busy / maintenance skips bonded() completely.
+        api.proxy.maintenance = True
+        reply = await client.post(
+            server.make_url("/v1/scans"), json={"adapter_id": "onboard"}
+        )
+        assert reply.status == 409 and bonded_calls == 1
+
+
+async def test_pair_connect_cleanup_quarantines_and_preserves_bond_missing(lab):
+    x = await lab()
+
+    async def refuse(*args):
+        raise Fault("disconnected")
+
+    async def remove_gone(*args):
+        raise Fault("bond_missing")
+
+    x.radio.connect = refuse
+    x.radio.remove = remove_gone
+    grant = lease(x)
+    _, j = await submit(x, grant)
+    await x.p.work[grant["lease_id"]]
+    # Already-gone bond preserves the original connect failure code.
+    assert x.p.job(j)["error_code"] == "disconnected"
+    assert (await x.p.wait_release(grant["lease_id"]))["termination_confirmed"]
+
+    async def remove_timeout(*args):
+        raise TimeoutError
+
+    x.radio.remove = remove_timeout
+    grant2 = lease(x, 2)
+    _, j2 = await submit(x, grant2)
+    await x.p.work[grant2["lease_id"]]
+    assert x.p.job(j2)["error_code"] == "bond_cleanup_failed"
+    assert x.p.db.execute(
+        "SELECT 1 FROM radio_pending WHERE lid=?", (grant2["lease_id"],)
+    ).fetchone()
+
+
+async def test_pair_invalid_after_connect_removes_new_bond(lab):
+    x = await lab()
+
+    async def expire_during_connect(a, address, valid):
+        x.clock[0] = 20
+
+    x.radio.connect = expire_during_connect
+    grant = lease(x)
+    _, j = await submit(x, grant)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.job(j)["status"] == "failed"
+    assert x.p.job(j)["error_code"] == "lease_expired"
+    assert not x.p.state()["speakers"]
+    assert x.radio.removed == [("onboard", "12:34:56:78:90:AB")]

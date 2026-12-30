@@ -245,6 +245,7 @@ async def test_failure_is_kept_after_release(lab):  # noqa: F811
 async def test_denied_source_never_connects(lab):  # noqa: F811
     x = await lab()
     grant = await register(x)
+    x.radio.connections.clear()
     x.p.acquire(grant, x.controller)
     body = command(grant)
     body["args"] = {"url": "https://evil.example/a", "volume": 1, "muted": False}

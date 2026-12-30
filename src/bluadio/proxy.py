@@ -381,13 +381,16 @@ class Proxy:
             return self.book.valid(lid) and a in self.scans.available()
 
         try:
-            async with asyncio.timeout(40):
+            async with asyncio.timeout(55):
                 await self.yield_scan(a)
                 require(valid(), "lease_expired", 409)
                 self.scans.candidate(b, lease)
                 name = self.scans.found[b["candidate_id"]]["data"]["name"]
                 with self.pending(lid):
                     made = await self.radio.pair(a, address, valid)
+                require(valid(), "lease_expired", 409)
+                with self.pending(lid):
+                    await self.radio.connect(a, address, valid)
                 require(valid(), "lease_expired", 409)
                 display = alias(b.get("display_name"))
                 route = str(uuid4())
@@ -442,9 +445,18 @@ class Proxy:
                         else "failed",
                         code,
                     )
-                if made:
+                quarantined = self.db.execute(
+                    "SELECT 1 FROM radio_pending WHERE lid=? AND boot IN (?, '')",
+                    (lid, self.boot),
+                ).fetchone()
+                if made and not quarantined:
                     try:
-                        await self.radio.remove(a, address)
+                        with self.pending(lid):
+                            await self.radio.remove(a, address)
+                    except Fault as cleanup:
+                        if cleanup.code != "bond_missing":
+                            with self.db:
+                                self.book.finish(rid, "failed", "bond_cleanup_failed")
                     except Exception:
                         with self.db:
                             self.book.finish(rid, "failed", "bond_cleanup_failed")

@@ -375,3 +375,49 @@ async def test_failed_search_is_not_reported_as_a_missing_speaker():
     radio.scan = AsyncMock(side_effect=Fault("disconnected"))
     with pytest.raises(Fault, match="adapter_unavailable"):
         await radio.pair("a", "address", lambda: True)
+
+
+async def test_bonded_filters_random_and_missing_addresses():
+    radio = BlueZ()
+    radio.open = AsyncMock()
+    radio.objects = AsyncMock(
+        return_value={
+            "/a": {
+                ADAPTER: {
+                    "Address": Variant("s", "02:00:00:00:00:01"),
+                    "Powered": Variant("b", True),
+                }
+            },
+            "/good": {
+                DEVICE: {
+                    "Address": Variant("s", "02:00:00:00:00:02"),
+                    "AddressType": Variant("s", "public"),
+                    "Name": Variant("s", "Living Room"),
+                    "UUIDs": Variant("as", [SINK]),
+                    "Adapter": Variant("o", "/a"),
+                    "Paired": Variant("b", True),
+                    "Connected": Variant("b", True),
+                }
+            },
+            "/random": {
+                DEVICE: {
+                    "Address": Variant("s", "C2:00:00:00:00:03"),
+                    "AddressType": Variant("s", "random"),
+                    "Name": Variant("s", "BLE"),
+                    "UUIDs": Variant("as", [SINK]),
+                    "Adapter": Variant("o", "/a"),
+                    "Paired": Variant("b", True),
+                }
+            },
+            "/no_addr": {
+                DEVICE: {
+                    "UUIDs": Variant("as", [SINK]),
+                    "Adapter": Variant("o", "/a"),
+                    "Paired": Variant("b", True),
+                }
+            },
+        }
+    )
+    bonded = await radio.bonded()
+    assert len(bonded) == 1
+    assert bonded[0][1:] == ("02:00:00:00:00:02", "Living Room", True)
