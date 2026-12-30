@@ -486,6 +486,17 @@ async def scenarios(lab):
     print("ok absent speaker")
 
     await lab.play(player, "B", base + "/long", volume=1)
+    original = player.active["B"]
+    for mode in ("Voice", "Bass", "Flat"):
+        await player.command(
+            "B", "", "", "sound_mode", {"sound_mode": mode}, None, None
+        )
+        assert await lab.level("B") > 0
+    await player.command(
+        "B", "", "", "announce", {"url": base + "/short"}, lambda: True, None
+    )
+    assert player.active["B"] is original and not player.overlays
+    print("ok filters and announcement resume on the same decoder")
     loud = await lab.level("B")
     assert loud > 15000 and await lab.level("A") == 0, loud
     await player.command("B", "", "", "volume_set", {"volume": 0.5}, None, None)

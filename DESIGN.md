@@ -29,7 +29,7 @@
 | 재생 | 스피커별 MPV 프로세스와 전용 JSON IPC 소켓. 기본 설정·영상·외부 스크립트 비활성화. 사용자 전용 런타임 디렉터리 사용 |
 | 상태 | 연결과 재생을 별개로 관리. MPV file-loaded, pause, volume, mute, end-file 및 프로세스 종료를 관찰해 실제 상태 전달 |
 
-스피커 여러 대를 등록할 수 있다. 첫 버전은 어댑터당 활성 재생 한 대로 제한한다. 일시정지 중에도 점유한다. 같은 어댑터의 용량을 초과하는 재생 요청은 busy로 거절한다. 서로 다른 어댑터는 각각 독립 재생할 수 있도록 설계한다. 같은 어댑터의 다중 출력은 아래 검증을 통과한 조합에서만 선택적으로 허용한다. 그룹 간 정밀 동기화와 안내 후 복원은 후속 범위다.
+스피커 여러 대를 등록할 수 있다. 첫 버전은 어댑터당 활성 재생 한 대로 제한한다. 일시정지 중에도 점유한다. 같은 어댑터의 용량을 초과하는 재생 요청은 busy로 거절한다. 서로 다른 어댑터는 각각 독립 재생할 수 있도록 설계한다. 같은 어댑터의 다중 출력은 아래 검증을 통과한 조합에서만 선택적으로 허용한다. 그룹 간 정밀 동기화는 후속 범위다. 안내 후 복원은 M3을 따른다.
 
 스피커별 명령을 직렬화한다. 새 재생과 정지는 진행 중인 연결을 취소할 수 있다. 동일 임대에서 곡을 바꿀 때는 command_seq로 이전 곡의 이벤트를 무시한다. 임대 세대는 HA만 부여한다. 연결 대기는 재시도 포함 최대 20초다. 재생 도중 연결이 끊기면 출력을 중단하고 오류를 전달한다. 복구 후 오래된 알림을 다시 재생하지 않는다. 서비스 재시작 시 등록과 복구 기록을 읽고 재생은 재개하지 않는다.
 
@@ -95,7 +95,7 @@ HA가 device_key마다 발급한 speaker_id(UUID)는 모든 경로에서 같다.
 | DELETE /v1/speakers/{speaker_id} | If-Match로 route_id를 확인 후 경로 제거. unpair=true일 때 Bluadio가 만든 bond만 해제 시도 |
 | GET /v1/events | WebSocket 연결 후 첫 메시지는 전체 snapshot, 이후 변경 이벤트 |
 
-명령은 switch_to(expected_active_id), connect, disconnect, play_url(url), pause, resume, stop, volume_set(volume 0~1), mute_set(muted), seek(position 초, 0.4.0에서 추가)이다. play_url은 기존 트랙을 교체한다. 명령은 위 영속 중복 방지 규칙을 따른다. 202는 접수만 뜻한다.
+명령은 switch_to(expected_active_id), connect, disconnect, play_url(url), pause, resume, stop, volume_set(volume 0~1), mute_set(muted), seek(position 초, 0.4.0에서 추가)이며 확장 명령은 M3과 M5에 정의한다. play_url은 기존 트랙을 교체한다. 명령은 위 영속 중복 방지 규칙을 따른다. 202는 접수만 뜻한다.
 
 스피커 상태 필드는 bond_state(paired/missing/unknown), device_key, speaker_id, route_id, adapter_id, name_revision, name, display_name, device_name, connection(disconnected/connecting/connected), playback(idle/buffering/playing/paused), volume, muted, error_code, position과 duration(초, 모르면 null, 0.3.0에서 추가), seekable(이동할 수 있는 [시작, 끝] 초, 없으면 null, 0.4.0에서 추가)과 활성 작업의 lease_id, generation, command_seq(없으면 null)다. 이벤트는 epoch, seq, type, data를 담는다. speaker.added와 speaker.updated는 전체 스피커 상태, speaker.removed는 speaker_id와 route_id, command.finished는 request_id, speaker_id, lease_id, generation, command_seq, error_code(성공 시 null)를 전달한다. 재시작마다 epoch를 바꾸고 이벤트별 seq를 증가시킨다. 간격이 생기면 재구독하여 snapshot으로 교체한다.
 
@@ -318,3 +318,20 @@ CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비�
 - 복구가 세 번 실패하면 restore_failed로 끝내고 두 실행 파일과 백업 DB를 남긴다. 업데이트에 성공하면 백업 DB의 행을 지우고 스키마만 남긴다.
 - rollback은 직전에 정상 동작한 버전 하나로만 돌아간다. 서비스가 멈춰 있어도 실행할 수 있다.
 - GET /v1/update의 status는 결과를 10분간 보여준 뒤 idle로 돌아간다. request_id와 error_code는 다음 작업까지 남는다. 작업 결과는 GET /v1/requests/{request_id}에서 계속 조회한다. 되돌린 업데이트는 failed로 기록한다. 상태가 바뀌면 update.updated 이벤트로 같은 내용을 보낸다.
+
+## 미디어 플레이어 확장 (M1–M5)
+
+목표는 기존 PLAY_MEDIA, BROWSE_MEDIA, PLAY, PAUSE, STOP, VOLUME_SET, VOLUME_MUTE, 조건부 SEEK에 다음 10개 기능을 더하는 것이다. 전원, 입력 선택, 그룹은 제외한다.
+
+1. HA는 VOLUME_STEP과 요청자가 제공한 표시 정보를 처리한다. URL과 재생 목록은 저장하지 않는다.
+2. HA가 스피커별 메모리 대기열과 PREVIOUS_TRACK, NEXT_TRACK, CLEAR_PLAYLIST, MEDIA_ENQUEUE, REPEAT_SET, SHUFFLE_SET을 관리한다. 수동 전환은 기존 play_url을 사용한다. 확장 프록시만 play_url의 선택 인자 hold_at_end를 받아 정상 종료 후 최대 15초간 같은 임대를 유지하고 completed_request_id를 보고한다. HA는 현재 재생 요청과 임대·세대가 일치할 때 한 번만 이어 재생한다. 오류·중지·재시작·소유권 변경은 자동 재생의 근거가 될 수 없다.
+3. MEDIA_ANNOUNCE는 활성 트랙을 프록시에서 잠시 멈추고 동일 출력에서 안내 후 원래 상태를 복구한다. 정지·교체·임대 만료가 우선한다.
+4. SEARCH_MEDIA는 HA 미디어 소스의 오디오 검색을 사용한다.
+5. SELECT_SOUND_MODE는 프록시가 허용한 고정 필터만 적용한다. 기본은 필터 없음이다. 확장 지원은 스피커 상태의 player_extensions로 판별한다. 미지원 프록시에 새 명령을 보내지 않는다.
+
+### 확장 계약과 호환성
+
+- 스피커 상태에 `player_extensions: 1`이 없으면 기존 명령만 전송한다. HA는 `enqueue: play`로 쌓은 목록에서 수동 이전·다음 곡을 제공한다. 자동 전환이 필요한 add와 next는 거절한다.
+- 확장 경로에서 `play_url`은 선택 인자 `hold_at_end`(기본 false)와 `sound_mode`(기본 Flat)를 받는다. `completed_request_id`는 볼륨 등 후속 명령과 무관하게 정상 종료한 play_url의 request_id다. 안내 단독 재생은 종료 대기를 요청하지 않는다.
+- M3의 `announce(url)`은 원곡의 일시정지 여부를 보존하고 기존 주소 정책과 출력 검사를 적용한다. 안내 제한은 120초다. 볼륨·음소거·일시정지·재개는 대기 중인 안내도 중단한다. 정지나 교체로 취소된 안내는 원곡을 재개하지 않는다.
+- M5의 `sound_mode(sound_mode)`는 Flat, Voice, Bass만 받는다. 각각 필터 해제, 음성 대역 제한, 고음 감쇠다. 임의 필터 문자열은 허용하지 않는다.

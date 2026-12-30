@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .ledger import Fault, Ledger, integer, lookup, require, signature, uuid
 from .media import allowed
+from .player import FILTERS
 from .runtime import Database, Runtime
 from .scans import Scans
 
@@ -41,6 +42,8 @@ class Proxy:
         self.stopping: dict[str, tuple[dict, str]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
         self.connect_deadline: dict[str, float] = {}
+        self.announcements: dict[str, set[asyncio.Task]] = {}
+        self.hold: set[str] = set()
         self.playing: dict[str, str] = {}
         self.announced: dict[str, str] = {}
         self.endings: set[asyncio.Task] = set()
@@ -191,6 +194,7 @@ class Proxy:
         state = {
             **route,
             **self.speakers.get(sid, {}),
+            "player_extensions": 1,
             "position": None,
             "duration": None,
             "seekable": None,
@@ -235,6 +239,8 @@ class Proxy:
 
     def released(self, lid: str) -> None:
         self.book.released(lid)
+        self.announcements.pop(lid, None)
+        self.hold.discard(lid)
         self.playing.pop(lid, None)
         self.announce(lid)
         self.announced.pop(lid, None)
@@ -552,6 +558,8 @@ class Proxy:
                 "switch_to",
                 "connect",
                 "play_url",
+                "announce",
+                "sound_mode",
                 "pause",
                 "resume",
                 "seek",
@@ -568,8 +576,13 @@ class Proxy:
             require(type(args["volume"]) in (float, int) and 0 <= args["volume"] <= 1)
         if cmd == "mute_set":
             require(type(args["muted"]) is bool)
-        if cmd == "play_url":
+        if cmd in ("play_url", "announce"):
             require(isinstance(args["url"], str))
+        if cmd in ("play_url", "sound_mode"):
+            mode = args.get("sound_mode", "Flat" if cmd == "play_url" else None)
+            require(isinstance(mode, str) and mode in FILTERS)
+        if cmd == "play_url":
+            require(type(args.get("hold_at_end", False)) is bool)
             volume = args.get("volume", 0)
             require(type(volume) in (float, int) and 0 <= volume <= 1)
             require(type(args.get("muted", False)) is bool)
@@ -587,11 +600,23 @@ class Proxy:
             self.release(lease)
         else:
             if cmd == "play_url":
+                self.hold.discard(lid)
+                if args.get("hold_at_end"):
+                    self.hold.add(lid)
                 self.playing[lid] = rid
                 for task in self.tasks.get(lid, set()):
                     if not task.cancelling():
                         task.cancel()
+            if cmd in ("volume_set", "mute_set", "pause", "resume"):
+                # Also cancel speech queued behind another slow command.
+                for pending in self.announcements.get(lid, set()):
+                    if not pending.cancelling():
+                        pending.cancel()
             task = asyncio.create_task(self.serial(lease, address, b))
+            if cmd == "announce":
+                announcements = self.announcements.setdefault(lid, set())
+                announcements.add(task)
+                task.add_done_callback(announcements.discard)
             self.track(lid, task, b, sid)
         return {"request_id": rid}
 
@@ -653,6 +678,16 @@ class Proxy:
             self.speakers.setdefault(sid, {}).update(
                 playback="idle", error_code=changes["error_code"]
             )
+            if lid in self.hold and changes["error_code"] is None:
+                self.speakers[sid]["completed_request_id"] = rid
+                self.emit("speaker.updated", self.speaker(sid))
+
+                def expire() -> None:
+                    if self.playing.get(lid) == rid and self.book.valid(lid):
+                        self.release(lease)
+
+                asyncio.get_running_loop().call_later(15, expire)
+                return
             self.emit("speaker.updated", self.speaker(sid))
             self.release(lease)
 
@@ -675,7 +710,7 @@ class Proxy:
             }
 
         try:
-            if cmd == "play_url":
+            if cmd in ("play_url", "announce"):
                 # Reject before the radio is touched.
                 session = self.runtime.store.session()
                 allowed(args["url"], session.origins if session else [])
@@ -706,6 +741,7 @@ class Proxy:
                         "muted": before["muted"],
                         **args,
                     }
+                    state.pop("completed_request_id", None)
                     state.update(current(), playback="buffering", error_code=None)
                     self.emit("speaker.updated", self.speaker(sid))
                 changes = await audio.command(
@@ -743,8 +779,15 @@ class Proxy:
                 if isinstance(exc, TimeoutError)
                 else "playback_failed"
             )
-            if cmd == "seek" and code in ("seek_range", "seek_failed") and valid():
-                # A rejected move completes this sequence without ending the track.
+            if (
+                (
+                    cmd == "announce"
+                    or (cmd == "seek" and code in ("seek_range", "seek_failed"))
+                )
+                and valid()
+                and sid in self.speakers
+            ):
+                # A failed announcement or move need not end the original track.
                 self.speakers[sid].update(current())
                 self.emit("speaker.updated", self.speaker(sid))
                 self.finish_command(b, sid, code)
