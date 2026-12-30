@@ -1,36 +1,51 @@
 # Bluadio
 
+[![CI](https://github.com/eigger/bluadio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eigger/bluadio/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/eigger/bluadio)](https://github.com/eigger/bluadio/releases)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/github/license/eigger/bluadio)](https://github.com/eigger/bluadio/blob/main/LICENSE)
+[![Self-hosted](https://img.shields.io/badge/hosting-self--hosted-2563EB)](install.sh)
+[![Platform](https://img.shields.io/badge/platform-Linux%20ARM64-FCC624?logo=linux&logoColor=black)](#requirements)
+
 Play Home Assistant media on a Bluetooth speaker through a Linux host.
 
-**English** · [한국어](README.ko.md) · [CI](https://github.com/eigger/bluadio/actions/workflows/ci.yml) · [Releases](https://github.com/eigger/bluadio/releases)
+**English** · [한국어](README.ko.md)
 
 Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Bluetooth speaker
 
-**Not yet tested on real hardware.** Tests cover Debian 13 ARM64 containers and virtual speakers. On Debian 12 only service start and enrollment codes were checked. Raspberry Pi boot, physical Bluetooth output and simultaneous adapters still need testing.
+## Requirements
+
+- A 64-bit ARM host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. On Debian 12 (bookworm) the installer stops without changes.
+- A Classic Bluetooth adapter and an A2DP speaker. Pairing and playback were checked with a Raspberry Pi and a Divoom DitooPro.
+- Home Assistant 2026.8.0 or newer with the [Bluadio integration](https://github.com/eigger/hass-bluadio).
 
 ## First run
 
-Use a 64-bit ARM host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. On Debian 12 (bookworm) the installer stops without changes. Sign in over SSH as the audio user, not root, and paste one line:
+Sign in over SSH as the audio user, not root, and paste one line:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
-Bluadio needs `openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth` and `mpv`. If any are missing, the script lists them and asks before installing them with sudo. After installing audio packages it asks you to sign in again and paste the same line. Without a terminal it only prints the command. The packages stay when you remove Bluadio. If Bluetooth is blocked, the script lifts the block without asking, with sudo if needed. The service turns the adapter on when it starts and when you search for speakers, unless another adapter is on. It asks once before allowing startup without login. When it finishes it shows the address, fingerprint and code for Home Assistant.
+When it finishes it shows the address, fingerprint and code for Home Assistant. On the way it may do the following:
 
-To remove Bluadio, delete its Home Assistant entry and paste:
+- **Packages:** Bluadio needs `openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth` and `mpv`. The script lists missing ones and asks before installing them with sudo. After installing audio packages it asks you to sign in again and paste the same line.
+- **Startup without login:** It asks once before enabling linger. This lets all this account’s user services run before login.
+- **Bluetooth:** If Bluetooth is blocked, the script lifts the block without asking, with sudo if needed. The service turns the adapter on when it starts and when you search for speakers, unless another adapter is on.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh -s -- uninstall
-```
+Installation creates a user service, startup link and CLI. It leaves the firewall, default output and existing Bluetooth bonds unchanged. The service listens on all IPv4 interfaces on TCP 8787. Use it only on a trusted LAN and keep the port off the internet.
 
-Add `--keep-data` to retain device identity and discovery settings. For installation without a terminal use `| sh -s -- install --enable-linger`. This approves startup without login for all this account’s services.
+Without a terminal the script only prints the package command. Use `| sh -s -- install --enable-linger` to approve startup without login in advance.
 
-The address stays the same for every version. It uses the newest stable release, or the newest beta while there is no stable one. To install a specific version, use the address of `install.sh` under that release.
+### Versions and signatures
 
-Stable releases are signed. Their installer carries the project’s public key and refuses files signed with any other. A beta is unsigned, so its installer accepts only the one file whose checksum it contains. Either way, trust in the script itself rests on the GitHub address. To read the code first, open the address in a browser. It runs the `install.sh` attached to the release.
+The address stays the same for every version. It runs the `install.sh` attached to the newest stable release, or to the newest beta while there is no stable one. To install a specific version, use the address of `install.sh` under that release.
 
-To build from a trusted checkout instead, install uv and binutils, prepare the packages the script names and run from the project root:
+Stable releases are signed. Their installer carries the project’s public key and refuses files signed with any other. A beta is unsigned, so its installer accepts only the one file whose checksum it contains. Either way, trust in the script itself rests on the GitHub address. To read the code first, open the address in a browser.
+
+### Build from source
+
+In a trusted checkout, install uv and binutils, prepare the packages listed above and run from the project root:
 
 ```sh
 sh tools/build-linux.sh
@@ -38,17 +53,25 @@ sh tools/build-linux.sh
 ./dist/bluadio preflight
 ```
 
-Resolve anything `preflight` reports, then run `./dist/bluadio install`. Installation creates a user service, startup link and CLI. It listens on all IPv4 interfaces on TCP 8787. Use only on a trusted LAN and keep the port off the internet. Enabling linger allows all this account’s user services to run before login. The installer leaves the firewall, default output and existing Bluetooth bonds unchanged.
+Resolve anything `preflight` reports, then run `./dist/bluadio install`.
 
 ## Connect Home Assistant
 
-Install the integration through [HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration) and restart Home Assistant. It needs Home Assistant 2026.8.0 or newer. The [integration guide](https://github.com/eigger/hass-bluadio#installation) has the details. Set HA’s internal URL. Add Bluadio under Settings → Devices & services. Enter the host address, SHA-256 fingerprint from the local terminal and enrollment code. Approve only the intended speaker.
+1. Install the integration through [HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration) and restart Home Assistant. The [integration guide](https://github.com/eigger/hass-bluadio#installation) has the details.
+2. Set HA’s internal URL.
+3. Add Bluadio under Settings → Devices & services. Enter the host address, SHA-256 fingerprint from the local terminal and enrollment code.
+4. Approve only the intended speaker.
 
 Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one. If the fingerprint changes, stop and verify it on the host. Use `~/.local/bin/bluadio revoke` to revoke access, then enroll again.
 
-Service updates can be installed from the update entity in Home Assistant. Stop playback first.
+## Playback in Home Assistant
 
-In Home Assistant, you can seek within the part of a track held by the proxy. A refused seek leaves playback running. For long tracks, each MPV process can cache up to 32 MiB ahead and 32 MiB behind the playhead, in addition to its own memory use.
+These features need current versions of both the service and the integration.
+
+- **Queue:** HA owns the queue, repeat and shuffle. After a track ends normally, the proxy keeps the output for up to 15 seconds while it waits for the next one.
+- **Announcements:** Speech pauses music for up to 120 seconds on the same output. Volume, mute, pause or resume interrupts it. After a stop or a new track, the paused music does not return.
+- **Seeking:** You can seek within the part of a track held by the proxy. A refused seek leaves playback running. For long tracks, each MPV process can cache up to 32 MiB ahead and 32 MiB behind the playhead, in addition to its own memory use.
+- **Sound modes:** Flat (default), Voice and Bass. If playback fails, select Flat, stop and check access to the HA file.
 
 ## Check a speaker without Home Assistant
 
@@ -73,14 +96,40 @@ Playback ends when the terminal closes. While Home Assistant uses the adapter th
 
 ## Recovery and removal
 
-- Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures run `~/.local/bin/bluadio logs`. Retry an interrupted install with the same binary.
+### Troubleshooting
+
+- Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures run `~/.local/bin/bluadio logs`.
+- Retry an interrupted install with the same line or binary.
 - If playback stops, check speaker power, the selected route and PipeWire before retrying. The default output is never a fallback.
-- To update a stable release, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
-- A beta or development build cannot update itself. To change versions: Stop playback in HA with the `media_player.media_stop` action and wait until the speaker is idle. Run `~/.local/bin/bluadio uninstall --keep-data` and install the new file. In HA open Bluadio → Configure → Reauthenticate or remove proxy, choose the proxy without selecting removal, then enter the new fingerprint and code on the reauthentication card in Devices & services. Do not add the integration again.
-- Remove the HA entry, then paste the removal line above or run `~/.local/bin/bluadio uninstall`. Add `--keep-data` to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
+
+### Update a stable release
+
+Stop playback first. Then install the update from its entity in Home Assistant, or on the host:
+
+```sh
+~/.local/bin/bluadio update --check
+~/.local/bin/bluadio update
+```
+
+`~/.local/bin/bluadio rollback` returns to the previous installed version. Preserve data and state directories if recovery fails.
+
+### Change a beta or development build
+
+These builds cannot update themselves.
+
+1. Stop playback in HA with the `media_player.media_stop` action and wait until the speaker is idle.
+2. Run `~/.local/bin/bluadio uninstall --keep-data` and install the new version.
+3. In HA open Bluadio → Configure → Reauthenticate or remove proxy and choose the proxy without selecting removal.
+4. Enter the new fingerprint and code on the reauthentication card in Devices & services. Do not add the integration again.
+
+### Remove
+
+Remove the HA entry first, then paste:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh -s -- uninstall
+```
+
+`~/.local/bin/bluadio uninstall` does the same. Add `--keep-data` to either to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
 
 [Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md) · [MIT License](LICENSE)
-
-## HA playback extensions
-
-Update both components for automatic advance on the same output. HA owns the queue, repeat and shuffle. The proxy waits up to 15 seconds after normal completion for the next command. Announcements pause music for up to 120 seconds on the same output. Volume, mute, pause or resume interrupts speech. Stop and track replacement cancel restoration. Sound modes are Flat (default), Voice and Bass. If playback fails, select Flat, stop and check access to the HA file.

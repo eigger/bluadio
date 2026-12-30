@@ -22,11 +22,17 @@ Run `uv run --locked python tools/audio_smoke.py --memory` separately on the tar
 
 On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass the candidate tag check. Never distribute these files.
 
-To release, merge the version, `uv.lock`, `CHANGELOG.md` and `.github/release-notes.md` to main. Then publish a GitHub release with a new tag such as `v0.6.0` on main and tick **Set as a pre-release**. Publishing starts the Release workflow, which runs both tests, signs a stable version and attaches the files. Leave the description empty to use the notes from the repository.
+## Release
+
+Merge the version, `uv.lock`, `CHANGELOG.md` and `.github/release-notes.md` to main. Then publish a GitHub release with a new tag such as `v0.6.0` on main and tick **Set as a pre-release**. Publishing starts the Release workflow, which runs both tests, signs a stable version and attaches the files. Leave the description empty to use the notes from the repository.
 
 As a pre-release it stays out of the way until its files are attached, so users keep getting the previous version. The workflow then makes a stable tag the latest release. If you forget the tick, the workflow sets it, but installs and update checks fail until it starts. A beta tag such as `v0.6.0b1` is not signed and stays a pre-release. After a failure, rerun the failed jobs or run the workflow from main with the tag. It never replaces the files of a complete release. If workflow files on main changed after the tag, GitHub does not let it finish: release a new version. A tag cannot be moved or deleted, so fix a wrong version with a new one. The signing key is available only to jobs on main. Run the workflow without a tag for a trial build of any branch.
 
+### Signing key
+
 The owner runs `sh tools/new-key.sh` once to create the signing key and commits the `tools/trust.json` it writes. A stable version cannot be packed without that file. Build one locally with `BLUADIO_TRUST=tools/trust.json sh tools/build-linux.sh`.
+
+## Installer
 
 Edit the one-line installer in `tools/install.sh`. Run `shellcheck install.sh tools/*.sh` and `python -m pytest tests/test_install_script.py`. The tests serve a throwaway signed release over local HTTPS. `tools/package.py` writes a filled copy for a beta or stable version. Never commit it. The root `install.sh` is the fixed public address. It only finds the newest release and applies to new installations as soon as it reaches main, so keep checks out of it.
 
