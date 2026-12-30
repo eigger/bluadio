@@ -33,4 +33,4 @@ sh tools/build-linux.sh
 - 개발판에는 업데이트 주소가 없습니다. 서명 배포가 시작되면 재생을 멈추고 `~/.local/bin/bluadio update --check`로 확인한 뒤 `~/.local/bin/bluadio update`를 실행합니다. 직전 설치 버전으로 돌아가려면 `~/.local/bin/bluadio rollback`을 사용합니다. 복구 실패 시 데이터와 상태 폴더를 보존합니다.
 - HA 항목을 제거한 뒤 `~/.local/bin/bluadio uninstall`을 실행합니다. 기기 ID와 검색 설정을 유지하려면 `--keep-data`를 추가합니다. 인증 정보는 삭제되고 공유 패키지, 페어링, 로그인 전 시작 설정은 남습니다.
 
-[상세 설치 안내](INSTALL.ko.md) · [개발과 테스트](CONTRIBUTING.md) · [보안](SECURITY.md) · [변경 내역](CHANGELOG.md) · [제3자 소프트웨어](THIRD_PARTY.md)
+[상세 설치 안내](INSTALL.ko.md) · [개발과 테스트](CONTRIBUTING.md) · [보안](SECURITY.md) · [변경 내역](CHANGELOG.md) · [제3자 소프트웨어](THIRD_PARTY.md) · [MIT 라이선스](LICENSE)
