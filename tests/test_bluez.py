@@ -508,3 +508,44 @@ async def test_disconnect_error_and_timeout_handling():
     with pytest.raises(TimeoutError):
         await radio.disconnect("a", "addr")
     assert calls == ["DisconnectProfile"]
+
+
+@pytest.mark.parametrize(
+    "member, sender, expected",
+    [
+        ("ConnectProfile", ":1.3", None),
+        ("ConnectProfile", ":1.9", TimeoutError),
+        ("Pair", ":1.3", Fault),
+    ],
+)
+async def test_already_connected_only_succeeds_for_owned_connect_profile(
+    member, sender, expected
+):
+    radio = BlueZ()
+    radio.owner = ":1.3"
+    traced = []
+    radio.trace = lambda kind, data: traced.append((kind, data))
+
+    class FakeBus:
+        connected = True
+
+        async def call(self, msg):
+            return Message(
+                message_type=MessageType.ERROR,
+                error_name="org.bluez.Error.AlreadyConnected",
+                sender=sender,
+                reply_serial=msg.serial or 1,
+                signature="s",
+                body=["Already Connected"],
+            )
+
+    radio.bus = FakeBus()
+    if expected is None:
+        assert await radio.call("/d", DEVICE, member, "s", [SINK]) == []
+        assert traced == [
+            ("bluetooth.call", {"method": member, "device": "/d", "error": None})
+        ]
+    else:
+        with pytest.raises(expected):
+            await radio.call("/d", DEVICE, member, "s", [SINK])
+        assert traced[0][1]["error"] == "org.bluez.Error.AlreadyConnected"

@@ -842,3 +842,58 @@ async def test_pair_invalid_after_connect_removes_new_bond(lab):
     assert x.p.job(j)["error_code"] == "lease_expired"
     assert not x.p.state()["speakers"]
     assert x.radio.removed == [("onboard", "12:34:56:78:90:AB")]
+
+
+async def test_service_restart_drains_interrupted_playback_lease(lab):
+    """A playback lease left active on disk drains on restart even after a transient error."""
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    p.acquire(grant, x.controller)
+    play = command(grant)
+    p.command(grant["speaker_id"], play)
+    await asyncio.sleep(0)
+    assert p.speaker(grant["speaker_id"])["playback"] == "playing"
+
+    # Simulate a hard process restart on the same SQLite database without calling stop().
+    events = []
+    restarted = Proxy(
+        Runtime(x.db, lambda: x.clock[0], x.radio, x.radio),
+        lambda k, d: events.append((k, d)),
+    )
+    try:
+        # Ledger marks the leftover active lease as draining on startup.
+        assert restarted.book.get(grant["lease_id"])["status"] == "draining"
+        # First disconnect attempt fails before BlueZ is ready.
+        calls = 0
+
+        async def flaky_disconnect(a, address):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("BlueZ starting")
+            return True
+
+        x.radio.disconnect = flaky_disconnect
+        await restarted.refresh()
+        restarted.tick(False, False)
+        assert not (await restarted.wait_release(grant["lease_id"]))[
+            "termination_confirmed"
+        ]
+        # Next tick retries drain and confirms release.
+        restarted.tick(False, False)
+        released = await restarted.wait_release(grant["lease_id"])
+        assert released["status"] == "released"
+        assert released["termination_confirmed"] is True
+        assert restarted.state()["leases"] == []
+        # A new lease with a higher generation succeeds immediately.
+        replacement = lease(
+            x,
+            grant["generation"] + 1,
+            speaker_id=grant["speaker_id"],
+            purpose="playback",
+            route_id=grant["route_id"],
+        )
+        assert restarted.acquire(replacement, x.controller)["status"] == "active"
+    finally:
+        await restarted.stop()

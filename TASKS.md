@@ -338,3 +338,11 @@ M1–M5 검증 기록
 - [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus-daemon`, `openssl`, `curl`)에서 `ruff check/format`, `mypy src`, `pip check`, `pytest -q` **340개 통과**. `shellcheck` 통과.
 - [x] 별도 검토자의 독립 리뷰 차단 지적 2건(`drain()` 8초 → 12초 상향, `TimeoutError` 시 `Disconnect` 미호출 단언 추가)과 `adapter_unavailable` 즉시 재전달을 반영한 뒤 재검토에서 `APPROVE`를 받았다.
 - [ ] 실기기(`B0:AA`)에서 재생 종료·정지·페어링 확인 직후 정상 해제되는지 검증한다.
+
+## `AlreadyConnected` 허용 및 서비스 재시작 복구 테스트
+
+- [x] `BlueZ.call()`에서 현재 `self.owner`가 `ConnectProfile`에 대해 `org.bluez.Error.AlreadyConnected`를 반환하면 오류(`disconnected`) 대신 이미 연결된 상태(성공)로 처리하도록 수정했다. 다른 `sender`는 기존대로 `TimeoutError`, 다른 메서드(`Pair` 등)는 기존대로 `Fault`로 처리한다.
+- [x] `tests/test_proxy.py`에 서비스 강제 재시작 시 DB에 남은 `active` 임대가 `draining`으로 전환되고, BlueZ 준비 전 일시 오류 이후 다음 `tick()`에서 해제 확인(`termination_confirmed: true`) 및 더 높은 세대의 새 임대 발급이 가능함을 검증하는 회귀 테스트를 추가했다.
+- [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus`, `openssl`, `curl`)에서 `uv sync --locked`, `ruff check/format`, `mypy src`, `uv pip check`, `pytest -q` **344개 통과**.
+- [ ] PR CI 및 별도 검토자의 독립 리뷰 결과를 확인한다.
+- [ ] 실기기에서 자동 재연결되는 스피커(`B0:AA`)의 재생 시작 및 서비스 재시작 후 복구를 확인한다.
