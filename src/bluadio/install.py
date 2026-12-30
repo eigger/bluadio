@@ -307,7 +307,8 @@ class Installer:
                         )
                     if digest(source) != data["binary"]:
                         raise RuntimeError(
-                            "Different version installed. Run bluadio update."
+                            "Different version installed. Run bluadio update. For a beta, "
+                            "uninstall with --keep-data and install again."
                         )
                     if not all(
                         exists(p) for p in (self.unit, self.exe, self.boot, self.link)

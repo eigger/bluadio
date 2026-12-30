@@ -33,7 +33,7 @@ fetch() { # name, size limit
         --max-time 900 --max-filesize "$2" -o "$work/$1" "$FEED$1"
     case $? in
         0) ;;
-        23) fail "Could not save $1. No files changed. Free some space in $work or set TMPDIR to another folder." ;;
+        23) fail "Could not save $1. No files changed. Free some space in ${work%/*} or set TMPDIR to another folder." ;;
         *) fail "Could not download $1. No files changed. Check the internet connection and run the same line again." ;;
     esac
     [ "$(wc -c <"$work/$1")" -le "$2" ] || fail "$1 is too large. No files changed."
@@ -108,6 +108,8 @@ download() { # leaves the checked program at $work/bluadio
 $PIN
 EOF
         [ "$built" = "$arch" ] || fail "This beta has no build for $arch. No files changed."
+        only '[0-9]+\.[0-9]+\.[0-9]+b[0-9]+' "$version" ||
+            fail 'Only a beta may be installed without a signature. No files changed.'
         name=bluadio-$version-linux-$arch.tar.gz
         say 'This beta is unsigned. Its checksum comes from the script you just downloaded.'
     else

@@ -294,6 +294,13 @@ def test_unsigned_beta_accepts_only_its_own_file(site):
     assert site.untouched()
 
 
+def test_edited_script_cannot_skip_the_signature_of_a_stable_version(site):
+    _, script = pinned(site)
+    result = site.run(script=script.replace("PIN='1.2.3b1", "PIN='1.2.3"))
+    assert "Only a beta" in result.stderr
+    assert site.seen == [] and site.untouched()
+
+
 def test_unsigned_beta_for_another_processor(site):
     other = {"arm64": "x86_64", "x86_64": "arm64"}[ARCH]
     _, script = pinned(site, arch=other)
