@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 · 2026-12-30 · API v1
+
+- Check a speaker without Home Assistant. `bluadio scan`, `pair`, `speakers`, `connect`, `test`, `play`, `stop` and `remove` work in a terminal on the device. `test` plays three notes and disconnects.
+- `bluadio logs` shows the service log and `bluadio monitor` shows Bluetooth and speaker events live. `bluadio debug` prints one report without speaker names or whole addresses.
+- Terminal commands and Home Assistant never use one adapter at the same time. The second one gets `busy`.
+- The log names the reason when a speaker is released because Home Assistant stopped renewing it.
+- Cancelling a pairing stops it at once instead of after up to 32 seconds.
+
 ## 0.1.2 · 2026-12-30 · API v1
 
 - Pairing no longer fails with `bond_missing` when you approve a speaker more than about 30 seconds after a search. The service searches for that speaker again for up to 12 seconds. Keep it in pairing mode.

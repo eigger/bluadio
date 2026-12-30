@@ -125,7 +125,7 @@ class Maintenance:
     ) -> None:
         proxy = self.proxy
         # No await between this check and the lock.
-        if proxy.maintenance or proxy.removing or proxy.book.live():
+        if proxy.maintenance or proxy.busy():
             raise Fault("busy")
         with proxy.db:
             proxy.book.record(rid, fingerprint, "update", None)

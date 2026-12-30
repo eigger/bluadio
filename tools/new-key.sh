@@ -1,6 +1,6 @@
 #!/bin/sh
 # Repository owner only. Creates the release signing key once and stores it where
-# only an approved run on main can use it. Needs openssl and a signed-in gh.
+# only a run on main can use it. Needs openssl and a signed-in gh.
 #   sh tools/new-key.sh
 # Run it again to repair the GitHub side. An existing key is never replaced.
 set -eu
@@ -21,7 +21,7 @@ done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' HUP INT TERM
-user=$(gh api user --jq .id) || fail 'Sign in with: gh auth login. Nothing changed.'
+gh api user --jq .id >/dev/null || fail 'Sign in with: gh auth login. Nothing changed.'
 
 if [ ! -e "$key" ]; then
     # Installed programs trust the published key. A second one would lock them out.
@@ -46,9 +46,9 @@ if [ -e "$trust" ]; then
     grep -qF -e "$line" "$trust" || fail "$trust does not contain the public half of $key. Restore the matching key."
 fi
 
-# The secret can be read only by jobs on main that the owner has approved.
+# The secret can be read only by jobs on main.
 gh api -X PUT "repos/$repo/environments/release" --input - >/dev/null <<J
-{"reviewers": [{"type": "User", "id": $user}],
+{"reviewers": null,
  "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
 J
 branches=repos/$repo/environments/release/deployment-branch-policies

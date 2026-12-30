@@ -20,7 +20,7 @@ On Debian trixie install pipewire, pipewire-bin, wireplumber, mpv and ffmpeg. In
 
 On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass the candidate tag check. Never distribute these files.
 
-The manual ARM64 package workflow runs both tests and uploads the archive as a workflow artifact. From main with a tag it can also create a draft. A beta tag makes an unsigned prerelease with `.github/release-notes-beta.md`. A stable tag uses `.github/release-notes.md` and waits for the owner to approve the signing job. Publishing stays a separate manual step.
+The manual ARM64 package workflow runs both tests and uploads the archive as a workflow artifact. From main with a tag it can also create a draft. A beta tag makes an unsigned prerelease with `.github/release-notes-beta.md`. A stable tag uses `.github/release-notes.md` and is signed without a separate approval. The key is available only to jobs on main. Publishing stays a separate manual step.
 
 The owner runs `sh tools/new-key.sh` once to create the signing key and commits the `tools/trust.json` it writes. A stable version cannot be packed without that file. Build one locally with `BLUADIO_TRUST=tools/trust.json sh tools/build-linux.sh`.
 

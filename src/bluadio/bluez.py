@@ -21,6 +21,15 @@ SEARCH = 12
 LIMIT = 32  # For the search and Pair. Ending them must fit in the 40 s job.
 
 
+NOTED = ("Paired", "Connected", "ServicesResolved")
+STEPS = ("Pair", "CancelPairing", "ConnectProfile", "DisconnectProfile", "RemoveDevice")
+
+
+def ending(path: str) -> str:
+    """The last two address parts, as Home Assistant shows them."""
+    return path.rsplit("/dev_", 1)[-1][-5:].replace("_", ":")
+
+
 def props(values: dict) -> dict:
     return {k: v.value for k, v in values.items()}
 
@@ -57,6 +66,8 @@ class BlueZ:
         self.paths: dict[str, str] = {}
         self.devices: dict[str, dict] = {}
         self.observers: dict[str, Callable[[dict], None]] = {}
+        self.trace: Callable[[str, dict], None] | None = None
+        self.repeated = ("", "")
 
     async def call(
         self,
@@ -83,9 +94,7 @@ class BlueZ:
         if not reply:
             raise TimeoutError
         if reply.message_type != MessageType.METHOD_RETURN:
-            if member in ("Pair", "ConnectProfile"):
-                # The API reports one code for all of these. Never log the address.
-                print(f"{member} failed: {reply.error_name}", flush=True)
+            self.note(member, path, body, str(reply.error_name))
             if member in ("Pair", "ConnectProfile") and (
                 reply.sender != self.owner
                 or reply.error_name
@@ -93,7 +102,26 @@ class BlueZ:
             ):
                 raise TimeoutError
             raise Fault("pairing_rejected" if member == "Pair" else "disconnected")
+        self.note(member, path, body, "")
         return reply.body
+
+    def tell(self, kind: str, **data: object) -> None:
+        if self.trace:
+            self.trace("bluetooth." + kind, data)
+
+    def note(self, member: str, path: str, body: list | None, error: str) -> None:
+        """The API joins many reasons in one code, so keep the original here."""
+        if member == "RemoveDevice" and body:
+            path = body[0]
+        if member in STEPS:
+            result = f"failed: {error}" if error else "done"
+            print(f"Bluetooth {member} {ending(path)} {result}", flush=True)
+            self.tell("call", method=member, device=ending(path), error=error or None)
+        elif error or member in ("StartDiscovery", "StopDiscovery", "Set"):
+            # A stopped BlueZ fails the same way every few seconds.
+            if not error or (member, error) != self.repeated:
+                self.tell("call", method=member, error=error or None)
+            self.repeated = (member, error)
 
     async def open(self) -> None:
         async with self.lock:
@@ -145,7 +173,10 @@ class BlueZ:
                         )
                     )
                 ):
+                    self.tell("request", method=message.member, allowed=True)
                     return Message.new_method_return(message)
+            print(f"Bluetooth {message.member} refused", flush=True)
+            self.tell("request", method=message.member, allowed=False)
             return Message.new_error(
                 message,
                 "org.bluez.Error.Rejected",
@@ -167,11 +198,14 @@ class BlueZ:
             path, removed = message.body
             if DEVICE in removed:
                 self.devices.pop(path, None)
+                self.tell("forgotten", device=ending(path))
         return None
 
     def update(self, path: str, delta: dict) -> None:
         d = self.devices.setdefault(path, {})
         d.update(delta)
+        if noted := {k: delta[k] for k in NOTED if k in delta}:
+            self.tell("device", device=ending(path), **noted)
         observe = self.observers.get(d.get("Adapter", ""))
         if (
             not observe
@@ -233,6 +267,21 @@ class BlueZ:
                 }
             )
         return result
+
+    async def bonded(self) -> list[tuple[str, str, str, bool]]:
+        """Paired speakers: adapter, address, name and whether one is connected."""
+        await self.adapters()
+        names = {path: adapter for adapter, path in self.paths.items()}
+        return [
+            (
+                names[d["Adapter"]],
+                d["Address"].upper(),
+                d.get("Name", ""),
+                bool(d.get("Connected")),
+            )
+            for d in self.devices.values()
+            if d.get("Paired") and SINK in d.get("UUIDs", []) and d["Adapter"] in names
+        ]
 
     def verify(self, adapter: str, obj: dict) -> dict:
         """The path may belong to another adapter after one was unplugged."""
@@ -308,15 +357,20 @@ class BlueZ:
         if ended:  # The search itself failed. Do not blame the speaker.
             raise Fault("adapter_unavailable")
 
-    async def request(self, adapter: str, address: str, path: str, end: float) -> None:
-        """Pair, or stop it at the limit and prove that BlueZ gave up.
+    async def request(
+        self, adapter: str, address: str, path: str, end: float, stop: asyncio.Event
+    ) -> None:
+        """Pair, or stop it when asked or at the limit and prove that BlueZ gave up.
 
         An unknown result would keep the adapter blocked until the next boot.
         """
         left = end - asyncio.get_running_loop().time()
         pair = asyncio.create_task(self.call(path, DEVICE, "Pair", limit=40))
+        halt = asyncio.create_task(stop.wait())
         try:
-            await asyncio.wait((pair,), timeout=left)
+            await asyncio.wait(
+                (pair, halt), timeout=left, return_when=asyncio.FIRST_COMPLETED
+            )
             if pair.done():
                 await pair
                 return
@@ -340,7 +394,8 @@ class BlueZ:
             raise TimeoutError
         finally:
             pair.cancel()
-            await asyncio.gather(pair, return_exceptions=True)
+            halt.cancel()
+            await asyncio.gather(pair, halt, return_exceptions=True)
 
     async def pair(self, adapter: str, address: str, valid: Callable[[], bool]) -> bool:
         clock = asyncio.get_running_loop().time
@@ -368,10 +423,11 @@ class BlueZ:
                 self.agent = True
         require(valid(), "lease_expired", 409)
         self.allowed[path] = valid
+        stop = asyncio.Event()
 
         async def start_pair() -> None:
             require(valid(), "lease_expired", 409)
-            await self.request(adapter, address, path, end)
+            await self.request(adapter, address, path, end, stop)
 
         operation = asyncio.create_task(start_pair())
         try:
@@ -379,7 +435,11 @@ class BlueZ:
                 await asyncio.shield(operation)
             except asyncio.CancelledError:
                 self.allowed.pop(path, None)
-                await settle(operation)
+                stop.set()
+                try:
+                    await settle(operation)
+                except Fault:  # BlueZ ended it without a pairing.
+                    raise asyncio.CancelledError from None
                 await self.remove(adapter, address)
                 raise
             try:

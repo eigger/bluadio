@@ -28,6 +28,7 @@ from aiohttp import web
 from bluadio import graph as graphs
 from bluadio.graph import DEVICE, NODE, Graph
 from bluadio.ledger import Fault
+from bluadio.local import Local
 from bluadio.player import Player
 from bluadio.proxy import Proxy
 from bluadio.runtime import Database, Runtime, Session
@@ -274,6 +275,42 @@ async def service(lab, base):
     await p.stop()
 
 
+async def terminal(lab):
+    """The sound of local commands reaches the chosen speaker and nothing else."""
+    fake = importlib.import_module("test_proxy")
+    db = Database(lab.home / "terminal.sqlite")
+    lab.stack.callback(db.db.close)
+    radio = fake.Fake()
+
+    async def bonded():
+        return [("onboard", SPEAKERS["B"], "B", False)]
+
+    radio.bonded = bonded
+    player = Player(lambda a: ADAPTER, list)
+    p = Proxy(Runtime(db, time.monotonic, radio, player), lambda *a: None)
+    await p.refresh()
+    local = Local(p)
+    file = lab.home / "sound.wav"
+    file.write_bytes(tone(1.5))
+    mark = len(lab.seen)
+    for request in (
+        {"do": "test", "target": "B", "volume": 1},
+        {"do": "play", "target": "B", "volume": 1, "source": str(file)},
+    ):
+        events = []
+        task = asyncio.create_task(
+            local.perform(request, asyncio.Queue(), lambda **e: events.append(e))
+        )
+        await lab.until(lambda: any("playback" in e for e in events) or task.done())
+        assert await lab.level("B", 0.4) > 500 and await lab.level("A", 0.2) == 0
+        await task
+        assert [e["event"] for e in events][-2:] == ["finished", "disconnected"]
+        assert not player.active and not p.busy()
+    assert lab.targets(mark) == {"bluez_output.B.1"}, lab.targets(mark)
+    await p.stop()
+    print("ok terminal test sound and file")
+
+
 async def scenarios(lab):
     media = {
         "/blip": tone(0.01),
@@ -336,6 +373,7 @@ async def scenarios(lab):
     assert lab.targets() == {"bluez_output.B.1"}, lab.targets()
     await finish()
     print("ok short formats, repeat and approved redirect")
+    await terminal(lab)
 
     for path, code in (
         ("/401", "media_unauthorized"),

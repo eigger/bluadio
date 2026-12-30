@@ -46,9 +46,30 @@ sh tools/build-linux.sh
 
 코드는 10분 후 만료됩니다. `~/.local/bin/bluadio enroll`로 재발급합니다. 지문이 바뀌면 등록을 멈추고 호스트에서 직접 확인합니다. 기존 접근 권한을 폐기하려면 `~/.local/bin/bluadio revoke`를 실행하고 다시 등록합니다.
 
+## Home Assistant 없이 스피커 확인
+
+스피커를 페어링 모드로 두고 설치한 기기에서 실행합니다. 이름이나 이름 앞에 표시되는 다섯 글자를 입력합니다.
+
+| 명령 | 용도 |
+|---|---|
+| `~/.local/bin/bluadio scan` | 스피커 검색 |
+| `~/.local/bin/bluadio pair "이름"` | 페어링 |
+| `~/.local/bin/bluadio test "이름"` | 연결해서 시험음을 재생하고 연결 해제 |
+| `~/.local/bin/bluadio play "이름" music.mp3` | 파일이나 URL 재생. `p` 일시정지, `+`와 `-` 음량, `m` 음소거, `q` 정지 |
+| `~/.local/bin/bluadio connect "이름"` | Ctrl+C를 누를 때까지 연결 유지 |
+| `~/.local/bin/bluadio speakers` | 페어링한 스피커 목록 |
+| `~/.local/bin/bluadio stop` | 모든 터미널에서 실행한 위 명령 정지 |
+| `~/.local/bin/bluadio remove "이름"` | 페어링 삭제 |
+| `~/.local/bin/bluadio logs -f` | 로그를 계속 보기. `--bluetooth`를 붙이면 시스템 Bluetooth 로그도 표시 |
+| `~/.local/bin/bluadio monitor` | Bluetooth와 스피커 상태 변화를 실시간으로 보기 |
+| `~/.local/bin/bluadio history` | 최근 Home Assistant 요청과 오류 |
+| `~/.local/bin/bluadio debug` | 공유용 진단 보고서. 스피커 이름과 주소 대부분을 숨깁니다 |
+
+터미널을 닫으면 재생이 끝납니다. Home Assistant가 어댑터를 쓰는 동안 이 명령은 `busy`를 표시하고, 반대도 같습니다. Home Assistant에서 쓰려면 거기서도 스피커를 승인합니다. `/tmp`에 있는 파일은 재생할 수 없습니다.
+
 ## 복구와 제거
 
-- `~/.local/bin/bluadio status`와 `~/.local/bin/bluadio doctor`로 진단합니다. 시작 실패 시 `journalctl --user -u bluadio.service`를 로컬에서 확인합니다. 설치가 중단됐다면 같은 실행 파일로 다시 설치합니다.
+- `~/.local/bin/bluadio status`와 `~/.local/bin/bluadio doctor`로 진단합니다. 시작 실패 시 `~/.local/bin/bluadio logs`를 확인합니다. 설치가 중단됐다면 같은 실행 파일로 다시 설치합니다.
 - 재생이 끊기면 스피커 전원과 선택 경로, PipeWire 상태를 확인합니다. 기본 출력으로 자동 전환하지 않습니다.
 - 정식판을 업데이트하려면 재생을 멈추고 `~/.local/bin/bluadio update --check`로 확인한 뒤 `~/.local/bin/bluadio update`를 실행합니다. 직전 설치 버전으로 돌아가려면 `~/.local/bin/bluadio rollback`을 사용합니다. 복구 실패 시 데이터와 상태 폴더를 보존합니다.
 - 베타와 개발 빌드는 스스로 업데이트하지 못합니다. 버전을 바꾸는 방법: HA에서 `media_player.media_stop` 액션으로 재생을 멈추고 스피커가 대기 상태가 될 때까지 기다립니다. `~/.local/bin/bluadio uninstall --keep-data`를 실행하고 새 파일을 설치합니다. HA의 Bluadio → 구성 → 프록시 재인증 또는 제거에서 제거를 선택하지 않고 해당 프록시를 고른 뒤, 기기 및 서비스의 재인증 카드에 새 지문과 코드를 입력합니다. 통합을 새로 추가하지 마세요.

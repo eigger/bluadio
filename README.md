@@ -46,9 +46,30 @@ Install the integration through [HACS](https://my.home-assistant.io/redirect/hac
 
 Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one. If the fingerprint changes, stop and verify it on the host. Use `~/.local/bin/bluadio revoke` to revoke access, then enroll again.
 
+## Check a speaker without Home Assistant
+
+Put the speaker in pairing mode and run these on the device. Use the name or the five characters shown before it.
+
+| Command | Purpose |
+|---|---|
+| `~/.local/bin/bluadio scan` | Search for speakers |
+| `~/.local/bin/bluadio pair "NAME"` | Pair |
+| `~/.local/bin/bluadio test "NAME"` | Connect, play three notes and disconnect |
+| `~/.local/bin/bluadio play "NAME" music.mp3` | Play a file or URL. `p` pauses, `+` and `-` set the volume, `m` mutes, `q` stops |
+| `~/.local/bin/bluadio connect "NAME"` | Stay connected until Ctrl+C |
+| `~/.local/bin/bluadio speakers` | List paired speakers |
+| `~/.local/bin/bluadio stop` | Stop these commands in every terminal |
+| `~/.local/bin/bluadio remove "NAME"` | Forget the pairing |
+| `~/.local/bin/bluadio logs -f` | Follow the log. `--bluetooth` adds the system Bluetooth log |
+| `~/.local/bin/bluadio monitor` | Show Bluetooth and speaker events live |
+| `~/.local/bin/bluadio history` | Show recent Home Assistant requests and errors |
+| `~/.local/bin/bluadio debug` | Print one report to share. It hides speaker names and most of each address |
+
+Playback ends when the terminal closes. While Home Assistant uses the adapter these commands answer `busy`, and the other way round. To use the speaker in Home Assistant, approve it there too. Files must be outside `/tmp`.
+
 ## Recovery and removal
 
-- Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures inspect `journalctl --user -u bluadio.service` locally. Retry an interrupted install with the same binary.
+- Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures run `~/.local/bin/bluadio logs`. Retry an interrupted install with the same binary.
 - If playback stops, check speaker power, the selected route and PipeWire before retrying. The default output is never a fallback.
 - To update a stable release, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
 - A beta or development build cannot update itself. To change versions: Stop playback in HA with the `media_player.media_stop` action and wait until the speaker is idle. Run `~/.local/bin/bluadio uninstall --keep-data` and install the new file. In HA open Bluadio → Configure → Reauthenticate or remove proxy, choose the proxy without selecting removal, then enter the new fingerprint and code on the reauthentication card in Devices & services. Do not add the integration again.

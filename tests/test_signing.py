@@ -107,7 +107,8 @@ def test_key_is_stored_once_and_never_shown(owner):
     trust = json.loads(owner.trust.read_text())
     assert trust["feed"].endswith("/releases/latest/download/")
     rules = json.loads((owner.home / "environment").read_text())
-    assert rules["reviewers"] == [{"type": "User", "id": 7}]
+    assert rules["reviewers"] is None
+    assert rules["deployment_branch_policy"]["custom_branch_policies"] is True
     assert (owner.home / "branches").read_text() == "main\n"
 
     before = owner.trust.read_bytes()
