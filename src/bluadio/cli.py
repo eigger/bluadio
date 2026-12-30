@@ -23,7 +23,7 @@ from .install import Installer
 from .ledger import Fault
 from .local import Local
 from .player import Player
-from .quality import supported
+from .quality import silent, supported
 from .release import trust
 from .runtime import Database, Runtime
 from .terminal import LOCAL, converse, debug, logs
@@ -209,6 +209,16 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                 sink = current.sink(path, address) if path else None
                 return supported(current, sink, wired) if sink else []
 
+            def quiet(adapter: str, address: str) -> bool:
+                path = radio.paths.get(adapter)
+                if not path or not radio.quiet(adapter, address):
+                    return False
+                known = silent(current, path, address)
+                # With an audio stream in BlueZ but no card here, another session's
+                # PipeWire has the speaker and may be in a call. Without either, the
+                # speaker is only linked and nothing can play.
+                return not radio.outgoing(adapter, address) if known is None else known
+
             installer = Installer(Path.home(), Host())
             updater = (
                 Updater(installer, trust(), version("bluadio"))
@@ -225,6 +235,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                     outputs,
                     options,
                     output_delay=radio.output_delay,
+                    quiet=quiet,
                 ),
                 stop,
                 path,

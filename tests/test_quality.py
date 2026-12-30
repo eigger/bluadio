@@ -6,7 +6,7 @@ import pytest
 
 from bluadio.graph import DEVICE, NODE, Graph
 from bluadio.player import Playback, arguments
-from bluadio.quality import details, profile, supported
+from bluadio.quality import details, profile, silent, supported
 
 
 def card():
@@ -76,6 +76,21 @@ def test_observed_and_supported():
     assert profile(graph, sink, "ldac") is None
     graph.objects[4]["info"] = {}
     assert details(graph, sink) == {}
+
+
+def test_silent_covers_every_node_of_one_speaker():
+    graph = card()
+    graph.objects[2]["info"]["props"]["api.bluez5.path"] = "/hci0/dev_AA_BB"
+    # The microphone of a call. BlueZ reports no A2DP stream for it.
+    call = {"props": {"device.id": 2, "media.class": "Audio/Source"}}
+    graph.objects[5] = {"type": NODE, "info": call}
+    for state in ("suspended", "idle"):
+        call["state"] = state
+        assert silent(graph, "/hci0", "aa:bb")
+    call["state"] = "running"
+    assert not silent(graph, "/hci0", "aa:bb")
+    assert silent(graph, "/hci0", "AA:BC") is silent(graph, "/hci1", "AA:BB") is None
+    assert silent(Graph(), "/hci0", "AA:BB") is None
 
 
 @pytest.mark.asyncio

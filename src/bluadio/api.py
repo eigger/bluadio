@@ -342,6 +342,12 @@ class Control:
                             return error(401, "unauthorized")
                     available = p.scans.available() & wanted
                     require(available, "adapter_unavailable", 409)
+                    if not available - p.busy():
+                        for a in available & p.parting.keys():
+                            await p.parted(a)
+                        if not self.authorized(r) or not self.session:
+                            return error(401, "unauthorized")
+                        available = p.scans.available() & wanted
                     require(available - p.busy(), "busy", 409)
                     remaining = deadline - self.runtime.clock()
                     bonded: list[tuple[str, str, str, bool]] = []
@@ -377,6 +383,9 @@ class Control:
                 return web.Response(status=204)
             if resource == "leases":
                 if method == "POST":
+                    await p.parted(b.get("adapter_id"))
+                    if not self.authorized(r) or not self.session:
+                        return error(401, "unauthorized")
                     return web.json_response(
                         p.acquire(b, self.session.controller), status=201
                     )

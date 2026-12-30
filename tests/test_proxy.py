@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -13,7 +14,7 @@ from dbus_fast import Variant
 from bluadio.api import Control
 from bluadio.bluez import ADAPTER, DEVICE, BlueZ
 from bluadio.ledger import Fault
-from bluadio.proxy import Proxy
+from bluadio.proxy import QUIET, WINDOW, Proxy
 from bluadio.runtime import Database, Runtime, Session
 from bluadio.scans import device_key
 
@@ -1575,3 +1576,187 @@ async def test_delay_updates_without_connection_change(lab):
     x.radio.link = False
     await x.p.refresh()
     assert "a2dp_delay" not in x.p.speaker(sid)
+
+
+SPEAKER = ("onboard", "12:34:56:78:90:AB")
+
+
+@pytest.fixture
+async def visitor(lab):
+    """An idle speaker with keep_connected off that connects by itself."""
+    x = await lab()
+    x.sid, x.route = await kept(x)
+    await x.p.edit(
+        x.sid,
+        x.route,
+        {"name_revision": 2, "display_name": None, "keep_connected": False},
+    )
+    x.quiet = True
+    x.p.runtime = replace(x.p.runtime, quiet=lambda a, address: x.quiet)
+    x.radio.disconnected.clear()
+
+    async def later(seconds=QUIET):
+        x.clock[0] += seconds
+        await x.p.refresh()
+        await x.p.end_unwanted()
+        return len(x.radio.disconnected)
+
+    x.later = later
+    assert await later(0) == 0
+    return x
+
+
+async def test_ends_a_silent_link_nobody_asked_for(visitor):
+    x = visitor
+    assert await x.later(QUIET - 1) == 0  # An app may be about to play.
+    assert await x.later(1) == 1
+    assert x.radio.disconnected == [SPEAKER]
+    assert not x.p.removing
+    x.radio.link = False
+    await x.p.refresh()
+    assert x.p.speaker(x.sid)["connection"] == "disconnected"
+    assert await x.later() == 1
+
+
+async def test_sound_restarts_the_wait(visitor):
+    x = visitor
+    x.quiet = False
+    assert await x.later() == 0
+    x.quiet = True
+    assert await x.later(0) == 0  # Paused just now.
+    assert await x.later(QUIET - 1) == 0
+    assert await x.later(1) == 1
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "keep",
+        "unsupported",
+        "bluez",
+        "pipewire",
+        "maintenance",
+        "terminal",
+        "adapter",
+        "search",
+    ],
+)
+async def test_leaves_the_link_alone(visitor, monkeypatch, reason):
+    x = visitor
+    if reason == "keep":
+        await x.p.edit(
+            x.sid,
+            x.route,
+            {"name_revision": 3, "display_name": None, "keep_connected": True},
+        )
+    elif reason == "unsupported":
+        x.p.runtime = replace(x.p.runtime, quiet=None)
+    elif reason in ("bluez", "pipewire"):
+
+        async def down():
+            raise OSError
+
+        if reason == "bluez":
+            monkeypatch.setattr(x.radio, "adapters", down)
+        else:
+            x.p.runtime = replace(x.p.runtime, outputs=down)
+    elif reason == "maintenance":
+        x.p.maintenance = True
+    elif reason == "terminal":
+        x.p.local.add("onboard")
+    elif reason == "search":
+        x.p.scans.start({"onboard"})
+        await asyncio.sleep(0)
+    else:
+        x.radio.available = ["usb"]
+    assert await x.later() == await x.later() == 0
+    if reason == "search":
+        x.p.tick(False, False)
+        assert "onboard" in x.p.scans.tasks  # Still searching.
+
+
+async def test_never_interrupts_a_lease(visitor):
+    x = visitor
+    play = lease(x, 2, speaker_id=x.sid, purpose="playback", route_id=x.route)
+    x.p.acquire(play, x.controller)
+    await x.p.end_unwanted()
+    x.clock[0] += QUIET
+    await x.p.end_unwanted()
+    assert not x.radio.disconnected
+
+
+@pytest.mark.parametrize("wanted", ["leases", "scans"])
+async def test_requests_wait_for_the_disconnect(visitor, monkeypatch, wanted):
+    x = visitor
+    x.radio.available = ["onboard"]
+    # A second silent speaker on the same adapter must not get in between.
+    with x.p.db:
+        body = json.loads(x.p.db.execute("SELECT body FROM routes").fetchone()[0])
+        body.update(speaker_id=uid(), route_id=uid(), device_key="cd" * 32)
+        x.p.db.execute(
+            "INSERT INTO routes VALUES(?,?,?,?,?)",
+            (
+                body["speaker_id"],
+                body["device_key"],
+                json.dumps(body),
+                "12:34:56:78:90:AC",
+                0,
+            ),
+        )
+    await x.later(0)
+    play = lease(x, 2, speaker_id=x.sid, purpose="playback", route_id=x.route)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def disconnect(a, address):
+        x.radio.disconnected.append((a, address))
+        started.set()
+        await finish.wait()
+        return True
+
+    monkeypatch.setattr(x.radio, "disconnect", disconnect)
+    api = Control(x.p.runtime)
+    api.proxy = x.p
+    monkeypatch.setattr(api, "authorized", lambda r: True)
+    async with TestServer(api.app()) as server, ClientSession() as client:
+        ending = asyncio.create_task(x.later())
+        await started.wait()
+        asked = asyncio.create_task(
+            client.post(
+                server.make_url("/v1/" + wanted),
+                json=play if wanted == "leases" else {},
+            )
+        )
+        await asyncio.sleep(0.1)
+        assert not asked.done() and not x.p.book.live()
+        finish.set()
+        reply = await asked
+        assert reply.status == (201 if wanted == "leases" else 202), await reply.text()
+        assert await ending == 1 and not x.p.parting
+        assert await x.later() == 1  # The adapter is in use now.
+        for item in x.p.book.live():
+            x.p.release(item)
+
+
+async def test_gives_up_on_a_speaker_that_keeps_connecting(visitor, capsys):
+    x = visitor
+    for _ in range(12):
+        await x.later()
+    assert len(x.radio.disconnected) == 3
+    assert "keeps connecting" in capsys.readouterr().out
+    assert await x.later(WINDOW) == 4
+
+
+async def test_monitor_survives_a_failed_disconnect(visitor, monkeypatch, capsys):
+    x = visitor
+
+    async def fail(a, address):
+        raise RuntimeError
+
+    monkeypatch.setattr(x.radio, "disconnect", fail)
+    x.clock[0] += QUIET
+    task = asyncio.create_task(x.p.monitor())
+    async with asyncio.timeout(2):
+        while "Idle disconnect failed" not in capsys.readouterr().out:
+            await asyncio.sleep(0.01)
+    assert not task.done() and not x.p.removing
+    task.cancel()

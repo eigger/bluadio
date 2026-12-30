@@ -25,6 +25,15 @@ CONNECTION_ERRORS = {
 }
 
 
+# A speaker that connected by itself may stay silent this long. An app that has just
+# connected it gets time to start playing.
+QUIET = 10.0
+# Some speakers connect again at once. Give up for a while instead of fighting them.
+TRIES, WINDOW = 3, 600.0
+# Playback waits for a disconnect. Home Assistant gives up on a reply after 10 seconds.
+PARTING = 8.0
+
+
 def alias(value: object) -> str | None:
     if value is None:
         return None
@@ -70,6 +79,9 @@ class Proxy:
         self.told: dict[str, str] = {}  # Each speaker's connection last announced.
         self.reported_output: dict[str, tuple[list[str], dict | None]] = {}
         self.output_misses = 0
+        self.silent: dict[str, float] = {}  # Unwanted silent links, since when.
+        self.ended: dict[str, list[float]] = {}  # When such links were ended.
+        self.parting: dict[str, asyncio.Event] = {}  # Adapters ending one now.
         self.missed = 0  # Refreshes in a row that BlueZ did not answer.
 
     def emit(self, kind: str, data: dict) -> None:
@@ -190,7 +202,86 @@ class Proxy:
         while True:
             await self.refresh()
             await self.rouse()
+            try:
+                await self.end_unwanted()
+            except Exception as err:  # It must not end the adapter checks.
+                print(f"Idle disconnect failed: {type(err).__name__}", flush=True)
             await asyncio.sleep(5)
+
+    def unwanted(self, a: str, address: str) -> bool:
+        """A silent link nobody asked for. If anything is uncertain, leave it alone."""
+        return bool(
+            self.runtime.quiet
+            and not a.startswith("pw-")
+            and not self.missed
+            and not self.output_misses
+            and a in self.scans.available()
+            and a not in self.busy()
+            and a not in self.scans.tasks  # It would end a search early.
+            and self.linked(a, address)
+            and self.runtime.quiet(a, address)
+        )
+
+    async def parted(self, adapter: object) -> None:
+        """Let a playback or search wait for the disconnect instead of refusing it."""
+        if isinstance(adapter, str) and (event := self.parting.get(adapter)):
+            with suppress(TimeoutError):
+                async with asyncio.timeout(PARTING):
+                    await event.wait()
+
+    async def end_unwanted(self) -> None:
+        """Disconnect an idle speaker that connected although keep_connected is off.
+
+        One each time. The next needs a new look at PipeWire, and whoever waited for
+        this disconnect must get the adapter first.
+        """
+        now = self.runtime.clock()
+        rows = {
+            sid: (json.loads(body)["adapter_id"], address)
+            for sid, body, address in self.db.execute(
+                "SELECT sid, body, address FROM routes"
+            )
+            if not json.loads(body).get("keep_connected")
+        }
+        self.silent = {
+            sid: self.silent.get(sid, now)
+            for sid, row in rows.items()
+            if self.unwanted(*row)
+        }
+        self.ended = {
+            sid: recent
+            for sid, times in self.ended.items()
+            if (recent := [t for t in times if now - t < WINDOW])
+        }
+        for sid, since in list(self.silent.items()):
+            a, address = rows[sid]
+            times = self.ended.get(sid, [])
+            if now - since < QUIET or len(times) >= TRIES:
+                continue
+            self.ended[sid] = [*times, now]
+            self.silent.pop(sid, None)
+            self.removing.add(a)  # No playback may start on it meanwhile.
+            self.parting[a] = asyncio.Event()
+            try:
+                with suppress(Fault, TimeoutError):
+                    async with asyncio.timeout(PARTING):
+                        if await self.radio.disconnect(a, address):
+                            self.speakers.get(sid, {}).pop("connection", None)
+                            print(
+                                f"Disconnected idle speaker {address[-5:]}: "
+                                "keep connected is off",
+                                flush=True,
+                            )
+            finally:
+                self.removing.discard(a)
+                self.parting.pop(a).set()
+            if len(times) + 1 == TRIES:
+                print(
+                    f"Speaker {address[-5:]} keeps connecting. "
+                    "Leaving it connected for up to 10 minutes",
+                    flush=True,
+                )
+            return
 
     def off(self) -> set[str]:
         return {
