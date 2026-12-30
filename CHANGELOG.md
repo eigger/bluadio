@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Reorganize the README and record that pairing and playback were checked on a Raspberry Pi with a physical speaker.
+- Reorganize the README.
 
 ## 0.6.0 · 2026-12-30 · API v1
 

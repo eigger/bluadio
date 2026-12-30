@@ -16,7 +16,7 @@ Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Blue
 ## Requirements
 
 - A 64-bit ARM host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. On Debian 12 (bookworm) the installer stops without changes.
-- A Classic Bluetooth adapter and an A2DP speaker. Pairing and playback were checked with a Raspberry Pi and a Divoom DitooPro.
+- A Classic Bluetooth adapter and an A2DP speaker.
 - Home Assistant 2026.8.0 or newer with the [Bluadio integration](https://github.com/eigger/hass-bluadio).
 
 ## First run
