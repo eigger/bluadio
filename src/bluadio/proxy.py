@@ -13,6 +13,15 @@ from .player import FILTERS
 from .runtime import Database, Runtime
 from .scans import Scans
 
+CONNECTION_ERRORS = {
+    "disconnected",
+    "sink_missing",
+    "timeout",
+    "bond_missing",
+    "unsupported_profile",
+    "adapter_unavailable",
+}
+
 
 def alias(value: object) -> str | None:
     if value is None:
@@ -49,6 +58,7 @@ class Proxy:
         self.endings: set[asyncio.Task] = set()
         self.wakes: dict[str, int] = {}
         self.local: set[str] = set()  # Adapters used from the terminal.
+        self.disconnecting: set[str] = set()
 
     @contextmanager
     def pending(self, lid: str) -> Iterator[None]:
@@ -192,6 +202,7 @@ class Proxy:
         if not route:
             raise Fault("not_found", 404)
         state = {
+            "keep_connected": False,
             **route,
             **self.speakers.get(sid, {}),
             "player_extensions": 1,
@@ -239,6 +250,7 @@ class Proxy:
 
     def released(self, lid: str) -> None:
         self.book.released(lid)
+        self.disconnecting.discard(lid)
         self.announcements.pop(lid, None)
         self.hold.discard(lid)
         self.playing.pop(lid, None)
@@ -294,16 +306,32 @@ class Proxy:
                     self.book.finish(rid, "cancelled", "cancelled")
             if self.runtime.audio and lease["purpose"] == "playback":
                 await self.runtime.audio.stop(sid)
-            async with asyncio.timeout(12):
-                if not await self.radio.disconnect(lease["adapter_id"], address):
-                    return
+            prev = self.speakers.get(sid, {})
+            was_connected = prev.get("connection") == "connected"
+            route = lookup(self.db, "SELECT body FROM routes WHERE sid=?", sid)
+            keep = (
+                lid not in self.disconnecting
+                and was_connected
+                and lease["adapter_id"] in self.scans.available()
+                and prev.get("error_code") not in CONNECTION_ERRORS
+                and bool(route and route.get("keep_connected"))
+            )
+            if not keep:
+                async with asyncio.timeout(12):
+                    if not await self.radio.disconnect(lease["adapter_id"], address):
+                        return
             self.released(lid)
             if lid in self.stopping:
                 self.finish_command(*self.stopping.pop(lid), None)
             code = self.speakers.pop(sid, {}).get("error_code")
+            state: dict = {}
+            if keep:
+                state["connection"] = "connected"
             if code:
-                self.speakers[sid] = {"error_code": code}
-            if lease["purpose"] == "playback":
+                state["error_code"] = code
+            if state:
+                self.speakers[sid] = state
+            if lease["purpose"] == "playback" or keep:
                 self.emit("speaker.updated", self.speaker(sid))
         except Exception:
             # An unconfirmed disconnect remains quarantined.
@@ -340,6 +368,8 @@ class Proxy:
         address = self.scans.candidate(b, lease)
         integer(b["name_revision"])
         alias(b.get("display_name"))
+        keep = b.get("keep_connected", False)
+        require(type(keep) is bool)
         current = lookup(
             self.db, "SELECT body FROM routes WHERE sid=?", lease["speaker_id"]
         )
@@ -405,6 +435,7 @@ class Proxy:
                     "display_name": display,
                     "name": display or name,
                     "connection": "disconnected",
+                    "keep_connected": bool(b.get("keep_connected", False)),
                     "playback": "idle",
                     "volume": 0.5,
                     "muted": False,
@@ -427,6 +458,8 @@ class Proxy:
                     self.book.finish(rid, "succeeded", speaker_id=sid, route_id=route)
                 saved = True
                 self.emit("speaker.added", data)
+                if data["keep_connected"]:
+                    self.speakers[sid] = {"connection": "connected"}
         except (Exception, asyncio.CancelledError) as exc:
             if not saved:
                 code = (
@@ -464,7 +497,7 @@ class Proxy:
             self.work.pop(lid, None)
             self.release(lease)
 
-    def edit(self, sid: str, match: str | None, b: dict) -> dict:
+    async def edit(self, sid: str, match: str | None, b: dict) -> dict:
         current = self.speaker(sid)
         require(match == current["route_id"], "route_mismatch", 412)
         require(
@@ -477,7 +510,17 @@ class Proxy:
         )
         revision = integer(b["name_revision"])
         display = alias(b["display_name"])
-        if revision == current["name_revision"] and display == current["display_name"]:
+        keep = (
+            b["keep_connected"]
+            if "keep_connected" in b
+            else current.get("keep_connected", False)
+        )
+        require(type(keep) is bool)
+        if (
+            revision == current["name_revision"]
+            and display == current["display_name"]
+            and keep == current.get("keep_connected", False)
+        ):
             return current
         require(revision > current["name_revision"], "stale_revision", 409)
         base = lookup(self.db, "SELECT body FROM routes WHERE sid=?", sid)
@@ -486,11 +529,37 @@ class Proxy:
             display_name=display,
             name=display or base["device_name"],
             name_revision=revision,
+            keep_connected=keep,
         )
         with self.db:
             self.db.execute(
                 "UPDATE routes SET body=? WHERE sid=?", (json.dumps(base), sid)
             )
+        a = current["adapter_id"]
+        if (
+            current.get("keep_connected")
+            and not keep
+            and not self.maintenance
+            and a not in self.removing | self.local
+            and not any(
+                x["adapter_id"] == a or x["device_key"] == current["device_key"]
+                for x in self.book.live()
+            )
+        ):
+            row = self.db.execute(
+                "SELECT address FROM routes WHERE sid=?", (sid,)
+            ).fetchone()
+            if row:
+                self.removing.add(a)
+                try:
+                    with suppress(Fault, TimeoutError):
+                        async with asyncio.timeout(12):
+                            if await self.radio.disconnect(a, row[0]):
+                                self.speakers.get(sid, {}).pop("connection", None)
+                finally:
+                    self.removing.discard(a)
+            if not lookup(self.db, "SELECT body FROM routes WHERE sid=?", sid):
+                return base
         self.emit("speaker.updated", self.speaker(sid))
         return self.speaker(sid)
 
@@ -608,6 +677,8 @@ class Proxy:
                 (lid, address, seq, rid),
             )
         if cmd in ("stop", "disconnect", "switch_to"):
+            if cmd in ("disconnect", "switch_to"):
+                self.disconnecting.add(lid)
             self.stopping[lid] = (b, sid)
             self.release(lease)
         else:
@@ -731,17 +802,60 @@ class Proxy:
             audio = self.runtime.audio
             if cmd != "connect" and not audio:
                 raise Fault("sink_missing")
-            if (
-                cmd in ("connect", "play_url")
-                and self.speaker(sid)["connection"] != "connected"
+            if cmd in ("connect", "play_url") and (
+                self.speaker(sid).get("lease_id") != lid
+                or self.speaker(sid)["connection"] != "connected"
             ):
-                self.connect_deadline[lid] = self.runtime.clock() + 20
+                self.speakers.get(sid, {}).pop("connection", None)
+                deadline = self.runtime.clock() + 20
+                self.connect_deadline[lid] = deadline
                 async with asyncio.timeout(20):
-                    with self.pending(lid):
-                        await self.radio.connect(a, address, valid)
+                    try:
+                        with self.pending(lid):
+                            await self.radio.connect(a, address, valid)
+                    except Fault as err:
+                        if err.code != "disconnected":
+                            raise
+                        freed = False
+                        for other_sid, other_body, other_addr in self.db.execute(
+                            "SELECT sid, body, address FROM routes WHERE sid != ?",
+                            (sid,),
+                        ).fetchall():
+                            remaining = deadline - self.runtime.clock()
+                            if remaining <= 0.5:
+                                break
+                            other = json.loads(other_body)
+                            if (
+                                other.get("adapter_id") == a
+                                and self.speakers.get(other_sid, {}).get("connection")
+                                == "connected"
+                            ):
+                                with suppress(Exception):
+                                    async with asyncio.timeout(min(12, remaining)):
+                                        if await self.radio.disconnect(a, other_addr):
+                                            freed = True
+                                            self.speakers.get(other_sid, {}).pop(
+                                                "connection", None
+                                            )
+                                            if lookup(
+                                                self.db,
+                                                "SELECT body FROM routes WHERE sid=?",
+                                                other_sid,
+                                            ):
+                                                self.emit(
+                                                    "speaker.updated",
+                                                    self.speaker(other_sid),
+                                                )
+                        remaining = deadline - self.runtime.clock()
+                        if not freed or remaining <= 0.5:
+                            raise err
+                        require(valid(), "lease_expired", 409)
+                        with self.pending(lid):
+                            await self.radio.connect(a, address, valid)
                 if self.runtime.clock() >= self.connect_deadline.pop(lid):
                     raise TimeoutError
                 require(valid(), "lease_expired", 409)
+                self.speakers.setdefault(sid, {})["connection"] = "connected"
             state = self.speakers.setdefault(sid, {})
             if cmd != "connect":
                 assert audio

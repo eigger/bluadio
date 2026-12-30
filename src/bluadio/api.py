@@ -60,7 +60,7 @@ class Control:
         self.attempts = 0
         self.session = runtime.store.session()
         self.clients: set[web.WebSocketResponse] = set()
-        self.enabled = runtime.store.discovery()
+        self.enabled = False
         self.seq = 0
         self.epoch = str(uuid4())
         self.queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
@@ -172,7 +172,7 @@ class Control:
             "seq": self.seq,
             "adapters": [],
             "speakers": [],
-            "discovery_enabled": self.enabled,
+            "discovery_enabled": False,
             "candidates": [],
             "leases": [],
             "maintenance": False,
@@ -213,12 +213,9 @@ class Control:
                     raise ValueError
             except (TypeError, ValueError, KeyError):
                 return error(422, "invalid_argument")
-            if enabled != self.enabled:
-                self.enabled = self.runtime.store.discovery(enabled)
-                self.emit("discovery.settings", {"enabled": enabled})
-                if self.proxy:
-                    self.proxy.tick(enabled, bool(self.clients))
-            return web.json_response({"enabled": enabled})
+            self.runtime.store.discovery(False)
+            self.enabled = False
+            return web.json_response({"enabled": False})
         ws = web.WebSocketResponse(heartbeat=30, timeout=2)
         await ws.prepare(r)
         if not self.authorized(r):
@@ -383,9 +380,13 @@ class Control:
                     return web.json_response(p.book.get(ident))
                 if method == "PUT":
                     return web.json_response(p.book.renew(ident, b))
+                disconnect = r.query.get("disconnect", "false")
+                require(disconnect in ("true", "false"))
                 lease = p.book.cancel(
                     ident, r.query["device_key"], int(r.query["generation"])
                 )
+                if disconnect == "true" and lease["status"] == "draining":
+                    p.disconnecting.add(ident)
                 p.release(lease)
                 result = await p.wait_release(ident)
                 return web.json_response(
@@ -397,13 +398,16 @@ class Control:
                 result = p.job(ident)
                 if method == "DELETE" and result["status"] == "pending":
                     lid = result["lease_id"]
-                    p.release(p.book.get(lid))
+                    lease = p.book.get(lid)
+                    if lease["status"] in ("active", "draining"):
+                        p.disconnecting.add(lid)
+                    p.release(lease)
                     await p.wait_release(lid)
                 return web.json_response(p.job(ident))
             if method == "POST":
                 return web.json_response(p.command(ident, b), status=202)
             if method == "PATCH":
-                return web.json_response(p.edit(ident, match, b))
+                return web.json_response(await p.edit(ident, match, b))
             unpair = r.query.get("unpair", "false")
             require(unpair in ("true", "false"))
             return web.json_response(await p.delete(ident, match, unpair == "true"))

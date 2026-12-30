@@ -355,3 +355,11 @@ M1–M5 검증 기록
 - [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus`, `openssl`, `curl`)에서 `uv sync --locked`, `ruff check/format`, `mypy src`, `uv pip check`, `pytest -q` **345개 통과**.
 - [x] 별도 검토자의 독립 리뷰 1차 지적(`stage()` 후 `report(95)` 오류 격리)을 수정하고, 같은 검토자의 재검토(`22ce43d..57db056`)에서 차단 결함 없이 `APPROVE`를 받았다(이중 `self.latest()` 읽기·`DESIGN.md` 동기화·롤백/중간 실패 세부 테스트는 비차단 메모로 유지).
 - [ ] 실기기에서 HA 업데이트 엔티티의 진행률 표시를 확인한다.
+
+## 스피커별 블루투스 연결 유지(`keep_connected`) 및 백그라운드 자동 검색 제거
+
+- [x] 경로별 `keep_connected`(기본 `false`)를 추가하고 `POST /v1/pairings`·`PATCH /v1/speakers/{speaker_id}`에서 검증·저장하도록 했다. `keep_connected: true`인 경우 페어링·자연 종료·`stop`·`DELETE /v1/leases/{lease_id}` 시 MPV 출력과 임대만 해제하고 연결을 유지하며, `disconnect=true`, `cmd="disconnect"`, `cmd="switch_to"`, `keep_connected` 해제, 페어링 취소 시에는 연결을 끊는다. 단일 연결 어댑터에서 새 연결이 `disconnected`로 실패하면 같은 어댑터의 유휴 연결 스피커를 해제한 뒤 1회 재시도한다.
+- [x] 백그라운드 자동 검색(`Scans.tick()` 주기 검색)을 제거했다. API v1 호환을 위해 `PUT /v1/discovery`는 유지하되 불리언 검증 후 항상 `{"enabled": false}`를 저장·반환하고 `discovery_enabled`는 항상 `false`로 보고한다.
+- [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus-daemon`, `openssl`, `curl`)에서 `ruff check .`, `ruff format --check .`, `mypy src`, `pip check`, `pytest -q` **353개 통과**. `shellcheck install.sh tools/*.sh` 통과.
+- [x] 별도 검토자의 독립 리뷰 1차 차단 지적 4건(재연결 실패/취소/어댑터 불가 시 `connection` 정리, `Proxy.edit()` 어댑터 점유 보호, `disconnect` 쿼리 선검증 및 `disconnecting` 해제 누수 제거, 유휴 피어 해제 시간 제한·삭제 경합 방어)을 모두 반영했고 재검토에서 `APPROVE`를 받았다.
+- [ ] 실기기에서 유휴 시 절전되는 스피커의 연결 유지, 다른 스피커로 전환 시 단일 연결 어댑터 폴백, `keep_connected` 해제 시 즉시 연결 해제를 확인한다.

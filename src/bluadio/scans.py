@@ -3,7 +3,6 @@
 import asyncio
 import hmac
 import math
-import random
 import re
 from collections.abc import Callable
 from functools import partial
@@ -34,7 +33,6 @@ class Scans:
         self.tasks: dict[str, asyncio.Task] = {}
         self.scans: dict[str, dict] = {}
         self.found: dict[str, dict] = {}
-        self.next: dict[str, float] = {}
 
     def available(self) -> set[str]:
         return {a for a, v in self.adapters.items() if v["available"]}
@@ -188,13 +186,6 @@ class Scans:
         for a in set(self.tasks) - self.available() | busy:
             self.pause(a)
         self.idle()
-        if subscribed and enabled:
-            for a in self.available() - busy:
-                if a not in self.next:
-                    self.next[a] = now + random.uniform(0, 3)
-                if self.next[a] <= now and a not in self.tasks:
-                    self.start({a}, True)
-                    self.next[a] = now + 300
 
     async def close(self) -> None:
         for sid in list(self.scans):
