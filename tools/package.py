@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.metadata as metadata
+import json
 import platform
 import re
 import subprocess
@@ -113,9 +114,44 @@ def pack(binary: Path, folder: Path) -> Path:
     return archive
 
 
+def embedded_trust(binary: Path) -> dict | None:
+    """What the packed program itself will accept as an update."""
+    from PyInstaller.archive.readers import CArchiveReader
+
+    archive = CArchiveReader(str(binary))
+    name = "bluadio/trust.json"
+    return json.loads(archive.extract(name)) if name in archive.toc else None
+
+
+def manifest(archive: Path, unpacked: int, version: str, arch: str) -> str:
+    """The build system's glibc is the oldest one known to run this program."""
+    from bluadio import release
+
+    checksum = (archive.parent / "SHA256SUMS").read_text().split()[0]
+    asset = {
+        "name": archive.name,
+        "os": "linux",
+        "arch": arch,
+        "glibc": ".".join(map(str, release.libc())),
+        "size": archive.stat().st_size,
+        "unpacked": unpacked,
+        "sha256": checksum,
+    }
+    return json.dumps(
+        {
+            "format": 1,
+            "version": version,
+            "supported_api_majors": [release.API],
+            "release_url": f"https://github.com/eigger/bluadio/releases/tag/v{version}",
+            "assets": [asset],
+        }
+    )
+
+
 if __name__ == "__main__":
     import installer
 
+    trust_file = ROOT / "tools/trust.json"
     binary = Path("dist/bluadio")
     archive = pack(binary, Path(sys.argv[1]))
     _, version, _, arch = archive.name.removesuffix(".tar.gz").split("-")
@@ -123,5 +159,14 @@ if __name__ == "__main__":
         checksum = (archive.parent / "SHA256SUMS").read_text().split()[0]
         size = archive.stat().st_size
         script = installer.beta(version, arch, size, binary.stat().st_size, checksum)
+        (archive.parent / "install.sh").write_text(script)
+    elif re.fullmatch(r"[0-9.]+", version):
+        # Signing is a separate job. Without this file updates would never work.
+        trust = json.loads(trust_file.read_text())
+        if embedded_trust(binary) != trust:
+            sys.exit("Build again with BLUADIO_TRUST=tools/trust.json")
+        body = manifest(archive, binary.stat().st_size, version, arch)
+        (archive.parent / "release.json").write_text(body)
+        script = installer.stable(trust, version)
         (archive.parent / "install.sh").write_text(script)
     print(archive)

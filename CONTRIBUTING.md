@@ -20,8 +20,10 @@ On Debian trixie install pipewire, pipewire-bin, wireplumber, mpv and ffmpeg. In
 
 On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass the candidate tag check. Never distribute these files.
 
-The manual ARM64 package workflow runs both tests and uploads the archive as a workflow artifact. From main with a tag it can also create a draft prerelease from `.github/release-notes.md`. Publishing stays a separate manual step.
+The manual ARM64 package workflow runs both tests and uploads the archive as a workflow artifact. From main with a tag it can also create a draft. A beta tag makes an unsigned prerelease with `.github/release-notes-beta.md`. A stable tag uses `.github/release-notes.md` and waits for the owner to approve the signing job. Publishing stays a separate manual step.
 
-Edit the one-line installer in `tools/install.sh`. Run `shellcheck install.sh tools/*.sh` and `python -m pytest tests/test_install_script.py`. The tests serve a throwaway signed release over local HTTPS. `tools/package.py` writes a filled copy for a beta. Never commit it. The root `install.sh` is the fixed public address. It only finds the newest release and applies to new installations as soon as it reaches main, so keep checks out of it.
+The owner runs `sh tools/new-key.sh` once to create the signing key and commits the `tools/trust.json` it writes. A stable version cannot be packed without that file. Build one locally with `BLUADIO_TRUST=tools/trust.json sh tools/build-linux.sh`.
+
+Edit the one-line installer in `tools/install.sh`. Run `shellcheck install.sh tools/*.sh` and `python -m pytest tests/test_install_script.py`. The tests serve a throwaway signed release over local HTTPS. `tools/package.py` writes a filled copy for a beta or stable version. Never commit it. The root `install.sh` is the fixed public address. It only finds the newest release and applies to new installations as soon as it reaches main, so keep checks out of it.
 
 With an active user systemd session run `.venv/bin/python tools/install_smoke.py dist/bluadio` to check installation in a temporary home. Record missing coverage and independently review sensitive changes as described in TASKS.md.

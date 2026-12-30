@@ -1,10 +1,10 @@
 # Bluadio Linux 설치 시험
 
-베타와 개발 빌드의 설치, 업데이트, 제거 절차다. ARM64 컨테이너와 가상 스피커로 시험했으며 실제 Bluetooth 스피커와 Raspberry Pi에서는 아직 확인하지 않았다. 압축 파일을 직접 내려받았다면 아래 직접 빌드 절차에서 `./dist/bluadio` 대신 압축을 푼 폴더의 `./bluadio`를 사용한다.
+정식판, 베타와 개발 빌드의 설치, 업데이트, 제거 절차다. ARM64 컨테이너와 가상 스피커로 시험했으며 실제 Bluetooth 스피커와 Raspberry Pi에서는 아직 확인하지 않았다. 압축 파일을 직접 내려받았다면 아래 직접 빌드 절차에서 `./dist/bluadio` 대신 압축을 푼 폴더의 `./bluadio`를 사용한다.
 
 ## 한 줄 설치와 제거
 
-[릴리스](https://github.com/eigger/bluadio/releases)에 베타가 올라온 뒤 사용할 수 있다. 그전에는 공개 릴리스가 없다고 알리고 끝난다. 오디오 세션 사용자로 SSH 접속해 붙여 넣는다. git이나 저장소 복제는 필요 없다.
+64비트 ARM의 Debian 13, Raspberry Pi OS 13(trixie), Ubuntu 24.04 이상에서 사용한다. Debian 12에서는 아무것도 바꾸지 않고 멈춘다. 오디오 세션 사용자로 SSH 접속해 붙여 넣는다. git이나 저장소 복제는 필요 없다.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 - 다운로드나 확인에 실패하면 받은 임시 파일을 지우고 끝난다. 연결을 확인하고 다시 실행한다. 파일이 다르다는 오류가 반복되면 설치하지 말고 [보안 안내](SECURITY.md)를 따른다.
 - 같은 버전을 다시 설치하면 등록과 설정을 유지한다. 다른 버전이 설치돼 있으면 바꾸지 않고 멈춘다. [README의 복구와 제거](README.ko.md#복구와-제거)에 있는 버전 변경 절차를 따른다.
 - 제거 명령은 설치된 프로그램으로 제거한다. 프로그램 파일만 사라졌다면 확인을 마친 배포판을 받아 남은 기록을 정리한다. 설치한 적이 없으면 아무것도 바꾸지 않는다.
-- 베타 스크립트는 안에 적힌 체크섬과 같은 파일만 설치한다. 서명 배포가 시작되면 공개키로 확인한다. 어느 쪽이든 스크립트 자체의 출처는 GitHub HTTPS 주소에 의존한다.
+- 정식판 스크립트는 안에 든 공개키로 서명을 확인한다. 베타 스크립트는 안에 적힌 체크섬과 같은 파일만 설치한다. 어느 쪽이든 스크립트 자체의 출처는 GitHub HTTPS 주소에 의존한다.
 
 ## 직접 빌드해 설치
 
@@ -47,7 +47,7 @@ Linux에서 uv와 Python 빌드 환경을 준비하고 저장소 루트에서 `s
 
 개발 빌드와 서명 없는 베타에는 배포 주소와 공개키가 없다. 아래 업데이트 명령은 update_unavailable로 끝나며 아무것도 바꾸지 않는다. 설치기는 다른 버전 위에 덮어 설치하지 않는다. 버전을 바꾸는 절차는 [README의 복구와 제거](README.ko.md#복구와-제거)를 따른다.
 
-다음 명령은 서명 배포가 시작된 뒤 사용한다.
+정식판에서는 다음 명령을 사용한다.
 
 ```sh
 ~/.local/bin/bluadio update --check

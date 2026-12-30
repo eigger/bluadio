@@ -30,6 +30,11 @@ def render(trust: dict) -> str:
     return fill(FEED=trust["feed"].rstrip("/") + "/", KEYS="\n".join(keys))
 
 
+def stable(trust: dict, version: str) -> str:
+    """The script of one release installs that release. Updates use the feed."""
+    return render(trust | {"feed": f"{RELEASES}v{version}/"})
+
+
 def beta(
     version: str, arch: str, size: int, unpacked: int, checksum: str, feed: str = ""
 ) -> str:
