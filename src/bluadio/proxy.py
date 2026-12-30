@@ -193,6 +193,7 @@ class Proxy:
             **self.speakers.get(sid, {}),
             "position": None,
             "duration": None,
+            "seekable": None,
         }
         if self.runtime.audio and state["playback"] != "idle":
             state.update(self.runtime.audio.progress(sid))
@@ -553,12 +554,16 @@ class Proxy:
                 "play_url",
                 "pause",
                 "resume",
+                "seek",
                 "volume_set",
                 "mute_set",
             )
         )
         if cmd == "switch_to":
             require(args["expected_active_id"] == sid, "busy", 409)
+        if cmd == "seek":
+            position = args["position"]
+            require(type(position) in (float, int) and 0 <= position)
         if cmd == "volume_set":
             require(type(args["volume"]) in (float, int) and 0 <= args["volume"] <= 1)
         if cmd == "mute_set":

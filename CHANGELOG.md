@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0 · 2026-12-30 · API v1
+
+- Add the `seek` command, so Home Assistant can move within a track. This needs integration 0.2.0. Any position works once the whole file has been received, usually within seconds. Of a very long file only the part around the current position is kept. A position outside it is refused and playback continues.
+- Keep up to 32 MiB of what has been played, on top of the 32 MiB buffer. Only long files use more memory than before.
+
 ## 0.3.1 · 2026-12-30 · API v1
 
 - Home Assistant can install updates without a special enrollment code. Existing registrations work as they are, with integration 0.1.5. As before, only newer releases signed with the project key are installed, and only when you choose to.

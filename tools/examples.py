@@ -61,6 +61,7 @@ sp = dict(
     command_seq=None,
     position=None,
     duration=None,
+    seekable=None,
 )
 base = {"bridge_id": bridge, "api_major": 1}
 state = dict(

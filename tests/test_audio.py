@@ -432,7 +432,11 @@ async def test_player_progress(monkeypatch):
     assert player.progress("s") == {}
     await send("play_url", url="", volume=1, muted=False)
     playback = player.active["s"]
-    assert player.progress("s") == {"position": None, "duration": None}
+    assert player.progress("s") == {
+        "position": None,
+        "duration": None,
+        "seekable": None,
+    }
     reader = asyncio.StreamReader()
     events = asyncio.create_task(playback.events(reader))
 
@@ -443,7 +447,11 @@ async def test_player_progress(monkeypatch):
         return player.progress("s")
 
     # A moving position is no event. A stated duration is, once.
-    assert await change("time-pos", -0.01) == {"position": 0, "duration": None}
+    assert await change("time-pos", -0.01) == {
+        "position": 0,
+        "duration": None,
+        "seekable": None,
+    }
     assert not reports
     assert (await change("duration", 8.0457))["duration"] == 8.046
     assert len(reports) == 1
@@ -458,3 +466,51 @@ async def test_player_progress(monkeypatch):
     playback.finish()
     assert player.progress("s") == {}
     await player.stop("s")
+
+
+async def test_seek_stays_in_the_received_part(monkeypatch):
+    async def play(self):
+        self.writer = Mock()
+        self.start()
+        await asyncio.Event().wait()
+
+    player, _, send = backend(monkeypatch, play)
+    await send("play_url", url="", volume=1, muted=False)
+    playback = player.active["s"]
+    playback.values["time-pos"] = 50
+    playback.received([{"start": 0, "end": 5}, {"start": 40, "end": 90}])
+    assert player.progress("s")["seekable"] == [40, 90]
+    # MPV would report success and stay where it is.
+    for position in (39, 91):
+        await send("seek", position=position)
+    assert not playback.writer.write.called
+
+    def answer(error):
+        (reply,) = playback.replies.values()
+        reply.set_result(error)
+
+    task = asyncio.create_task(send("seek", position=60))
+    await asyncio.sleep(0)
+    answer("success")
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    playback.restarted.set()
+    assert (await task)["playback"] == "paused"
+    assert player.progress("s")["position"] == 60
+    # A refused seek leaves the playback alone.
+    task = asyncio.create_task(send("seek", position=70))
+    await asyncio.sleep(0)
+    answer("error running command")
+    await task
+    assert player.progress("s")["position"] == 60 and not playback.ended
+    await player.stop("s")
+
+
+@pytest.mark.parametrize("position", [-1, None, True, "5"])
+async def test_invalid_seek(lab, position):  # noqa: F811
+    x = await lab()
+    grant, _, _ = await playing(x)
+    body = dict(command(grant, 2, "seek"), args={"position": position})
+    with pytest.raises(Fault, match="invalid_argument"):
+        x.p.command(grant["speaker_id"], body)
+    assert x.p.book.get(grant["lease_id"])["status"] == "active"
