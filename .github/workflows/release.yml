@@ -64,7 +64,7 @@ jobs:
               fail "Publish a release for $TAG first."
             # Never replace files that users may already have.
             case "$TAG $state" in
-              *' true '*' '*' '*) fail "$TAG is still a draft. Publish it first." ;;
+              *' true true '* | *' true false '*) fail "$TAG is still a draft. Publish it first." ;;
               *b*' false true '[0-2]) ;;
               *b*) fail "$TAG already has its files." ;;
               *' false true '* | *' false false 0') ;;
