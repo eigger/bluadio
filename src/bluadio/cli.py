@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from importlib.metadata import version
 from pathlib import Path
 
@@ -135,6 +136,13 @@ async def serve(
             await writer.drain()
         finally:
             writer.close()
+            # A suspended terminal never reads the rest. Do not wait for it.
+            with suppress(ConnectionError):
+                try:
+                    async with asyncio.timeout(2):
+                        await writer.wait_closed()
+                except TimeoutError:
+                    writer.transport.abort()
 
     try:
         await web.TCPSite(runner, host, port, ssl_context=ctx).start()
@@ -223,6 +231,7 @@ ADVICE |= {
     "file_unreadable": "Use a regular audio file in your home folder. The service cannot see /tmp.",
     "no_reply": "The service stopped or is an older version. Check bluadio status.",
     "not_found": "No such speaker answered. Put it in pairing mode and run bluadio scan.",
+    "not_released": "The speaker has not confirmed the disconnection. The adapter is free again when it does. Turn the speaker off if this lasts.",
     "not_paired": "No such paired speaker. Run bluadio speakers or bluadio pair.",
     "pairing_rejected": "The speaker refused. Put it in pairing mode again. bluadio logs shows the reason.",
     "registered": "Home Assistant uses this speaker. Remove it there first.",

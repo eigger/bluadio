@@ -25,6 +25,7 @@ from .proxy import Proxy
 Say = Callable[..., None]
 Write = Callable[[bytes], Awaitable[None]]
 RATE = 44100
+LEAVE = 8.0
 
 
 def tone() -> bytes:
@@ -44,12 +45,26 @@ def tone() -> bytes:
     return file.getvalue()
 
 
+async def outlast(task: asyncio.Future, limit: float | None = None) -> bool:
+    """Wait for a clean-up even if this command is cancelled meanwhile."""
+    clock = asyncio.get_running_loop().time
+    end = None if limit is None else clock() + limit
+    interrupted = None
+    while not task.done() and (end is None or clock() < end):
+        try:
+            await asyncio.wait((task,), timeout=end and max(0, end - clock()))
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    if interrupted and task.done():
+        raise interrupted
+    return task.done()
+
+
 def feeder(source: str) -> Callable[[Write], Awaitable[None]]:
     if not source:
-        sound = tone()
 
         async def play_tone(write: Write) -> None:
-            await write(sound)
+            await write(await asyncio.to_thread(tone))
 
         return play_tone
     if source.startswith(("http://", "https://")):
@@ -96,7 +111,8 @@ class Local:
         self.seen: dict[tuple[str, str], dict] = {}
         self.stuck: set[str] = set()
         self.tasks: set[asyncio.Task] = set()
-        self.playing: set[asyncio.Task] = set()
+        self.active: set[asyncio.Task] = set()
+        self.leaving: dict[str, asyncio.Task] = {}
         self.monitors: set[Say] = set()
         self.closed = False
 
@@ -153,10 +169,18 @@ class Local:
                 task.cancel()
         if self.tasks:
             await asyncio.wait(self.tasks)
+        for task in self.leaving.values():
+            task.cancel()
+        await asyncio.gather(*self.leaving.values(), return_exceptions=True)
 
     async def perform(self, request: dict, inputs: asyncio.Queue, say: Say) -> None:
         require(not self.closed, "cancelled")
         action = request["do"]
+        if action in ("scan", "pair", "connect", "test", "play"):
+            task = asyncio.current_task()
+            assert task
+            self.active.add(task)
+            task.add_done_callback(self.active.discard)
         target = request.get("target") or ""
         if action == "scan":
             seconds = min(60, max(3, int(request.get("seconds") or 15)))
@@ -169,17 +193,11 @@ class Local:
         elif action == "pair":
             await self.pair(target, say)
         elif action in ("connect", "test", "play"):
-            task = asyncio.current_task()
-            assert task
-            self.playing.add(task)
-            try:
-                await self.use(action, target, request, inputs, say)
-            finally:
-                self.playing.discard(task)
+            await self.use(action, target, request, inputs, say)
         elif action == "remove":
             await self.remove(target, say)
         elif action == "stop":
-            ending = self.playing - {asyncio.current_task()}
+            ending = set(self.active)
             for task in ending:
                 if not task.cancelling():
                     task.cancel()
@@ -223,7 +241,7 @@ class Local:
             yield lambda: a in p.scans.available()
         finally:
             # An unknown radio result keeps the adapter until the service restarts.
-            if a not in self.stuck:
+            if a not in self.stuck and a not in self.leaving:
                 p.local.discard(a)
 
     # Speakers
@@ -330,7 +348,7 @@ class Local:
             finally:
                 for task in (*scans, wait):
                     task.cancel()
-                await asyncio.gather(*scans, wait, return_exceptions=True)
+                await outlast(asyncio.gather(*scans, wait, return_exceptions=True))
             require(not failed, "adapter_unavailable")
 
     async def pair(self, target: str, say: Say) -> None:
@@ -360,8 +378,17 @@ class Local:
         entry = await self.paired(target)
         # Home Assistant would keep a route without a pairing.
         require(not entry["home_assistant"], "registered")
-        with self.hold(entry["adapter"]):
-            await self.radio.remove(entry["adapter"], entry["address"])
+        a = entry["adapter"]
+        with self.hold(a):
+            removal = asyncio.create_task(self.radio.remove(a, entry["address"]))
+            try:
+                await outlast(removal)
+            finally:
+                unknown = isinstance(removal.exception(), TimeoutError)
+                if unknown:
+                    self.stuck.add(a)
+            require(not unknown, "unknown_result")
+            removal.result()
         self.seen.pop((entry["adapter"], entry["address"]), None)
         say(event="removed", id=entry["id"], name=entry["name"])
 
@@ -392,23 +419,35 @@ class Local:
                 else:
                     await asyncio.Event().wait()
             finally:
-                await self.leave(entry, say)
+                await self.end(entry, say)
 
-    async def leave(self, entry: dict, say: Say) -> None:
-        """Keep the adapter if the sound or the connection may still be there."""
-        a, address = entry["adapter"], entry["address"]
-        kept = a in self.stuck
-        self.stuck.add(a)
-        if audio := self.proxy.runtime.audio:
-            await audio.stop(f"local:{a}")
-        if entry["connected"]:
-            say(event="left_connected")
-        else:
-            async with asyncio.timeout(8):
-                require(await self.radio.disconnect(a, address), "unknown_result")
-            say(event="disconnected")
-        if not kept:
-            self.stuck.discard(a)
+    async def end(self, entry: dict, say: Say) -> None:
+        """The adapter stays reserved until the speaker is known to be free."""
+        a = entry["adapter"]
+        task = asyncio.create_task(self.leave(entry))
+        if not await outlast(task, LEAVE):
+            self.leaving[a] = task
+            task.add_done_callback(partial(self.left, a))
+            raise Fault("not_released")
+        say(event="left_connected" if entry["connected"] else "disconnected")
+
+    def left(self, a: str, task: asyncio.Task) -> None:
+        self.leaving.pop(a, None)
+        if not task.cancelled() and a not in self.stuck:
+            self.proxy.local.discard(a)
+
+    async def leave(self, entry: dict) -> None:
+        """Repeat until confirmed. A speaker may drop its link after the reply."""
+        a = entry["adapter"]
+        while True:
+            with suppress(Exception):
+                if audio := self.proxy.runtime.audio:
+                    await audio.stop(f"local:{a}")
+                if entry["connected"]:
+                    return
+                if await self.radio.disconnect(a, entry["address"]):
+                    return
+            await asyncio.sleep(0.5)
 
     async def play(
         self,

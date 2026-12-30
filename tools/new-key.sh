@@ -1,6 +1,6 @@
 #!/bin/sh
 # Repository owner only. Creates the release signing key once and stores it where
-# only an approved run on main can use it. Needs openssl and a signed-in gh.
+# only a run on main can use it. Needs openssl and a signed-in gh.
 #   sh tools/new-key.sh
 # Run it again to repair the GitHub side. An existing key is never replaced.
 set -eu

@@ -3,15 +3,20 @@ import io
 import json
 import os
 import pty
+import tempfile
 import termios
+import time
 import wave
+from pathlib import Path
 
 import pytest
 from test_proxy import Fake, lab, lease  # noqa: F401
 
+from bluadio import cli
 from bluadio.bluez import SINK, BlueZ, ending
 from bluadio.ledger import Fault
 from bluadio.local import Local, feeder, pick, tone
+from bluadio.runtime import Database, Runtime
 from bluadio.terminal import Keys, converse, describe, hide
 
 ROOM = "12:34:56:78:90:AB"
@@ -67,9 +72,6 @@ async def desk(lab, tmp_path):  # noqa: F811
     )
     x.local = Local(x.p)
     # A short path. Unix sockets allow about 100 characters.
-    import tempfile
-    from pathlib import Path
-
     with tempfile.TemporaryDirectory() as folder:
         x.socket = Path(folder) / "s"
 
@@ -144,7 +146,7 @@ async def test_home_assistant_and_terminal_wait_for_each_other(desk):
     assert x.p.acquire(later, x.controller)["generation"] == 5
 
 
-async def test_lost_terminal_and_unconfirmed_disconnect(desk):
+async def test_lost_terminal_and_unconfirmed_disconnect(desk, monkeypatch):
     x = desk
     x.radio.bonds["onboard"] = (ROOM, "Room", False)
     reader, writer = await asyncio.open_unix_connection(x.socket)
@@ -154,13 +156,59 @@ async def test_lost_terminal_and_unconfirmed_disconnect(desk):
     await until(lambda: not x.p.local)
     assert x.radio.dropped == [("onboard", ROOM)]
 
+    monkeypatch.setattr("bluadio.local.LEAVE", 0.05)
     x.radio.confirm = False
     run = x.start("connect")
     await until(lambda: "Connected" in x.lines)
     await x.start("stop")
-    assert await run == "unknown_result"
+    assert await run == "not_released"
     assert x.p.local == {"onboard"}
     assert await x.start("connect") == "busy"
+    # Confirmed later, without a restart.
+    x.radio.confirm = True
+    await until(lambda: not x.p.local)
+    assert not x.local.leaving
+
+
+async def test_late_link_drop_and_cancel_during_clean_up(desk):
+    x = desk
+    x.radio.bonds["onboard"] = (ROOM, "Room", False)
+    x.radio.confirm = False
+    run = x.start("test")
+    await until(lambda: "Playing" in x.lines)
+    x.audio.report({"ended": True, "error_code": None})
+    await until(lambda: x.radio.dropped)
+    # The first cancellation arrives while the speaker is still leaving.
+    stop = x.start("stop")
+    await asyncio.sleep(0.05)
+    assert x.p.local == {"onboard"} and not run.done()
+    x.radio.confirm = True
+    assert await stop is None
+    assert await run == "cancelled" and x.lines.count("Disconnected") == 0
+    assert not x.p.local and x.audio.stopped
+
+
+async def test_cancelled_removal_keeps_the_adapter_until_answered(desk):
+    x = desk
+    x.radio.bonds["onboard"] = (ROOM, "Room", False)
+    answer = asyncio.Event()
+    asked = asyncio.Event()
+
+    async def remove(a, address):
+        asked.set()
+        await answer.wait()
+        raise TimeoutError
+
+    x.radio.remove = remove
+    reader, writer = await asyncio.open_unix_connection(x.socket)
+    writer.write(b'{"do": "remove", "target": "Room"}\n')
+    await asked.wait()
+    writer.close()
+    await asyncio.sleep(0.05)
+    assert x.p.local == {"onboard"}
+    answer.set()
+    await until(lambda: not x.local.tasks)
+    assert x.p.local == {"onboard"} and await x.start("test") == "busy"
 
 
 async def test_existing_connection_and_failures(desk):
@@ -256,6 +304,38 @@ async def test_keys_reach_the_player(desk):
     assert stops == [1]
     writer.close()
     await until(lambda: not x.p.local)
+
+
+async def test_service_stops_with_a_terminal_that_never_reads(monkeypatch):
+    made = []
+
+    class Seen(Local):
+        def __init__(self, proxy):
+            super().__init__(proxy)
+            made.append(self)
+
+    monkeypatch.setattr(cli, "Local", Seen)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder)
+        db = Database(path / "state.sqlite")
+        stop = asyncio.Event()
+        runtime = Runtime(db, time.monotonic, Radio(), Audio())
+        service = asyncio.create_task(
+            cli.serve(runtime, stop, path, "127.0.0.1", 0, db)
+        )
+        await until(lambda: (path / "control.sock").exists() or service.done())
+        reader, writer = await asyncio.open_unix_connection(
+            path / "control.sock", limit=1024
+        )
+        writer.write(b'{"do": "monitor"}\n')
+        await until(lambda: made[0].monitors)
+        for _ in range(20000):
+            made[0].tap("event", {"text": "x" * 100})
+        stop.set()
+        async with asyncio.timeout(8):
+            await service
+        writer.close()
+        db.db.close()
 
 
 async def test_real_terminal(desk, monkeypatch):
