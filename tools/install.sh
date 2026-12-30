@@ -1,8 +1,9 @@
 #!/bin/sh
 # Install or remove Bluadio for the current user. Needs a 64-bit Debian-based system
 # with openssl, bluez, pipewire, pipewire-bin, wireplumber, libspa-0.2-bluetooth and
-# mpv. Missing packages are installed with sudo only after you agree. Nothing else
-# uses sudo.
+# mpv. Missing packages are installed with sudo only after you agree. If a software
+# block keeps Bluetooth off, it is lifted without asking, with sudo if needed. Nothing
+# else uses sudo.
 # Paste one of these lines, with the address of the release you want:
 #   curl -fsSL ADDRESS/install.sh | sh
 #   curl -fsSL ADDRESS/install.sh | sh -s -- uninstall

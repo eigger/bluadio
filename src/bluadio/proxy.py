@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -105,21 +105,28 @@ class Proxy:
         }
 
     async def wake(self, adapters: set[str]) -> None:
-        await asyncio.gather(
-            *(self.radio.power(a) for a in adapters), return_exceptions=True
-        )
-        await self.refresh()
+        """Finish before Home Assistant stops waiting for the reply after 10 seconds."""
+        with suppress(TimeoutError):
+            async with asyncio.timeout(8):
+                await asyncio.gather(
+                    *(self.radio.power(a) for a in adapters), return_exceptions=True
+                )
+                await self.refresh()
+        self.settle()
+
+    def settle(self) -> None:
+        """An adapter that has been on is the user's to turn off."""
+        for a in self.scans.available():
+            self.wakes[a] = 0
 
     async def rouse(self) -> None:
-        """Turn each adapter on once after the service starts.
+        """Turn adapters on once after the service starts, if none is usable.
 
-        Once it has been on, leave it to the user. Only a requested scan turns it on again.
+        Later only a requested scan turns one on again.
         """
-        off = self.off()
-        for a in self.scans.adapters.keys() - off:
-            self.wakes[a] = 0
-        due = {a for a in off if self.wakes.setdefault(a, 6)}
-        if due and not self.maintenance:
+        self.settle()
+        due = {a for a in self.off() if self.wakes.setdefault(a, 6)}
+        if due and not self.scans.available() and not self.maintenance:
             for a in due:
                 self.wakes[a] -= 1
             await self.wake(due)

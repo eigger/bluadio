@@ -592,3 +592,44 @@ async def test_requested_scan_turns_the_adapter_on(lab, monkeypatch):
         await api.proxy.refresh()
         assert await scan() == (409, "adapter_unavailable")
         assert len(x.radio.powered) == 2
+
+
+async def test_adapter_turned_off_right_after_it_came_on_stays_off(lab):
+    x = await lab()
+    state = switch(x, False)
+    await x.p.refresh()
+    await x.p.rouse()
+    state["on"] = False
+    for _ in range(3):
+        await x.p.refresh()
+        await x.p.rouse()
+    assert x.radio.powered == ["onboard"]
+
+
+async def test_adapter_kept_off_beside_a_usable_one_is_left_alone(lab):
+    x = await lab()
+    off = {"available": False, "transport": "onboard", "error_code": "powered_off"}
+    x.p.scans.adapters["onboard"] = {"adapter_id": "onboard"} | off
+    await x.p.rouse()
+    assert x.radio.powered == [] and x.p.scans.available() == {"usb"}
+
+
+async def test_waking_an_adapter_ends_when_bluez_hangs(lab, monkeypatch):
+    x = await lab()
+    switch(x, False)
+    await x.p.refresh()
+    real = asyncio.timeout
+    limits = []
+
+    def timeout(delay):
+        limits.append(delay)
+        return real(0.01)
+
+    async def hang(*args):
+        await asyncio.Event().wait()
+
+    x.radio.power = hang
+    monkeypatch.setattr("bluadio.proxy.asyncio.timeout", timeout)
+    async with real(2):
+        await x.p.wake({"onboard"})
+    assert limits == [8] and x.p.off() == {"onboard"}

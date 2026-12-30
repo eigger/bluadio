@@ -322,8 +322,8 @@ class Control:
                     wanted = set(p.scans.adapters)
                     if "adapter_id" in b:
                         wanted &= {b["adapter_id"]}
-                    if (off := p.off() & wanted) and not p.maintenance:
-                        await p.wake(off)
+                    if not p.scans.available() & wanted and not p.maintenance:
+                        await p.wake(p.off() & wanted)
                         if not self.authorized(r) or not self.session:
                             return error(401, "unauthorized")
                     available = p.scans.available() & wanted
