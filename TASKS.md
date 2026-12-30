@@ -353,5 +353,5 @@ M1–M5 검증 기록
 - [x] `Maintenance.public()`에 `progress` 필드를 추가했다(`pending`/`installing` 동안 0..95%, 유휴·종료 상태는 `null`). `update.updated` 이벤트는 5% 이상 변화, 95% 도달, 또는 상태 변경 시 발행한다. `tests/fixtures/v1.json`도 함께 갱신했다.
 - [x] `tests/test_update.py`에서 `progress` 단조 증가·종료 시 `None`·`v1.json` 계약 일치를 검증하고 `test_every_status_is_announced`를 상태 전이(`groupby`) + 진행률 단언으로 갱신했다.
 - [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus`, `openssl`, `curl`)에서 `uv sync --locked`, `ruff check/format`, `mypy src`, `uv pip check`, `pytest -q` **345개 통과**.
-- [ ] 독립 리뷰 차단 지적(`stage()` 후 `report(95)` 오류 격리)을 수정해 재검토 및 PR CI 결과를 확인한다.
+- [x] 별도 검토자의 독립 리뷰 1차 지적(`stage()` 후 `report(95)` 오류 격리)을 수정하고, 같은 검토자의 재검토(`22ce43d..57db056`)에서 차단 결함 없이 `APPROVE`를 받았다(이중 `self.latest()` 읽기·`DESIGN.md` 동기화·롤백/중간 실패 세부 테스트는 비차단 메모로 유지).
 - [ ] 실기기에서 HA 업데이트 엔티티의 진행률 표시를 확인한다.
