@@ -60,6 +60,10 @@
 
 로컬 main 9ae8028, development 분기. 사용자 승인 후 gh repo create로 eigger/bluadio 생성, PUBLIC 및 isEmpty=true와 origin 확인. push와 이후 설정 미실행.
 
+### GitHub 정책 확인
+
+사용자 승인 범위에서 eigger/chirp의 master 보호 및 eigger/blesession의 main 보호·릴리스 규칙을 비교했다. eigger/bluadio에 Protect release tags 규칙 30848122를 추가했다. refs/tags/v* 수정·삭제 금지, 우회 주체 없음, active 확인. Actions 기본 권한 read 유지, can_approve_pull_request_reviews=false 적용 후 재조회했다. 저장소는 PUBLIC, isEmpty=true다. 첫 push·태그·릴리스는 수행하지 않았다. 실제 기본 브랜치와 필수 CI 검사 이름은 첫 push 및 S6 실행 후 확인해 보호 설정을 마친다.
+
 ## S1. 실행 뼈대와 계약
 
 - [ ] pyproject.toml, src/bluadio, tests, CLI와 설정 경로를 만든다. Python 하한과 지원 OS는 실제 번들 시험으로 고정한다. 설정 없는 빈 환경에서 시작·종료와 버전 표시를 확인한다.
@@ -92,9 +96,21 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 
 ## S3. 검색·등록과 단일 실행
 
-- [ ] 내장·USB 어댑터 열거, 자동·수동 검색 공유, 후보 만료, 승인된 Just Works 페어링과 취소를 구현한다. 가짜 BlueZ 호출 기록에서 승인 전 Pair와 Connect가 0회여야 한다.
-- [ ] device_key, speaker_id, route_id와 name_revision 저장, 이름 수정·등록 삭제·선택적 bond 해제를 구현한다. 늦게 온 삭제가 새 경로를 건드리지 않아야 한다.
-- [ ] 임대 발급·갱신·취소·종료, 어댑터 용량, 영속 요청 중복 제거와 command_seq를 구현한다. 가짜 시계로 15초 만료, 20초 연결, 생성 전 취소, 재시작과 지연 명령을 시험한다.
+- [x] 내장·USB 어댑터 열거, 자동·수동 검색 공유, 후보 만료, 승인된 Just Works 페어링과 취소를 구현한다. 가짜 BlueZ 호출 기록에서 승인 전 Pair와 Connect가 0회여야 한다.
+- [x] device_key, speaker_id, route_id와 name_revision 저장, 이름 수정·등록 삭제·선택적 bond 해제를 구현한다. 늦게 온 삭제가 새 경로를 건드리지 않아야 한다.
+- [x] 임대 발급·갱신·취소·종료, 어댑터 용량, 영속 요청 중복 제거와 command_seq를 구현한다. 가짜 시계로 15초 만료, 20초 연결, 생성 전 취소, 재시작과 지연 명령을 시험한다.
+
+### S3 구현 및 모의 검증 근거
+
+체크 범위는 서비스 코드와 모의 시험이다. 실기기 및 실제 오디오 출력을 승인한 결과로 사용하지 않는다.
+
+- 서비스 04a2968 → f0371a1 → 066c1ff / Codex 구현, 별도 Codex 검토자 review의 읽기 전용 독립 리뷰. BlueZ 연결 대기 취소 직후의 잘못된 종료 확인, 정지 직전 접수된 명령의 pending 잔류와 정지 조기 성공, 외부 Pair까지 취소할 위험을 수정했다. 재검토에서 중복 취소 시 격리 기록 유실을 발견해 재수정했다. 마지막 변경분 재검토에서 추가 중대 지적 없음.
+- WSL2 Ubuntu x86_64, Python 3.14.7, dbus-fast 5.2.0. ruff check ., ruff format --check ., mypy src, pytest -q 67 passed. uv pip check는 셸 변수 전달 오류로 첫 실행이 실패했고 가상환경 Python 경로를 명시해 30개 패키지 적합 확인. sh tools/build-linux.sh와 python tools/install_smoke.py dist/bluadio로 갱신된 단일 파일의 격리 설치·제거 재검증 통과.
+- tests/test_bluez.py에서 독립 dbus-daemon과 모의 org.bluez를 사용했다. BR/EDR 필터, RSSI 신호, 승인 전 Pair·ConnectProfile 0회, 기존 bond 재사용, 지정 대상 이외의 Agent 요청과 PIN 거부, 연결 대기 취소를 검증했다. 실제 컨트롤러의 Classic 지원·내장/USB 구분과 이어지는 프로필 동작은 실기기 확인 대상이다.
+- tests/test_proxy.py에서 자동·수동 공유, 만료·취소, 동일 스피커 3개 경로, 같은 이름의 두 기기와 어댑터별 점유, 세대·명령 역전, 변경된 중복 ID, 생성 전 취소, 15초 만료·갱신·20초 대기 한도, USB 제거, 재시작 후 unknown 및 격리, 과거 삭제 재전송과 별칭을 검증했다. 실제 MPV는 아직 연결하지 않았다. 오디오 백엔드가 없으면 play_url은 sink_missing으로 종료한다.
+- 서비스 066c1ff + hass-bluadio 6e363b7. 각 HA 환경에서 PYTHONPATH=src:tests python -B tools/ha_proxy_smoke.py ../hass-bluadio/custom_components/bluadio 실행. HA 2026.6.4, 2026.10.4, 2026.12.4 통과. 실제 api.Client와 sessions.Sessions, 독립 HTTPS/WS 3개, 서비스별 SQLite 사용. HA 저장소와 엔트리, BlueZ·오디오는 대역이다. 3개 경로의 동일 키, 승인 전 연결 0회, 중복 페어링 요청당 job 하나, 선택 경로만 재생 호출 1회, 종료 미확인 인계 차단 후 확인 시 인계 성공을 확인했다. 전체 HA UI·재부팅·실제 재생을 포함한 B01~B08은 미완료다.
+- HA 연동 메모. 생성보다 DELETE가 먼저 오면 서비스가 알 수 있는 lease_id, bridge_id, generation, device_key로 취소를 영속화한다. 기존 HA Sessions.matches는 이 경우에도 speaker_id, adapter_id까지 요구해 안전하게 격리하지만 자동 복구가 막힐 수 있다. 두 저장소 공동 시험에서 이 응답의 구분과 인계 조건을 확정한다. HA 저장소 파일은 변경하지 않았다.
+- 실기기 별도 시험은 S5에서 Raspberry Pi 내장/USB 단독·병용, BLE 전용 제외, 무인 부팅, 방별 출력, 전원·동글 제거 및 실제 Just Works 거부·취소를 수행한다. 다음 구현은 S4의 허용 출처 다운로드와 MPV 전용 출력 검증이다.
 
 ## S4. 재생과 유지보수
 

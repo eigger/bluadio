@@ -257,3 +257,11 @@ CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비�
 최초 설치에서 개인 키와 인증서를 사용자 전용 경로에 함께 생성한다. HA가 대조하는 지문은 DER 인증서의 SHA-256 소문자 hex다. 첫 등록에서 HA가 지문을 미리 표시하고 사용자가 설치 화면과 대조한 뒤 코드만 입력하는 흐름을 목표로 한다. 현행 수동 지문 입력도 지원한다. 재시작과 일반 업데이트에서 같은 인증서를 유지한다. 인증서가 사라지거나 바뀌면 기존 신뢰를 임의로 교체하지 않는다. 로컬 등록 코드는 재시작 시 폐기한다. 원격 세션 삭제는 새 로컬 등록 코드를 유지한다.
 
 인증된 PUT /v1/discovery로 설정이 실제 변경되면 discovery.settings 이벤트의 data에 enabled 불리언을 전달한다. 기존 구독자는 모르는 이벤트도 seq에 포함하고 다음 snapshot의 discovery_enabled로 동기화할 수 있다.
+
+### S3 임대와 중단 복구
+
+- HA가 기기마다 하나의 소유 경로를 먼저 기록하고, 이전 경로의 종료 확인을 받은 뒤에만 새 경로를 고른다. 프록시는 자기 노드에 실제로 도착한 요청만 판정한다. 같은 관리자 키의 HMAC으로 기기를 식별하며 어댑터는 컨트롤러 주소에서 파생한 불투명 ID로 구분한다. HA는 hci 번호와 무관하게 이 ID를 그대로 반환한다.
+- 등록된 경로와 미종료 작업을 찾기 위한 원격 주소는 사용자 전용 SQLite 안에서만 사용한다. 상태·이벤트에 전체 주소와 등록 비밀을 싣지 않는다. API 요청 지문에는 인자를 포함하되 서명 URL 원문은 저장하지 않는다. 설정 보존 제거 시 관리자와 키 조합의 검증값을 유지하므로 원래 관리자 키로 재인증해야 한다.
+- 연결·페어링 호출 직전에 현재 부팅 ID와 임대를 기록한다. D-Bus 응답을 확인하지 못한 채 서비스가 재시작하거나 취소가 겹치면 같은 부팅에서 즉시 인계하지 않는다. GET /v1/leases/{lease_id}에서 draining과 termination_confirmed=false를 구분한다. 일시적으로 연결이 없다는 신호만으로 미확인 작업을 해제하지 않는다. 프록시의 실제 재부팅 후에도 출력·연결 정리 확인이 필요하다.
+- 생성 기록 없는 DELETE /v1/leases/{lease_id}에는 등록 경로를 추정해서 채우지 않는다. 해당 ID와 기기 세대를 차단하고 확인 가능한 필드만 돌려준다. 다른 임대를 종료했다는 증거로 사용할 수 없다.
+- BlueZ 호출의 기준은 [Adapter API](https://bluez.readthedocs.io/en/latest/adapter-api/), [Device API](https://bluez.readthedocs.io/en/latest/device-api/), [Agent API](https://bluez.readthedocs.io/en/latest/agent-api/)다.
