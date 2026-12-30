@@ -19,9 +19,11 @@ from .discovery import addresses, advertise
 from .host import Host, diagnostics
 from .install import Installer
 from .ledger import Fault
+from .local import Local
 from .player import Player
 from .release import trust
 from .runtime import Database, Runtime
+from .terminal import LOCAL, converse, debug, logs
 from .tls import server_context
 from .update import FINAL, Updater, installed
 
@@ -64,10 +66,18 @@ async def serve(
     runner = web.AppRunner(api.app(), access_log=None)
     await runner.setup()
     socket = path / "control.sock"
+    terminal = Local(api.proxy) if api.proxy else None
+    if terminal:
+        api.tap = terminal.tap
+        if isinstance(runtime.bluetooth, BlueZ):
+            runtime.bluetooth.trace = terminal.tap
 
     async def local(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             action = await asyncio.wait_for(reader.readline(), 3)
+            if action.startswith(b"{") and terminal:
+                await terminal.serve(json.loads(action), reader, writer)
+                return
             if action in (b"enroll\n", b"enroll-update\n"):
                 ips = addresses(host) if host == "0.0.0.0" else [host]
                 data = {
@@ -137,6 +147,8 @@ async def serve(
                     advertise(host, runner.addresses[0][1], store.identity(), stop)
                 )
                 await stop.wait()
+                if terminal:
+                    await terminal.close()
     finally:
         await runner.cleanup()
 
@@ -183,6 +195,8 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
             store.db.close()
 
 
+SPEAKER = ("pair", "connect", "test", "play", "remove")
+
 ADVICE = {
     "busy": "A speaker or another update is active. Stop playback and retry.",
     "update_unavailable": "This build has no release channel. Install an official release to receive updates.",
@@ -198,6 +212,69 @@ ADVICE = {
     "launch_failed": "The rollback is prepared and runs at the next sign-in or restart of this device.",
     "restore_failed": "Restoring failed. Keep all files and check journalctl --user -u bluadio-update.service.",
 }
+
+
+ADVICE |= {
+    "adapter_unavailable": "No usable Bluetooth adapter. Run bluadio doctor.",
+    "ambiguous": "Several speakers match. Use the five characters shown before the name.",
+    "bond_missing": "The speaker did not answer. Put it in pairing mode and run bluadio pair again.",
+    "cancelled": "Stopped by another command or because the service is stopping.",
+    "disconnected": "The speaker refused the connection. Turn it on and disconnect it from other devices.",
+    "file_unreadable": "Use a regular audio file in your home folder. The service cannot see /tmp.",
+    "no_reply": "The service stopped or is an older version. Check bluadio status.",
+    "not_found": "No such speaker answered. Put it in pairing mode and run bluadio scan.",
+    "not_paired": "No such paired speaker. Run bluadio speakers or bluadio pair.",
+    "pairing_rejected": "The speaker refused. Put it in pairing mode again. bluadio logs shows the reason.",
+    "registered": "Home Assistant uses this speaker. Remove it there first.",
+    "sink_missing": "No audio output appeared for this speaker. Run bluadio doctor and bluadio logs.",
+    "timeout": "The speaker did not answer in time. Move it closer, turn it on and retry.",
+    "unknown_result": "Bluetooth gave no clear answer. Run systemctl --user restart bluadio.service.",
+    "unsupported_profile": "This device does not offer Bluetooth speaker audio (A2DP).",
+}
+
+
+def operate(args: argparse.Namespace) -> int:
+    """Commands that use speakers from this terminal."""
+    socket = args.data_dir / "control.sock"
+    if args.action == "logs":
+        return logs(args.lines, args.follow, args.bluetooth)
+    if args.action == "debug":
+        return debug(
+            socket, lambda: asyncio.run(local_request(socket, "doctor")), args.lines
+        )
+    source = args.source
+    if source and not source.startswith(("http://", "https://")):
+        source = str(Path(source).expanduser().absolute())
+    request = {
+        "do": args.action,
+        "target": args.speaker,
+        "source": source,
+        "seconds": args.seconds,
+        "all": args.all,
+        "volume": args.volume / 100,
+    }
+    shown = 0
+
+    def show(text: str) -> None:
+        nonlocal shown
+        shown += 1
+        print(text, flush=True)
+
+    try:
+        code = asyncio.run(converse(socket, request, show))
+    except (FileNotFoundError, ConnectionError):
+        print("Service is not running. Run systemctl --user start bluadio.service")
+        return 1
+    if code:
+        print(explain(code))
+        return 1
+    if args.action == "speakers" and not shown:
+        print("No paired speakers. Run bluadio scan, then bluadio pair NAME.")
+    if args.action == "history" and not shown:
+        print("No Home Assistant requests yet.")
+    if args.action == "scan" and shown < 2:
+        print("Nothing found. Put the speaker in pairing mode and retry.")
+    return 0
 
 
 def explain(code: str) -> str:
@@ -308,9 +385,38 @@ def main() -> None:
             "update",
             "rollback",
             "apply-update",
+            "logs",
+            "debug",
+            *LOCAL,
         ],
+        metavar="action",
+        help="status, doctor, enroll, revoke, install, uninstall, preflight, update, "
+        "rollback, scan, speakers, pair, connect, test, play, stop, remove, history, "
+        "monitor, logs or debug",
+    )
+    parser.add_argument(
+        "speaker", nargs="?", default="", help="Name or last five address characters"
+    )
+    parser.add_argument("source", nargs="?", default="", help="Audio file or URL")
+    parser.add_argument("--volume", type=int, default=30, help="0 to 100, default 30")
+    parser.add_argument("--seconds", type=int, default=15, help="Length of a scan")
+    parser.add_argument("--all", action="store_true", help="Scan: show other devices")
+    parser.add_argument("-n", "--lines", type=int, default=100, help="Log lines")
+    parser.add_argument("-f", "--follow", action="store_true", help="Follow the log")
+    parser.add_argument(
+        "--bluetooth", action="store_true", help="Add the system Bluetooth log"
     )
     args = parser.parse_args()
+    if args.speaker and args.action not in SPEAKER:
+        parser.error(f"{args.action} takes no further arguments")
+    if args.source and args.action != "play":
+        parser.error("only play takes a file or URL")
+    if args.action == "play" and not args.source:
+        parser.error("use bluadio play SPEAKER FILE_OR_URL")
+    if args.action in ("pair", "remove") and not args.speaker:
+        parser.error(f"use bluadio {args.action} SPEAKER")
+    if not 0 <= args.volume <= 100:
+        parser.error("--volume is 0 to 100")
     os.umask(0o077)
     try:
         if args.action == "preflight":
@@ -360,6 +466,8 @@ def main() -> None:
                 updater.apply()
                 return
             parser.exit(maintain(updater, args.action, args.check))
+        if args.action in (*LOCAL, "logs", "debug"):
+            parser.exit(operate(args))
         if args.action == "enroll" and args.allow_update:
             args.action = "enroll-update"
         asyncio.run(run(args.data_dir, args.action, args.host, args.port))

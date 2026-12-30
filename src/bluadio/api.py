@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import secrets
+from collections.abc import Callable
 from dataclasses import replace
 from importlib.metadata import version
 from uuid import UUID, uuid4
@@ -60,6 +61,7 @@ class Control:
         self.epoch = str(uuid4())
         self.queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
         self.background: list[asyncio.Task] = []
+        self.tap: Callable[[str, dict], None] | None = None
         self.proxy = (
             Proxy(runtime, self.emit)
             if runtime.bluetooth and isinstance(runtime.store, Database)
@@ -237,6 +239,8 @@ class Control:
     def emit(self, kind: str, data: dict) -> None:
         self.seq += 1
         msg = self.event(kind, data)
+        if self.tap:
+            self.tap(kind, data)
         for ws, q in tuple(self.queues.items()):
             if q.full():
                 del self.queues[ws]

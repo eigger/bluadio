@@ -10,7 +10,7 @@ on:
         description: Beta or stable tag for the version gate (empty for dev smoke)
         type: string
       draft:
-        description: Attach the files to a draft release. Requires main and a tag. A stable tag also needs approval to sign
+        description: Attach the files to a draft release. Requires main and a tag. A stable tag is also signed
         type: boolean
         default: false
 permissions:
@@ -68,7 +68,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   sign:
-    # The release environment holds the key. It accepts main only and waits for the owner.
+    # The release environment holds the key. It accepts main only.
     if: inputs.draft && !contains(inputs.tag, 'b')
     needs: package
     runs-on: ubuntu-24.04
@@ -94,7 +94,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   draft:
-    # A beta skips signing. A failed or refused signature must stop here.
+    # A beta skips signing. A failed signature must stop here.
     if: >-
       !cancelled() && inputs.draft && needs.package.result == 'success' &&
       (needs.sign.result == 'success' || contains(inputs.tag, 'b'))

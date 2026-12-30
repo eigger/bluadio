@@ -204,7 +204,11 @@ class Playback:
                 # MPV closed its input. Its own event carries the reason.
                 await asyncio.Event().wait()
 
-        await fetch(self.args["url"], self.origins, write)
+        # Only a local command can pass a function. API arguments are JSON.
+        if callable(feed := self.args.get("feed")):
+            await feed(write)
+        else:
+            await fetch(self.args["url"], self.origins, write)
         pipe.close()
 
     async def conduct(self) -> None:

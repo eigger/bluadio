@@ -45,6 +45,7 @@ class Proxy:
         self.announced: dict[str, str] = {}
         self.endings: set[asyncio.Task] = set()
         self.wakes: dict[str, int] = {}
+        self.local: set[str] = set()  # Adapters used from the terminal.
 
     @contextmanager
     def pending(self, lid: str) -> Iterator[None]:
@@ -135,7 +136,8 @@ class Proxy:
     def busy(self) -> set[str]:
         if self.maintenance:
             return set(self.scans.adapters)
-        return {x["adapter_id"] for x in self.book.live()} | self.removing
+        live = {x["adapter_id"] for x in self.book.live()}
+        return live | self.removing | self.local
 
     def tick(self, enabled: bool, subscribed: bool) -> None:
         for lease in self.book.live():
@@ -147,6 +149,13 @@ class Proxy:
             elif not self.book.valid(lid) or (
                 self.ready and lease["adapter_id"] not in self.scans.available()
             ):
+                if lease["status"] == "active":
+                    reason = (
+                        "the Bluetooth adapter became unavailable"
+                        if self.book.valid(lid)
+                        else "Home Assistant stopped renewing it"
+                    )
+                    print(f"Ended {lease['purpose']}: {reason}", flush=True)
                 self.release(lease)
         self.scans.tick(self.busy(), enabled, subscribed)
 
@@ -183,7 +192,8 @@ class Proxy:
 
     def acquire(self, b: dict, controller: str) -> dict:
         # A repeated request still gets its recorded result from the ledger.
-        if self.maintenance and not self.book.request(b["request_id"]):
+        borrowed = b.get("adapter_id") in self.local
+        if (self.maintenance or borrowed) and not self.book.request(b["request_id"]):
             raise Fault("busy")
         lease = self.book.acquire(b, controller, self.scans.available() - self.removing)
         self.scans.pause(lease["adapter_id"])
@@ -408,6 +418,7 @@ class Proxy:
                     if isinstance(exc, TimeoutError)
                     else "pairing_rejected"
                 )
+                print(f"Pairing {address[-5:]} failed: {code}", flush=True)
                 with self.db:
                     self.book.finish(
                         rid,
@@ -470,7 +481,7 @@ class Proxy:
         a = s["adapter_id"]
         require(
             not self.maintenance
-            and a not in self.removing
+            and a not in self.removing | self.local
             and not any(x["device_key"] == s["device_key"] for x in self.book.live()),
             "busy",
             409,
@@ -572,6 +583,8 @@ class Proxy:
         return {"request_id": rid}
 
     def finish_command(self, b: dict, sid: str, code: str | None) -> None:
+        if code:
+            print(f"Command {b['command']} failed: {code}", flush=True)
         with self.db:
             self.book.finish(
                 b["request_id"],
