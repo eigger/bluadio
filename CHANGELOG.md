@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 · 2026-12-30 · API v1
 
+- Verify A2DP connection before saving a pairing and include already-paired speakers in manual scans (labeled `paired: true`).
+- Fall back to `Device1.Disconnect()` when `DisconnectProfile(A2DP Sink)` leaves a multi-profile speaker connected, and extend `drain()` disconnect timeout to 12 seconds.
+- Treat `org.bluez.Error.AlreadyConnected` from the active BlueZ owner on `ConnectProfile` as success so auto-reconnecting speakers can start playback cleanly.
+- Add a service-restart regression test verifying interrupted `active` leases drain and confirm release after transient disconnect errors.
+- Report monotonic update progress percentage (`progress`: 0–95% while pending/installing, `null` when idle or terminal) in update status and throttled `update.updated` events, keeping progress reporting non-fatal after `stage()` commits.
 - Reorganize the README.
 
 ## 0.6.0 · 2026-12-30 · API v1

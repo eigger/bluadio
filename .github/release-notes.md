@@ -1,13 +1,15 @@
 ## What’s new · 변경 사항
 
-- Check for updates every 6 hours and within 30 seconds of starting. Home Assistant no longer shows **Unknown** for up to 10 minutes after an update.
-- Let Home Assistant check for a new release at once and show when the last check succeeded or failed. This needs an integration version after 0.3.0. Playback works as before with 0.3.0.
-- 6시간마다, 그리고 시작 후 30초 안에 업데이트를 확인합니다. 업데이트 직후 Home Assistant에 최대 10분 동안 **알 수 없음**으로 표시되던 문제를 고쳤습니다.
-- Home Assistant에서 새 버전을 바로 확인하고, 마지막 확인 시각과 실패 여부를 볼 수 있습니다. 0.3.0 다음 버전의 통합이 필요합니다. 0.3.0에서도 재생은 그대로 동작합니다.
+- Verify A2DP connection during pairing, include already-paired speakers in manual scans, and fall back to `Device1.Disconnect()` for multi-profile speakers that stay connected after `DisconnectProfile`.
+- Treat `AlreadyConnected` from BlueZ on `ConnectProfile` as success so speakers that auto-reconnect after disconnect start playback cleanly.
+- Report live update progress (`0–95%`) to Home Assistant while preparing and staging updates (needs integration 0.4.1 or newer to display it; older integrations continue to work).
+- 페어링 시 A2DP 연결을 확인하고 수동 검색에 이미 페어링된 스피커를 표시하며, `DisconnectProfile` 이후에도 연결이 유지되는 다중 프로필 스피커는 `Device1.Disconnect()`로 해제합니다.
+- 연결 해제 후 자동 재연결되는 스피커에서 `ConnectProfile`이 `AlreadyConnected`를 반환해도 재생을 정상 시작하도록 처리합니다.
+- 업데이트 준비·전환 단계 진행률(`0–95%`)을 Home Assistant에 실시간 보고합니다(표시하려면 통합 0.4.1 이상 필요, 구버전 통합에서도 그대로 동작).
 
-Stop playback before updating. If 0.6.0 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
+Stop playback before updating. If 0.6.1 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
 
-업데이트 전에 재생을 정지하세요. 0.6.0이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
+업데이트 전에 재생을 정지하세요. 0.6.1이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
 
 ## Install · 설치
 
