@@ -10,7 +10,6 @@ import ssl
 import subprocess
 import tarfile
 import threading
-import tomllib
 from functools import partial
 from pathlib import Path
 
@@ -314,13 +313,13 @@ def test_only_a_beta_may_go_without_a_signature(site):
             installer.beta(version, ARCH, 1, 1, "0" * 64)
 
 
-def test_documents_name_the_current_version():
+def test_documents_use_the_address_that_never_changes():
     root = TOOLS.parent
-    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    address = "https://raw.githubusercontent.com/eigger/bluadio/main/install.sh"
     for name in ("README.md", "README.ko.md", "INSTALL.ko.md"):
         text = (root / name).read_text()
-        assert text.count(f"{installer.RELEASES}v{version}/install.sh | sh") == 2
-        assert text.count(installer.RELEASES) == 2
+        assert text.count(f"curl -fsSL {address} | sh") == 2
+        assert installer.RELEASES not in text
 
 
 @pytest.mark.parametrize("sign", ["HUP", "INT", "PIPE", "TERM"])

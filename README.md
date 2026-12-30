@@ -10,10 +10,10 @@ Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Blue
 
 ## First run
 
-**The commands below work once the beta appears under [Releases](https://github.com/eigger/bluadio/releases). Until then the address returns 404.** Use a 64-bit ARM Debian-based Linux host. Sign in over SSH as the audio user, not root, and paste one line:
+**The commands below work once the beta appears under [Releases](https://github.com/eigger/bluadio/releases). Until then they report that there is no public release and change nothing.** Use a 64-bit ARM Debian-based Linux host. Sign in over SSH as the audio user, not root, and paste one line:
 
 ```sh
-curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
 If system packages are missing, the script changes nothing and prints the `sudo apt install` line to run. Install them, sign in again and paste the same line. It asks once before allowing startup without login. When it finishes it shows the address, fingerprint and code for Home Assistant.
@@ -21,12 +21,14 @@ If system packages are missing, the script changes nothing and prints the `sudo 
 To remove Bluadio, delete its Home Assistant entry and paste:
 
 ```sh
-curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh -s -- uninstall
 ```
 
 Add `--keep-data` to retain device identity and discovery settings. For installation without a terminal use `| sh -s -- install --enable-linger`. This approves startup without login for all this account’s services.
 
-The beta is unsigned. The script contains the checksum of its own version and refuses any other file. That does not prove who made the release, so trust rests on the GitHub address. To read the script first, open the address in a browser.
+The address stays the same for every version. It uses the newest stable release, or the newest beta while there is no stable one. To install a specific version, use the address of `install.sh` under that release.
+
+The beta is unsigned. Its installer contains the checksum of its own version and refuses any other file. That does not prove who made the release, so trust rests on the GitHub address. To read the script first, open the address in a browser.
 
 To build from a trusted checkout instead, install uv and binutils, prepare the packages the script names and run from the project root:
 

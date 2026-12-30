@@ -22,6 +22,6 @@ On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package
 
 The manual ARM64 package workflow runs both tests and uploads the archive as a workflow artifact. From main with a tag it can also create a draft prerelease from `.github/release-notes.md`. Publishing stays a separate manual step.
 
-Edit the one-line installer in `tools/install.sh`. Run `shellcheck tools/*.sh` and `python -m pytest tests/test_install_script.py`. The tests serve a throwaway signed release over local HTTPS. `tools/package.py` writes a filled copy for a beta. Never commit it. Update the version in both READMEs and INSTALL.ko.md together with pyproject.toml.
+Edit the one-line installer in `tools/install.sh`. Run `shellcheck install.sh tools/*.sh` and `python -m pytest tests/test_install_script.py`. The tests serve a throwaway signed release over local HTTPS. `tools/package.py` writes a filled copy for a beta. Never commit it. The root `install.sh` is the fixed public address. It only finds the newest release and applies to new installations as soon as it reaches main, so keep checks out of it.
 
 With an active user systemd session run `.venv/bin/python tools/install_smoke.py dist/bluadio` to check installation in a temporary home. Record missing coverage and independently review sensitive changes as described in TASKS.md.
