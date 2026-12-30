@@ -44,6 +44,7 @@ class Proxy:
         self.playing: dict[str, str] = {}
         self.announced: dict[str, str] = {}
         self.endings: set[asyncio.Task] = set()
+        self.wakes: dict[str, int] = {}
 
     @contextmanager
     def pending(self, lid: str) -> Iterator[None]:
@@ -93,7 +94,35 @@ class Proxy:
     async def monitor(self) -> None:
         while True:
             await self.refresh()
+            await self.rouse()
             await asyncio.sleep(5)
+
+    def off(self) -> set[str]:
+        return {
+            a
+            for a, v in self.scans.adapters.items()
+            if v.get("error_code") == "powered_off"
+        }
+
+    async def wake(self, adapters: set[str]) -> None:
+        await asyncio.gather(
+            *(self.radio.power(a) for a in adapters), return_exceptions=True
+        )
+        await self.refresh()
+
+    async def rouse(self) -> None:
+        """Turn each adapter on once after the service starts.
+
+        Once it has been on, leave it to the user. Only a requested scan turns it on again.
+        """
+        off = self.off()
+        for a in self.scans.adapters.keys() - off:
+            self.wakes[a] = 0
+        due = {a for a in off if self.wakes.setdefault(a, 6)}
+        if due and not self.maintenance:
+            for a in due:
+                self.wakes[a] -= 1
+            await self.wake(due)
 
     def busy(self) -> set[str]:
         if self.maintenance:

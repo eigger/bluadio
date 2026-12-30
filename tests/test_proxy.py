@@ -4,7 +4,10 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
 
+from bluadio.api import Control
 from bluadio.ledger import Fault
 from bluadio.proxy import Proxy
 from bluadio.runtime import Database, Runtime, Session
@@ -19,6 +22,7 @@ class Fake:
     def __init__(self):
         self.available = ["onboard", "usb"]
         self.started = []
+        self.powered = []
         self.pairs = []
         self.connections = []
         self.removed = []
@@ -39,6 +43,9 @@ class Fake:
             }
             for a in self.available
         ]
+
+    async def power(self, a):
+        self.powered.append(a)
 
     async def scan(self, a, observe):
         self.started.append(a)
@@ -505,3 +512,83 @@ async def test_two_adapters_and_distinct_devices(lab):
     await x.p.wait_release(playback["lease_id"])
     assert x.p.speaker(first["speaker_id"])["playback"] == "playing"
     assert x.p.speaker(playback["speaker_id"])["playback"] == "idle"
+
+
+def switch(x, on):
+    """Replace the adapters with one whose power follows the returned dict."""
+    state = {"on": on, "works": True}
+
+    async def adapters():
+        return [
+            {
+                "adapter_id": "onboard",
+                "available": state["on"],
+                "transport": "onboard",
+                "error_code": None if state["on"] else "powered_off",
+            }
+        ]
+
+    async def power(a):
+        x.radio.powered.append(a)
+        state["on"] = state["works"]
+
+    x.radio.adapters, x.radio.power = adapters, power
+    return state
+
+
+async def test_adapter_is_turned_on_once_and_then_left_to_the_user(lab):
+    x = await lab()
+    state = switch(x, False)
+    await x.p.refresh()
+    await x.p.rouse()
+    assert x.radio.powered == ["onboard"] and x.p.scans.available() == {"onboard"}
+    await x.p.rouse()
+    state["on"] = False
+    for _ in range(3):
+        await x.p.refresh()
+        await x.p.rouse()
+    assert x.radio.powered == ["onboard"] and x.p.off() == {"onboard"}
+
+
+async def test_adapter_that_stays_off_is_not_tried_forever(lab):
+    x = await lab()
+    switch(x, False)["works"] = False
+    await x.p.refresh()
+    x.p.maintenance = True
+    await x.p.rouse()
+    assert x.radio.powered == []
+    x.p.maintenance = False
+    for _ in range(9):
+        await x.p.rouse()
+    assert len(x.radio.powered) == 6
+
+
+async def test_requested_scan_turns_the_adapter_on(lab, monkeypatch):
+    x = await lab()
+    state = switch(x, True)
+    api = Control(x.p.runtime)
+    monkeypatch.setattr(api, "authorized", lambda r: True)  # No TLS here.
+    async with TestServer(api.app()) as server, ClientSession() as client:
+
+        async def scan(**body):
+            reply = await client.post(server.make_url("/v1/scans"), json=body)
+            return reply.status, (await reply.json()).get("error_code")
+
+        await api.proxy.refresh()
+        state["on"] = False
+        await api.proxy.refresh()
+        assert await scan(adapter_id="missing") == (409, "adapter_unavailable")
+        assert x.radio.powered == []
+        assert await scan() == (202, None)
+        assert x.radio.powered == ["onboard"] and x.radio.started == ["onboard"]
+        state.update(on=False, works=False)
+        await api.proxy.refresh()
+        assert await scan() == (409, "adapter_unavailable")
+        state["on"] = True
+        await api.proxy.refresh()
+        api.proxy.maintenance = True
+        assert await scan() == (409, "busy")
+        state["on"] = False
+        await api.proxy.refresh()
+        assert await scan() == (409, "adapter_unavailable")
+        assert len(x.radio.powered) == 2

@@ -112,6 +112,12 @@ async def serve(
                         tls=True,
                         bluetooth_backend=runtime.bluetooth is not None,
                         audio_backend=runtime.audio is not None,
+                        adapters=[
+                            {k: v[k] for k in ("transport", "available", "error_code")}
+                            for v in (
+                                api.proxy.scans.adapters if api.proxy else {}
+                            ).values()
+                        ],
                     )
             else:
                 return

@@ -16,7 +16,7 @@ Use a 64-bit ARM host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.0
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
-Bluadio needs `openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth` and `mpv`. If any are missing, the script lists them and asks before installing them with sudo. After installing audio packages it asks you to sign in again and paste the same line. Without a terminal it only prints the command. The packages stay when you remove Bluadio. It asks once before allowing startup without login. When it finishes it shows the address, fingerprint and code for Home Assistant.
+Bluadio needs `openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth` and `mpv`. If any are missing, the script lists them and asks before installing them with sudo. After installing audio packages it asks you to sign in again and paste the same line. Without a terminal it only prints the command. The packages stay when you remove Bluadio. If Bluetooth is blocked, the script lifts the block, with sudo if needed. The service turns the adapter on when it first starts and when you search for speakers. It asks once before allowing startup without login. When it finishes it shows the address, fingerprint and code for Home Assistant.
 
 To remove Bluadio, delete its Home Assistant entry and paste:
 

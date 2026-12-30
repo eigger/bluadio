@@ -4,6 +4,8 @@
 
 - The one-line installer offers to install missing system packages with sudo. It changes nothing unless you agree, and still only prints the command without a terminal.
 - Accept folders such as `~/.config` that only your own private group may write to, as on Raspberry Pi OS. If other accounts can write to them, offer to fix it.
+- Lift a Bluetooth software block during installation and turn the adapter on when the service starts or a search is requested. An adapter you turn off later stays off until you search.
+- Report a switched-off adapter as `powered_off` in the API and `bluadio doctor`. A search without a usable adapter returns `adapter_unavailable` instead of `busy`.
 - Check the system and the release signature before asking about packages.
 
 ## 0.1.0 · 2026-12-30 · API v1

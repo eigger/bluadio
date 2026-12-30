@@ -16,7 +16,7 @@ Home Assistant → HTTPS와 WebSocket → Bluadio → MPV → PipeWire → 블�
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
-`openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth`, `mpv`가 필요합니다. 빠진 패키지가 있으면 목록을 보여 주고, 동의하면 sudo로 설치합니다. 오디오 패키지를 새로 설치했다면 안내에 따라 다시 로그인해 같은 줄을 붙여 넣습니다. 터미널 없이 실행하면 설치할 명령만 보여 줍니다. 이 패키지는 Bluadio를 제거해도 남습니다. 로그인 전 시작은 한 번 물어봅니다. 설치가 끝나면 HA 등록에 쓸 주소, 지문, 코드가 나옵니다.
+`openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth`, `mpv`가 필요합니다. 빠진 패키지가 있으면 목록을 보여 주고, 동의하면 sudo로 설치합니다. 오디오 패키지를 새로 설치했다면 안내에 따라 다시 로그인해 같은 줄을 붙여 넣습니다. 터미널 없이 실행하면 설치할 명령만 보여 줍니다. 이 패키지는 Bluadio를 제거해도 남습니다. 블루투스가 차단돼 있으면 스크립트가 풀고, 필요하면 sudo를 사용합니다. 서비스는 시작할 때와 스피커를 검색할 때 어댑터를 켭니다. 로그인 전 시작은 한 번 물어봅니다. 설치가 끝나면 HA 등록에 쓸 주소, 지문, 코드가 나옵니다.
 
 제거하려면 HA에서 항목을 먼저 지우고 붙여 넣습니다.
 

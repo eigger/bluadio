@@ -84,7 +84,7 @@ HA가 device_key마다 발급한 speaker_id(UUID)는 모든 경로에서 같다.
 |---|---|
 | DELETE /v1/session | 해당 토큰의 신규 요청과 갱신을 차단하고 소유 작업을 정리한 뒤 토큰 폐기 |
 | GET /v1/state | bridge_id, api_major, service_version, deployment, capabilities, epoch, seq, adapters, speakers, discovery_enabled, candidates, leases, maintenance를 포함한 전체 상태 |
-| POST /v1/scans | adapter_id 선택 가능, 생략 시 사용 가능한 전체 검색. scan_id 반환 |
+| POST /v1/scans | adapter_id 선택 가능, 생략 시 사용 가능한 전체 검색. 꺼진 어댑터는 최대 5초 동안 켠 뒤 검색한다. scan_id 반환. 쓸 어댑터가 없으면 409 adapter_unavailable, 모두 사용 중이면 409 busy |
 | GET /v1/scans/{scan_id} | 진행 상태와 discovery.updated 형식의 후보 목록 |
 | DELETE /v1/scans/{scan_id} | 검색 취소 |
 | POST /v1/pairings | scan_id, candidate_id, device_key, speaker_id, lease_id, generation, request_id, name_revision과 선택 항목 display_name을 받아 202와 job_id 반환 |
@@ -144,7 +144,8 @@ Raspberry Pi OS Lite와 Debian 계열 ARM64 SBC를 우선 대상으로 한다. W
 
 ## 내장 Bluetooth와 USB 동글
 
-- adapters는 adapter_id, name, transport(onboard/usb/unknown), available, capacity, active_speaker_ids를 제공한다. 컨트롤러 주소에 영속 ID를 매핑한다. hci 번호는 식별자로 쓰지 않는다. 변경 시 adapter.updated를 발행한다. BLE 전용은 제외 사유를 표시한다.
+- adapters는 adapter_id, name, transport(onboard/usb/unknown), available, capacity, active_speaker_ids를 제공한다. 컨트롤러 주소에 영속 ID를 매핑한다. hci 번호는 식별자로 쓰지 않는다. 변경 시 adapter.updated를 발행한다. BLE 전용은 제외 사유를 표시한다. error_code는 꺼진 어댑터면 powered_off, Classic 지원을 확인하지 못했으면 classic_unconfirmed다.
+- 서비스는 시작 후 처음 본 꺼진 어댑터를 켠다. 실패하면 약 1분 동안 최대 6번 시도한다. 한 번 켜진 어댑터를 사용자가 끄면 그대로 두고, 요청받은 검색에서만 다시 켠다. 서비스가 어댑터를 끄지는 않는다. rfkill 소프트웨어 차단은 권한이 필요해 한 줄 설치 스크립트가 푼다(2026-12-30 소유자 요청).
 - 여러 어댑터에서 발견한 동일 기기는 검색 방식과 무관하게 device_key로 묶고 경로별 candidate_id를 제공한다. 모든 프록시가 동일한 원격 주소에 HA가 부여한 동일 speaker_id를 사용한다. 경로 변경은 확인 후 재페어링하며 ID를 유지한다. 동글 제거 시 해당 출력만 중지하고 재삽입 시 등록을 복구한다.
 - 기본 capacity는 어댑터당 1이다. 내장에 A, 동글에 B를 연결하면 독립 MPV와 출력 노드에서 동시 재생하는 것이 목표다. 같은 음원도 시간 동기화는 보장하지 않는다.
 - 용량이 부족하면 A를 정지한 뒤 B를 선택한다. 기존 소유자의 임대로 보낸 switch_to 명령은 args.expected_active_id가 현재 점유자와 일치할 때만 기존 출력을 정지·해제한다. 새 대상 연결은 기존 임대 종료 확인 후 새 대상의 임대로만 허용한다. 경합 시 409를 반환한다. 이후 play_url로 재생한다.

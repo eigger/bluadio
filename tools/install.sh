@@ -14,6 +14,7 @@ KEYS=''
 PIN=''
 
 unchanged='No files changed.'
+radios=/sys/class/rfkill
 
 say() { printf '%s\n' "$*"; }
 
@@ -192,6 +193,28 @@ packages() { # packages
     esac
 }
 
+bluetooth() {
+    # A software block survives restarts, and the service may not lift it.
+    for radio in "$radios"/rfkill*; do
+        [ "$(cat "$radio/type" 2>/dev/null)" = bluetooth ] || continue
+        if [ "$(cat "$radio/hard")" = 1 ]; then
+            say 'A switch on this device keeps Bluetooth off. Turn it on there.' >&2
+            continue
+        fi
+        [ "$(cat "$radio/soft")" = 1 ] || continue
+        say 'Bluetooth is blocked on this device. Turning it on.'
+        (PATH=$PATH:/usr/sbin:/sbin && rfkill unblock "${radio##*/rfkill}") >/dev/null 2>&1 || true
+        [ "$(cat "$radio/soft")" = 1 ] || continue
+        # Without a terminal sudo must not wait for a password.
+        ask=-n
+        if terminal; then ask=; fi
+        # shellcheck disable=SC2086
+        echo 0 | sudo $ask tee "$radio/soft" >/dev/null || true
+        [ "$(cat "$radio/soft")" = 0 ] ||
+            say 'Bluetooth is still off. Run: sudo rfkill unblock bluetooth' >&2
+    done
+}
+
 run() {
     # The script itself arrives on stdin, so questions must be read from the terminal.
     if terminal; then
@@ -243,6 +266,7 @@ main() {
     download
     "$work/bluadio" --version >/dev/null ||
         fail "The program does not start on this system. $unchanged Use a 64-bit OS. If the temporary folder forbids programs, set TMPDIR to another folder."
+    if [ "$action" = install ]; then bluetooth; fi
     run "$work/bluadio" "$action" "$@"
 }
 

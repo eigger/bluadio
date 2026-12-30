@@ -105,11 +105,17 @@ class Site:
             openssl("dgst", "-sha256", "-sign", self.private, input=body)
         )
 
+    def render(self):
+        line = "radios=/sys/class/rfkill\n"
+        script = installer.render(self.trust)
+        assert script.count(line) == 1
+        return script.replace(line, f"radios='{self.home.parent}/radios'\n")
+
     def run(self, *args, script=None, **env):
         """Pipe the script to sh in a session without a terminal, as cron would."""
         return subprocess.run(
             ["sh", "-s", "--", *args],
-            input=script or installer.render(self.trust),
+            input=script or self.render(),
             env=self.env | env,
             text=True,
             capture_output=True,
@@ -120,7 +126,7 @@ class Site:
     def terminal(self, answers):
         """Pipe the script to sh as a person at a terminal would."""
         script = self.home.parent / "install.sh"
-        script.write_text(installer.render(self.trust))
+        script.write_text(self.render())
         outer, inner = os.openpty()
         with subprocess.Popen(
             ["setsid", "--ctty", "--wait", "sh", "-c", f"cat '{script}' | sh"],
@@ -140,6 +146,14 @@ class Site:
             pass
         os.close(outer)
         return code, text.decode().replace("\r\n", "\n")
+
+    def radio(self, kind="bluetooth", soft=1, hard=0):
+        """Add a radio switch and return its software block."""
+        folder = self.home.parent / f"radios/rfkill{kind}"
+        folder.mkdir(parents=True)
+        for name, value in {"type": kind, "soft": soft, "hard": hard}.items():
+            (folder / name).write_text(f"{value}\n")
+        return folder / "soft"
 
     def packages(self, *missing, works=True):
         """Until sudo apt-get install runs, these packages are absent."""
@@ -567,3 +581,42 @@ def test_interrupted_download_of_the_script_runs_nothing(site):
 def test_unsafe_trust_is_not_rendered(site, change):
     with pytest.raises(ValueError):
         installer.render(site.trust | change)
+
+
+def test_a_bluetooth_block_is_lifted(site):
+    wifi, soft = site.radio("wlan"), site.radio()
+    site.tool("rfkill", "exit 1")
+    site.tool("sudo", 'echo "$*" >>"$HOME/sudo"\n[ "$1" != -n ] || shift\nexec "$@"')
+    result = site.run()
+    assert result.returncode == 0, result.stderr
+    assert "Turning it on" in result.stdout and "still off" not in result.stderr
+    assert soft.read_text() == "0\n" and wifi.read_text() == "1\n"
+    assert site.sudo() == [f"-n tee {soft}"]
+    assert "Turning it on" not in site.run().stdout and len(site.sudo()) == 1
+
+
+def test_a_bluetooth_block_needs_no_sudo_if_the_account_may_lift_it(site):
+    soft = site.radio()
+    site.tool("rfkill", f"[ \"$*\" = 'unblock bluetooth' ] && echo 0 >'{soft}'")
+    site.tool("sudo", 'echo "$*" >>"$HOME/sudo"')
+    assert site.run().returncode == 0
+    assert soft.read_text() == "0\n" and site.sudo() == []
+
+
+def test_a_remaining_bluetooth_block_does_not_stop_the_install(site):
+    site.radio()
+    site.tool("rfkill", "exit 1")
+    site.tool("sudo", "exit 1")
+    result = site.run()
+    assert result.returncode == 0 and len(site.calls()) == 1
+    assert "sudo rfkill unblock bluetooth" in result.stderr
+
+
+def test_a_hardware_switch_and_removal_leave_bluetooth_alone(site):
+    soft = site.radio(hard=1)
+    site.tool("sudo", 'echo "$*" >>"$HOME/sudo"')
+    result = site.run()
+    assert result.returncode == 0 and "switch on this device" in result.stderr
+    (soft.parent / "hard").write_text("0\n")
+    site.run("uninstall")
+    assert soft.read_text() == "1\n" and site.sudo() == []
