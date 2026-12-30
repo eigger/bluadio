@@ -204,7 +204,8 @@ logs, monitor, history, debug는 읽기 전용이다. Bluetooth 주소는 마지
 
 | 관리 API | 계약 |
 |---|---|
-| GET /v1/update | installed_version, deployment, latest_version, supported_api_majors(대상 버전 기준), release_url, request_id, status(idle/pending/installing/succeeded/rolled_back/failed), error_code |
+| GET /v1/update | installed_version, deployment, latest_version, supported_api_majors(대상 버전 기준), release_url, request_id, status(idle/pending/installing/succeeded/rolled_back/failed), error_code, checked_at(마지막으로 성공한 확인의 UTC 시각, 없으면 null), check_error(마지막 확인의 실패 코드, 성공하면 null) |
+| POST /v1/update/check | 빈 객체를 받아 배포 목록을 즉시 확인하고 GET /v1/update와 같은 내용을 200으로 반환한다. 최대 30초가 걸린다. 확인 실패는 check_error로 알리고 이전 결과를 유지한다. 동시에 온 요청은 한 번의 확인을 공유하며, 업데이트 중에는 확인하지 않고 현재 내용을 반환한다. |
 | POST /v1/update | 독립 설치에서 등록된 관리자이고 self_update 기능이 있을 때만 version, request_id로 작업을 접수하고 202와 request_id를 반환한다. 요청자가 URL·명령·파일 경로를 지정할 수 없다. |
 
 1. 기본은 새 버전 알림 후 사용자 선택 설치다. HA와 CLI는 동일한 사용자 권한 업데이트 도구를 호출한다. 고정된 공식 배포처의 서명된 릴리스 목록과 파일 해시, CPU·OS·API·저장 공간을 검사한다. 검증 실패 시 현 버전을 유지한다.
@@ -309,7 +310,7 @@ CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비�
 
 - 업데이트는 설치기로 설치한 실행 파일에서만 동작한다. 빌드할 때 넣은 trust.json의 배포 주소와 공개키만 신뢰한다. 이 파일이 없는 빌드는 self_update를 알리지 않는다. 키를 교체할 때는 새 키를 추가한 버전을 기존 키로 먼저 배포하고, 다음 버전에서 기존 키를 뺀다.
 - release.json은 ECDSA P-256과 SHA-256으로 서명한다. 필드는 format(1), version, supported_api_majors, release_url, assets다. asset은 name, os, arch(arm64/x86_64), glibc(필요한 최저 버전), size, unpacked(실행 파일 크기), sha256을 담는다. 서명을 확인하기 전에는 내용을 해석하지 않고, 해시를 확인하기 전에는 압축을 풀지 않는다. 압축 파일에서는 bluadio 하나만 꺼낸다. 현재보다 높은 정식 버전만 설치한다.
-- 서비스는 시작 후 1~10분 사이와 이후 하루에 한 번 목록을 확인한다. 설치는 사용자가 HA 또는 bluadio update로 선택할 때만 한다.
+- 서비스는 시작 후 5~30초 사이와 이후 6시간마다 목록을 확인한다. 아직 결과가 없는데 실패하면 10분 뒤 다시 확인한다. 확인이 끝날 때마다 update.updated를 보낸다. 설치는 사용자가 HA 또는 bluadio update로 선택할 때만 한다.
 - 등록된 관리자는 별도 허용 없이 업데이트를 설치할 수 있다(0.3.1, 소유자 결정). 등록할 때 이미 지문과 일회용 코드를 확인하고, 서명된 상위 정식 버전만 설치하기 때문이다. GET /v1/state의 scopes로 알린다. 로컬 명령은 사용자 전용 제어 소켓을 쓴다.
 - 미종료 임대나 진행 중인 제거가 있으면 busy로 거절한다. 같은 이벤트 루프 단계에서 잠그고, 다운로드부터 결과 확정까지 새 임대·검색·제거를 거절한다. 다운로드 실패는 현재 버전에 영향을 주지 않는다.
 - 전환은 별도 사용자 유닛 bluadio-update.service가 맡는다. 이 유닛은 전환 전 버전의 사본으로 실행하므로 새 버전이 시작되지 않아도 복구할 수 있다. 진행 기록은 update.json에 단계마다 저장한다. 부팅 링크는 결과가 확정될 때까지 남는다. 전환 중 전원이 끊기면 다음 시작에서 이전 버전으로 되돌린다. 상태 검사까지 통과한 뒤 끊겼다면 새 버전을 확정한다.

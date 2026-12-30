@@ -321,6 +321,12 @@ class Control:
                     raise Fault("update_unavailable", 404)
                 if method == "GET":
                     return web.json_response(self.updates.public())
+                if r.path == "/v1/update/check":
+                    require(not b)
+                    report = await self.updates.refresh()
+                    if not self.authorized(r):
+                        return error(401, "unauthorized")
+                    return web.json_response(report)
                 return web.json_response(self.updates.request(b), status=202)
             if resource == "scans":
                 if method == "POST":
@@ -399,6 +405,7 @@ class Control:
         app.router.add_patch("/v1/speakers/{id}", self.service)
         app.router.add_get("/v1/update", self.service, allow_head=False)
         app.router.add_post("/v1/update", self.service)
+        app.router.add_post("/v1/update/check", self.service)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
         return app
