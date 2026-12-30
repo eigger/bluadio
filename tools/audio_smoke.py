@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -292,6 +293,13 @@ async def terminal(lab):
     local = Local(p)
     file = lab.home / "sound.wav"
     file.write_bytes(tone(1.5))
+    # A Raspberry Pi can need several seconds for the first start.
+    slow = lab.home / "slow"
+    slow.mkdir()
+    (slow / "mpv").write_text(f'#!/bin/sh\nsleep 4\nexec {shutil.which("mpv")} "$@"\n')
+    (slow / "mpv").chmod(0o755)
+    before = os.environ["PATH"]
+    os.environ["PATH"] = f"{slow}:{before}"
     mark = len(lab.seen)
     for request in (
         {"do": "test", "target": "B", "volume": 1},
@@ -306,6 +314,7 @@ async def terminal(lab):
         await task
         assert [e["event"] for e in events][-2:] == ["finished", "disconnected"]
         assert not player.active and not p.busy()
+        os.environ["PATH"] = before
     assert lab.targets(mark) == {"bluez_output.B.1"}, lab.targets(mark)
     await p.stop()
     print("ok terminal test sound and file")
