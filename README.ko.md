@@ -16,7 +16,7 @@ Home Assistant → HTTPS와 WebSocket → Bluadio → MPV → PipeWire → 블�
 ## 필요한 환경
 
 - 64비트 ARM의 Debian 13, Raspberry Pi OS 13(trixie), Ubuntu 24.04 이상. Debian 12(bookworm)에서는 아무것도 바꾸지 않고 설치를 멈춥니다.
-- Classic Bluetooth 어댑터와 A2DP 스피커. Raspberry Pi와 Divoom DitooPro로 페어링과 재생을 확인했습니다.
+- Classic Bluetooth 어댑터와 A2DP 스피커.
 - Home Assistant 2026.8.0 이상과 [Bluadio 통합](https://github.com/eigger/hass-bluadio).
 
 ## 첫 실행

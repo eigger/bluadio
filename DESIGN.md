@@ -248,7 +248,7 @@ release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 �
 
 ### README와 운영 자료
 
-README.md(영문)와 README.ko.md(한국어)의 순서와 기능 범위를 일치시킨다. 첫 화면에는 한 줄 소개, 언어 전환, 실제 Release·CI·License 배지, 신호 흐름, 지원 OS와 첫 실행을 둔다. 이어서 단일 명령 설치, OS 변경 범위, 사전 진단, HA 등록과 HACS 상대 링크, 문제 해결, 업데이트·롤백, 재인증, 제거를 제공한다. 실제로 확인한 기기만 적고 미발행 PyPI·Docker 배지를 표시하지 않는다.
+README.md(영문)와 README.ko.md(한국어)의 순서와 기능 범위를 일치시킨다. 첫 화면에는 한 줄 소개, 언어 전환, 실제 Release·CI·License 배지, 신호 흐름, 지원 OS와 첫 실행을 둔다. 이어서 단일 명령 설치, OS 변경 범위, 사전 진단, HA 등록과 HACS 상대 링크, 문제 해결, 업데이트·롤백, 재인증, 제거를 제공한다. 미발행 PyPI·Docker 배지를 표시하지 않는다.
 
 CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비공개 신고와 지원 버전, CHANGELOG.md는 사용자 변경과 마이그레이션을 설명한다. LICENSE와 제3자 고지, GitHub 소개·topics, 이슈 및 PR 양식도 배포 구성에 포함한다.
 
