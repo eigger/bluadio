@@ -88,7 +88,7 @@ class Host:
             "Enable boot without login for ALL this user's services? [y/N] "
         ).strip().lower() not in ("y", "yes"):
             raise RuntimeError(
-                "No changes made. Rerun install and approve shared user startup for unattended boot."
+                "Bluadio was not installed. Rerun install and approve shared user startup for unattended boot."
             )
 
     def repair(self, folders: list[Path]) -> bool:

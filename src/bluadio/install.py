@@ -23,22 +23,36 @@ def digest(path: Path) -> str:
 
 
 def private(gid: int) -> bool:
-    """Debian gives each user a group of their own and may make it writable."""
+    """Debian gives each user a group of the same name and may make it writable.
+
+    Directory services may hide members, so a group with another name never counts.
+    """
     me = pwd.getpwuid(os.getuid())
+    groups = [grp.getgrgid(gid), *(g for g in grp.getgrall() if g.gr_gid == gid)]
     return (
         gid == me.pw_gid
-        and set(grp.getgrgid(gid).gr_mem) <= {me.pw_name}
+        and all(g.gr_name == me.pw_name for g in groups)
+        and all(set(g.gr_mem) <= {me.pw_name} for g in groups)
         and all(u.pw_uid == me.pw_uid for u in pwd.getpwall() if u.pw_gid == gid)
     )
 
 
-def writable(info: os.stat_result) -> bool:
-    """Whether another account may change this folder. Errors count as yes."""
+def writable(folder: Path) -> bool:
+    """Whether another account may change this folder. Errors count as yes.
+
+    With an access list the group bits are its upper limit, so clearing them
+    also stops the accounts it names.
+    """
+    info = folder.lstat()
     if not info.st_mode & 0o020:
         return bool(info.st_mode & 0o002)
     try:
-        return bool(info.st_mode & 0o002) or not private(info.st_gid)
-    except KeyError:
+        return (
+            bool(info.st_mode & 0o002)
+            or "system.posix_acl_access" in os.listxattr(folder, follow_symlinks=False)
+            or not private(info.st_gid)
+        )
+    except (KeyError, OSError):
         return True
 
 
@@ -46,8 +60,8 @@ def repair(folders: list[Path]) -> str:
     """Name every folder at once, with the commands that fix them."""
     found = {folder: folder.lstat() for folder in folders}
     owned = [str(f) for f, info in found.items() if info.st_uid != os.getuid()]
-    opened = [str(f) for f, info in found.items() if writable(info)]
-    lines = ["Other accounts can change these folders. Run, then install again:"]
+    opened = [str(f) for f, info in found.items() if writable(f)]
+    lines = ["Other accounts can change these folders. Run, then try again:"]
     if owned:
         lines.append(f"  sudo chown {os.getuid()}:{os.getgid()} {shlex.join(owned)}")
     if opened:
@@ -194,7 +208,7 @@ class Installer:
             while True:
                 if exists(folder):
                     info = folder.lstat()
-                    if info.st_uid != os.getuid() or writable(info):
+                    if info.st_uid != os.getuid() or writable(folder):
                         found.add(folder)
                 if folder == self.home:
                     break

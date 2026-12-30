@@ -204,7 +204,9 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 - 0.1.0은 fa613e9에서 소유자 승인 후 서명해 2026-12-30 공개했다. [서명 작업](https://github.com/eigger/bluadio/actions/runs/52702924086)이 성공했고 초안 파일로 설치, 베타에서 전환, 변조 거절, Debian 12 거절을 확인했다. 공개 후 실제 GitHub 주소로 Debian 13 ARM64 컨테이너에서 설치, 업데이트 확인, 제거를 확인했다. 공개 직후 1분 미만은 베타가 설치됐다. GitHub 반영 지연이다.
 - 소유자의 Raspberry Pi에서 0.1.0 설치를 처음 시도했다. mpv 누락 안내 뒤 `Unsafe path /home/pi/.config`로 멈췄다. 폴더 이름만 나오고 고칠 명령이 없어 한 번에 설치할 수 없었다. 설치 완료와 재생은 아직 확인하지 않았다.
 - 0.1.1은 동의를 받아 필수 패키지를 설치하고, 본인만 속한 기본 그룹의 쓰기 권한을 허용하며, 그 밖의 쓰기 권한은 물어보고 거둔다. Claude 구현.
-- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 265 passed, Ruff, mypy src, ShellCheck 통과. 필수 패키지가 없는 systemd Debian에서 실제 apt로 거절과 동의를 확인했다. 새로 빌드한 프로그램으로 ~/.config 권한 775, 777, 다른 소유자, 터미널 없음을 확인했다. bluetooth.service는 대역이다.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 267 passed, Ruff, mypy src, ShellCheck 통과. 필수 패키지가 없는 systemd Debian에서 실제 apt로 거절과 동의를 확인했다. 새로 빌드한 프로그램으로 ~/.config 권한 775, 777, 다른 소유자, 터미널 없음을 확인했다. bluetooth.service는 대역이다.
+- 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 e190b17을 읽기 전용으로 검토했다. 목록에 나오지 않는 구성원이 있는 공용 그룹과 ACL을 안전하다고 보던 문제, openssl이 없을 때 시스템 확인보다 패키지 설치가 앞서던 문제, 패키지 설치 후 오류 문구를 고치고 시험을 추가했다.
+- 소유자의 Raspberry Pi에서 0.1.0 설치와 HA 등록을 마쳤다. 스피커 검색은 어댑터 전원이 꺼져 있어(Powered: no) 실패했다. HA와 doctor는 이 상태를 알려 주지 않는다.
 
 ## S7. README와 지원 체계
 

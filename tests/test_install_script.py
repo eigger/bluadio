@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import platform
+import shutil
 import ssl
 import subprocess
 import tarfile
@@ -430,6 +431,42 @@ def test_new_audio_services_need_another_sign_in(site, name):
     code, text = site.terminal("y\n")
     assert code == 1 and "sign in again" in text
     assert site.untouched()
+
+
+def test_only_openssl_is_offered_before_the_release_is_checked(site):
+    """Hide the real openssl, then let the pretend apt put it back."""
+    tools = site.home.parent / "tools"
+    tools.mkdir()
+    for folder in ("/usr/bin", "/bin"):
+        for path in Path(folder).iterdir():
+            link = tools / path.name
+            if path.name != "openssl" and not link.is_symlink():
+                link.symlink_to(path)
+    site.env["PATH"] = f"{site.bin}:{tools}"
+    site.publish(glibc="2.999")
+    site.packages("openssl", "mpv")
+    real = shutil.which("openssl")
+    with (site.bin / "sudo").open("a") as file:
+        file.write(f'ln -sf {real} "{site.bin}/openssl"\n')
+    code, text = site.terminal("y\n")
+    assert code == 1 and "needs glibc 2.999. System packages were installed" in text
+    assert site.sudo()[-1].endswith("--no-install-recommends openssl")
+
+    (site.home / "sudo").unlink()
+    (site.bin / "openssl").unlink()
+    (site.home / "apt").unlink()
+    site.tool("uname", '[ "$1" = -m ] && echo armv7l || echo Linux')
+    code, text = site.terminal("y\n")
+    assert code == 1 and "armv7l" in text and site.sudo() == []
+
+
+def test_later_failure_does_not_hide_installed_packages(site):
+    site.packages("mpv")
+    site.archive.write_bytes(b"x" * site.archive.stat().st_size)
+    code, text = site.terminal("y\n")
+    assert code == 1 and "does not match" in text
+    assert "System packages were installed and stay" in text
+    assert "No files changed" not in text and site.calls() == []
 
 
 def test_packages_are_not_offered_for_a_release_that_cannot_run(site):

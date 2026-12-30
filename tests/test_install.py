@@ -185,7 +185,13 @@ def test_own_private_group_may_write(setup, monkeypatch):
     folder.chmod(0o775)
     gid = folder.stat().st_gid
     me = Mock(pw_uid=os.getuid(), pw_gid=gid, pw_name="me")
-    group, users = Mock(gr_mem=[]), [me]
+    group, users = Mock(gr_mem=[], gr_gid=gid, gr_name="me"), [me]
+    groups = [group]
+    lists = []
+    monkeypatch.setattr("bluadio.install.grp.getgrall", lambda: groups)
+    monkeypatch.setattr(
+        "bluadio.install.os.listxattr", lambda path, follow_symlinks: lists
+    )
     monkeypatch.setattr("bluadio.install.pwd.getpwuid", lambda uid: me)
     monkeypatch.setattr("bluadio.install.pwd.getpwall", lambda: users)
     monkeypatch.setattr("bluadio.install.grp.getgrgid", lambda gid: group)
@@ -201,6 +207,15 @@ def test_own_private_group_may_write(setup, monkeypatch):
     me.pw_gid = gid + 1
     assert app.unsafe() == [folder]
     me.pw_gid = gid
+    group.gr_name = "domain users"  # Members may exist that are not listed.
+    assert app.unsafe() == [folder]
+    group.gr_name = "me"
+    groups.append(Mock(gr_mem=["guest"], gr_gid=gid, gr_name="me"))
+    assert app.unsafe() == [folder]
+    groups.pop()
+    lists.append("system.posix_acl_access")
+    assert app.unsafe() == [folder]
+    lists.pop()
     monkeypatch.setattr("bluadio.install.grp.getgrgid", Mock(side_effect=KeyError))
     assert app.unsafe() == [folder]
     monkeypatch.setattr("bluadio.install.grp.getgrgid", lambda gid: group)
