@@ -46,7 +46,7 @@ Install the integration through [HACS](https://my.home-assistant.io/redirect/hac
 
 Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one. If the fingerprint changes, stop and verify it on the host. Use `~/.local/bin/bluadio revoke` to revoke access, then enroll again.
 
-To install service updates from Home Assistant, create the code with `~/.local/bin/bluadio enroll --allow-update`. If the proxy is already registered, stop playback, select **Reconfigure** on the integration and enter the fingerprint and the new code. Speakers are kept. Enrolling again without the option removes this permission.
+Service updates can be installed from the update entity in Home Assistant. Stop playback first.
 
 ## Check a speaker without Home Assistant
 

@@ -67,6 +67,7 @@ state = dict(
     **base,
     service_version="0.1.0.dev0",
     deployment="standalone",
+    scopes=["control", "update"],
     capabilities=["self_update"],
     epoch=epoch,
     seq=0,

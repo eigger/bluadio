@@ -10,6 +10,7 @@ import ssl
 import subprocess
 import tarfile
 import time
+from dataclasses import replace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -707,8 +708,8 @@ def test_damaged_journal_does_not_stop_playback(lab):
     db.db.close()
 
 
-@pytest.mark.parametrize("granted", [False, True])
-async def test_update_needs_local_grant(tmp_path, keys, granted):
+@pytest.mark.parametrize("old", [False, True])
+async def test_every_registered_controller_may_update(tmp_path, keys, old):
     from aiohttp import ClientSession
 
     from bluadio.tls import server_context
@@ -742,29 +743,33 @@ async def test_update_needs_local_grant(tmp_path, keys, granted):
                 "POST",
                 "enroll",
                 body={
-                    "code": s.api.issue(granted),
+                    "code": s.api.issue(),
                     "controller_id": str(uuid4()),
                     "device_key_secret": "A" * 43 + "=",
                     "media_origins": [],
                 },
             )
-            assert ("update" in reply["scopes"]) is granted
+            assert "update" in reply["scopes"]
             token = reply["token"]
+            if old:  # Registered before 0.3.1 without --allow-update.
+                s.api.persist(replace(s.api.session, updates=False))
             assert (await call("GET", "update"))[0] == 401
+            body = {"version": "2.0.0", "request_id": RID}
+            assert (await call("POST", "update", "", body))[0] == 401
             status, info = await call("GET", "update", token)
             assert status == 200 and info["latest_version"] == "2.0.0"
             assert (await call("GET", "state", token))[1]["capabilities"] == [
                 "self_update"
             ]
-            status, reply = await call(
-                "POST", "update", token, {"version": "2.0.0", "request_id": RID}
+            assert (await call("GET", "state", token))[1]["scopes"] == [
+                "control",
+                "update",
+            ]
+            assert await call("POST", "update", token, body) == (
+                202,
+                {"request_id": RID},
             )
-            if granted:
-                assert (status, reply) == (202, {"request_id": RID})
-                await s.api.updates.task
-            else:
-                assert (status, reply["error_code"]) == (403, "forbidden")
-                assert lab.updater.job() is None
+            await s.api.updates.task
         await server.close()
         s.db.db.close()
 

@@ -19,7 +19,7 @@ class Session:
     secret: bytes
     token_hash: str
     origins: list[str]
-    updates: bool = False
+    updates: bool = False  # Versions before 0.3.1 check it after a rollback.
 
 
 class Store(Protocol):

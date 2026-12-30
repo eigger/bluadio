@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 · 2026-12-30 · API v1
+
+- Home Assistant can install updates without a special enrollment code. Existing registrations work as they are, with integration 0.1.5. As before, only newer releases signed with the project key are installed, and only when you choose to.
+- `bluadio enroll --allow-update` is no longer needed. The option is accepted and changes nothing.
+
 ## 0.3.0 · 2026-12-30 · API v1
 
 - Report the playback position and duration, so Home Assistant can show progress. This needs integration 0.1.4. MP3, WAV, OGG and AAC do not state a reliable length, so their duration appears once the whole file has been received, usually within seconds. For very long files that is later. A live source has none.

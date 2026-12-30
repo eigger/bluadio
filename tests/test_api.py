@@ -69,7 +69,7 @@ async def test_https(tmp_path):
             assert (await enroll()).status == 401
             body["code"] = service.issue()
             result = await (await enroll()).json()
-            assert result["scopes"] == ["control"]
+            assert result["scopes"] == ["control", "update"]
             assert (await enroll()).status == 401
             headers = {"Authorization": "Bearer " + result["token"]}
             state = server.make_url("/v1/state")

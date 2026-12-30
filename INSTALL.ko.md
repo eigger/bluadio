@@ -65,7 +65,7 @@ Linux에서 uv와 Python 빌드 환경을 준비하고 저장소 루트에서 `s
 - 전원이 끊기면 다음 시작에서 스스로 마무리하거나 되돌린다. 결과는 `~/.local/bin/bluadio status`의 버전으로 확인한다.
 - rollback은 직전 버전으로만 돌아간다. 한 번 되돌린 뒤 다시 실행하면 rollback_unavailable이 나온다.
 - restore_failed가 나오면 `~/.local/share/bluadio`와 `~/.local/state/bluadio`의 파일을 지우지 말고 `journalctl --user -u bluadio-update.service`를 확인한다.
-- HA에서도 업데이트하려면 `~/.local/bin/bluadio enroll --allow-update`로 만든 코드로 등록한다. 이미 등록했으면 재생을 멈추고 HA 통합의 **재구성**에서 지문과 새 코드를 입력한다. 스피커는 유지된다. 옵션 없이 다시 등록하면 이 권한은 사라진다.
+- HA의 업데이트 엔티티에서도 설치할 수 있다. 별도 권한이나 재등록은 필요 없다. 0.3.0 이하에서는 이 명령으로 한 번 업데이트한다.
 
 ## 제거
 
