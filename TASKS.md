@@ -213,6 +213,11 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 - 0.1.1은 f5e0795에서 소유자 승인 후 [서명](https://github.com/eigger/bluadio/actions/runs/52707397346)해 2026-12-30 공개했다. systemd를 켠 Debian 13 ARM64 컨테이너에서 초안 파일로 0.1.0에서 업데이트, 되돌리기, 변조 거절, 그룹 쓰기 권한이 있는 홈에서 새 설치, 차단 해제, 재실행, 제거를 확인했다. 공개 후 실제 GitHub 주소로 설치, 업데이트 확인, 제거를 확인했다. bluetooth.service와 rfkill 파일은 대역이다.
 - 짝이 되는 hass-bluadio 0.1.1을 같은 날 공개했다. 실제 스피커의 페어링과 재생은 아직 확인하지 않았다.
 
+#### 0.1.2 첫 실기기 페어링 실패 수정
+
+- 소유자의 Raspberry Pi에서 통합 0.1.1로 스피커를 승인했으나 두 번 모두 bond_missing으로 실패했다. 후보는 600초 유효하지만 BlueZ는 미등록 기기를 약 30초 뒤 잊는다. 승인할 때 다시 찾도록 고쳤다. Claude 구현.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 283 passed, Ruff, mypy src 통과. 기기가 사라진 뒤 승인하는 경우를 가짜 BlueZ를 둔 실제 D-Bus로 시험했다. 실제 스피커에서는 아직 확인하지 않았다.
+
 ## S7. README와 지원 체계
 
 - [ ] README.md와 README.ko.md를 작성하고 양쪽 첫 설치·HA 연결·복구·삭제 명령을 새 사용자 세션에서 복사 실행한다. 실제 원격, 배지, 상대 프로젝트 링크와 명령 결과를 확인한다.

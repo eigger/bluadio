@@ -17,6 +17,7 @@ ADAPTER = BLUEZ + ".Adapter1"
 DEVICE = BLUEZ + ".Device1"
 SINK = "0000110b-0000-1000-8000-00805f9b34fb"
 AGENT = "/org/bluadio/agent"
+SEARCH = 12
 
 
 def props(values: dict) -> dict:
@@ -64,6 +65,7 @@ class BlueZ:
         sig: str = "",
         body: list | None = None,
         dest: str = BLUEZ,
+        limit: float | None = None,
     ) -> list:
         if not self.bus or not self.bus.connected:
             raise Fault("adapter_unavailable")
@@ -75,13 +77,14 @@ class BlueZ:
             signature=sig,
             body=body or [],
         )
-        async with asyncio.timeout(
-            38 if member == "Pair" else 18 if member == "ConnectProfile" else 5
-        ):
+        async with asyncio.timeout(limit or (18 if member == "ConnectProfile" else 5)):
             reply = await self.bus.call(msg)
         if not reply:
             raise TimeoutError
         if reply.message_type != MessageType.METHOD_RETURN:
+            if member in ("Pair", "ConnectProfile"):
+                # The API reports one code for all of these. Never log the address.
+                print(f"{member} failed: {reply.error_name}", flush=True)
             if member in ("Pair", "ConnectProfile") and (
                 reply.sender != self.owner
                 or reply.error_name
@@ -282,8 +285,36 @@ class BlueZ:
                     return remote, d
         raise Fault("bond_missing")
 
+    async def find(self, adapter: str, address: str) -> None:
+        """Search until this speaker answers. Other devices are ignored."""
+        seen = asyncio.Event()
+
+        def observe(found: dict) -> None:
+            if found["address"].upper() == address:
+                seen.set()
+
+        scan = asyncio.create_task(self.scan(adapter, observe))
+        wait = asyncio.create_task(seen.wait())
+        try:
+            await asyncio.wait(
+                (scan, wait), timeout=SEARCH, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            wait.cancel()
+            scan.cancel()
+            await asyncio.gather(scan, wait, return_exceptions=True)
+
     async def pair(self, adapter: str, address: str, valid: Callable[[], bool]) -> bool:
-        path, d = await self.device(adapter, address)
+        clock = asyncio.get_running_loop().time
+        end = clock() + 38
+        try:
+            path, d = await self.device(adapter, address)
+        except Fault as exc:
+            if exc.code != "bond_missing":
+                raise
+            # BlueZ forgets an unpaired device about 30 seconds after a search ends.
+            await self.find(adapter, address)
+            path, d = await self.device(adapter, address)
         if d.get("Paired"):
             require(SINK in d.get("UUIDs", []), "unsupported_profile", 409)
             return False
@@ -302,7 +333,7 @@ class BlueZ:
 
         async def start_pair() -> None:
             require(valid(), "lease_expired", 409)
-            await self.call(path, DEVICE, "Pair")
+            await self.call(path, DEVICE, "Pair", limit=end - clock())
 
         operation = asyncio.create_task(start_pair())
         try:
@@ -315,6 +346,16 @@ class BlueZ:
                 raise
             try:
                 _, d = await self.device(adapter, address)
+                # Some speakers name their services only after pairing.
+                late = clock() + 5
+                while (
+                    d.get("Paired")
+                    and SINK not in d.get("UUIDs", [])
+                    and not d.get("ServicesResolved")
+                    and clock() < late
+                ):
+                    await asyncio.sleep(0.5)
+                    _, d = await self.device(adapter, address)
                 require(
                     d.get("Paired") and SINK in d.get("UUIDs", []),
                     "unsupported_profile",

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 · Unreleased · API v1
+
+- Pairing no longer fails with `bond_missing` when you approve a speaker more than about 30 seconds after a search. The service searches for that speaker again for up to 12 seconds. Keep it in pairing mode.
+- Wait up to 5 seconds for a speaker that names its audio service only after pairing.
+- Write the Bluetooth reason for a failed pairing or connection to the journal, without the address.
+
 ## 0.1.1 · 2026-12-30 · API v1
 
 - The one-line installer offers to install missing system packages with sudo. It changes nothing unless you agree, and still only prints the command without a terminal.
