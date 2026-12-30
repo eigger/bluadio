@@ -7,16 +7,16 @@
 [![Self-hosted](https://img.shields.io/badge/hosting-self--hosted-2563EB)](install.sh)
 [![Platform](https://img.shields.io/badge/platform-Linux%20ARM64-FCC624?logo=linux&logoColor=black)](#requirements)
 
-Play Home Assistant media on a Bluetooth speaker through a Linux host.
+Play Home Assistant media on Bluetooth speakers or wired outputs through a Linux host.
 
 **English** · [한국어](README.ko.md)
 
-Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Bluetooth speaker
+Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Bluetooth speaker or wired output
 
 ## Requirements
 
 - A 64-bit ARM host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. On Debian 12 (bookworm) the installer stops without changes.
-- A Classic Bluetooth adapter and an A2DP speaker.
+- A wired output or a Classic Bluetooth adapter with an A2DP speaker.
 - Home Assistant 2026.8.0 or newer with the [Bluadio integration](https://github.com/eigger/hass-bluadio).
 
 ## First run
@@ -65,6 +65,10 @@ Resolve anything `preflight` reports, then run `./dist/bluadio install`.
 Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one. If the fingerprint changes, stop and verify it on the host. Use `~/.local/bin/bluadio revoke` to revoke access, then enroll again.
 
 ## Playback in Home Assistant
+
+**Wired outputs** require support in both the service and integration. In Bluadio → **Add speaker**, select a USB DAC, AUX or HDMI output and choose **Create**. Each output gets its own media player. Removing a registration leaves host audio settings intact.
+
+Run `wpctl status` as the service user on the proxy and check Audio → Sinks. Only active profiles with distinct PipeWire outputs appear. Jacks sharing an output cannot be selected separately, and unplugging an AUX cable may leave the output visible. Reconnect a USB DAC to the same port to restore the existing player if the output identity is unchanged. Restart playback manually. Wired outputs have been tested with simulated devices.
 
 These features need current versions of both the service and the integration.
 

@@ -332,7 +332,11 @@ class Control:
                     if "adapter_id" in b:
                         wanted &= {b["adapter_id"]}
                     deadline = self.runtime.clock() + 8
-                    if not p.scans.available() & wanted and not p.maintenance:
+                    if (
+                        not p.scans.radios() & wanted
+                        and p.off() & wanted
+                        and not p.maintenance
+                    ):
                         await p.wake(p.off() & wanted)
                         if not self.authorized(r) or not self.session:
                             return error(401, "unauthorized")
@@ -341,7 +345,7 @@ class Control:
                     require(available - p.busy(), "busy", 409)
                     remaining = deadline - self.runtime.clock()
                     bonded: list[tuple[str, str, str, bool]] = []
-                    if remaining > 0:
+                    if remaining > 0 and p.scans.radios() & available:
                         try:
                             async with asyncio.timeout(min(3, remaining)):
                                 bonded = await p.radio.bonded()

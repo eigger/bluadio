@@ -17,6 +17,7 @@ from aiohttp import web
 from .api import Control
 from .bluez import BlueZ
 from .discovery import addresses, advertise
+from .graph import wired_outputs
 from .host import Host, diagnostics
 from .install import Installer
 from .ledger import Fault
@@ -114,7 +115,13 @@ async def serve(
                     data.update(
                         bridge_id=store.identity(),
                         fingerprint=pin,
-                        bluetooth=bool(api.proxy and api.proxy.scans.adapters),
+                        bluetooth=bool(
+                            api.proxy
+                            and any(
+                                not a.startswith("pw-")
+                                for a in api.proxy.scans.adapters
+                            )
+                        ),
                     )
                 if action != b"status\n":
                     data.update(
@@ -192,7 +199,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                 else None
             )
             await serve(
-                Runtime(store, time.monotonic, radio, player, updater),
+                Runtime(store, time.monotonic, radio, player, updater, wired_outputs),
                 stop,
                 path,
                 host,

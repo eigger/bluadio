@@ -188,6 +188,10 @@ class Playback:
                 self.found.set()
             return
         require(self.graph.present(self.sink), "sink_missing")
+        if self.adapter.startswith("pw-"):
+            require(
+                self.graph.sink(self.adapter, self.address) == self.sink, "sink_missing"
+            )
         if self.ended:
             return
         if self.graph.linked(self.token, self.sink):
@@ -514,7 +518,7 @@ class Player:
     ) -> dict:
         if cmd == "play_url":
             await self.stop(sid)
-            path = self.locate(adapter)
+            path = adapter if adapter.startswith("pw-") else self.locate(adapter)
             if not path:
                 raise Fault("sink_missing")
             require(valid(), "lease_expired")

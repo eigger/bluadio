@@ -1,6 +1,7 @@
 """Observe the PipeWire graph. Never changes links, defaults or global settings."""
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,8 +41,61 @@ class Graph:
             if o.get("type") == kind
         ]
 
+    def outputs(self) -> dict[str, tuple[str, str, Sink]]:
+        """Only hardware ALSA sinks. Never use transient card or object numbers as IDs."""
+        devices = dict(self.props(DEVICE))
+        nodes = self.props(NODE)
+        result = {}
+        for i, p in nodes:
+            name = p.get("node.name")
+            d = devices.get(p.get("device.id", -1), {})
+            if (
+                p.get("media.class") != "Audio/Sink"
+                or not name
+                or d.get("device.api") != "alsa"
+                or not d.get("device.name")
+                or p.get("object.serial") is None
+                or sum(q.get("node.name") == name for _, q in nodes) != 1
+            ):
+                continue
+            profile = " ".join(
+                str(v)
+                for v in (
+                    name,
+                    p.get("device.profile.name"),
+                    p.get("api.alsa.path"),
+                    p.get("api.alsa.card.name"),
+                    d.get("device.name"),
+                )
+            ).lower()
+            if "hdmi" in profile:
+                kind = "HDMI"
+            elif d.get("device.bus") == "usb" or "usb-" in profile:
+                kind = "USB DAC"
+            elif any(x in profile for x in ("analog", "headphone", "bcm2835_audio")):
+                kind = "AUX"
+            else:
+                continue
+            identity = [
+                d["device.name"],
+                d.get("device.serial"),
+                d.get("device.bus-path"),
+                name,
+            ]
+            key = "pw-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            label = p.get("node.description") or d.get("device.description") or kind
+            result[key] = (
+                kind,
+                str(label)[:100],
+                Sink(i, name, p["object.serial"], p["device.id"]),
+            )
+        return result
+
     def sink(self, adapter: str, address: str) -> Sink | None:
-        """An A2DP output of this speaker through this controller, or nothing."""
+        """Resolve exactly one approved hardware or A2DP output."""
+        if adapter.startswith("pw-"):
+            output = self.outputs().get(adapter)
+            return output[2] if output and address == adapter else None
         devices = dict(self.props(DEVICE))
         found = []
         for i, p in self.props(NODE):
@@ -128,3 +182,37 @@ class Graph:
             if process.returncode is None:
                 process.kill()
             await process.wait()
+
+
+async def wired_outputs() -> list[dict]:
+    process = await asyncio.create_subprocess_exec(
+        "pw-dump",
+        "--no-colors",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=environment(),
+    )
+    try:
+        async with asyncio.timeout(2):
+            raw, _ = await process.communicate()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
+    if process.returncode:
+        raise Fault("sink_missing")
+    graph = Graph()
+    graph.apply(json.loads(raw))
+    return [
+        {
+            "adapter_id": key,
+            "name": name,
+            "output_type": kind,
+            "transport": "local",
+            "available": True,
+            "capacity": 1,
+            "active_speaker_ids": [],
+            "error_code": None,
+        }
+        for key, (kind, name, _) in graph.outputs().items()
+    ]

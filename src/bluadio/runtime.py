@@ -3,7 +3,7 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -69,6 +69,7 @@ class Runtime:
     bluetooth: Bluetooth | None = None
     audio: Audio | None = None
     update: "Updater | None" = None
+    outputs: Callable[[], Awaitable[list[dict]]] | None = None
 
 
 class Database:

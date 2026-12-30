@@ -223,10 +223,11 @@ class Local:
 
     async def free(self) -> set[str]:
         p = self.proxy
-        if not p.scans.available() and not p.maintenance:
+
+        if not p.scans.radios() and not p.maintenance:
             await p.wake(p.off())
-        require(p.scans.available(), "adapter_unavailable")
-        free = p.scans.available() - p.busy()
+        require(p.scans.radios(), "adapter_unavailable")
+        free = p.scans.radios() - p.busy()
         require(free, "busy")
         return free
 
