@@ -1,0 +1,60 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '13 4 * * 1'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+        deps: [locked]
+        include:
+          - python: '3.12'
+            deps: minimum
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - run: sudo apt-get update && sudo apt-get install -y dbus-daemon openssl
+      - name: Install dependencies
+        run: |
+          uv sync --locked
+          if [ "${{ matrix.deps }}" = minimum ]; then
+            uv pip install --upgrade --resolution lowest-direct -r pyproject.toml
+          fi
+          uv pip install pip build
+      - name: Static checks
+        if: matrix.python == '3.14'
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+          .venv/bin/mypy src
+      - name: Test
+        run: |
+          .venv/bin/python -m pip check
+          export PATH="$PWD/.venv/bin:$PATH"
+          .venv/bin/python -m pytest -q
+      - name: Install wheel outside the source tree
+        if: matrix.deps == 'locked'
+        run: |
+          .venv/bin/python -m build
+          uv venv --seed "$RUNNER_TEMP/wheel"
+          "$RUNNER_TEMP/wheel/bin/python" -m pip install dist/*.whl
+          expected=$(.venv/bin/bluadio --version)
+          cd "$RUNNER_TEMP"
+          wheel/bin/python -m pip check
+          test "$(wheel/bin/bluadio --version)" = "$expected"
+          wheel/bin/bluadio --help

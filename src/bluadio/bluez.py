@@ -1,0 +1,346 @@
+"""BlueZ system bus client. No default agent or adapter power changes."""
+
+import asyncio
+import hashlib
+from collections.abc import Callable
+from pathlib import Path
+
+from dbus_fast import BusType, Message, MessageType, Variant
+from dbus_fast.aio import MessageBus
+
+from .ledger import Fault, require
+
+BLUEZ = "org.bluez"
+DBUS = "org.freedesktop.DBus"
+ADAPTER = BLUEZ + ".Adapter1"
+DEVICE = BLUEZ + ".Device1"
+SINK = "0000110b-0000-1000-8000-00805f9b34fb"
+AGENT = "/org/bluadio/agent"
+
+
+def props(values: dict) -> dict:
+    return {k: v.value for k, v in values.items()}
+
+
+def transport(path: str) -> str:
+    name = path.rsplit("/", 1)[-1]
+    try:
+        parts = (
+            (Path("/sys/class/bluetooth") / name / "device").resolve(strict=True).parts
+        )
+    except OSError:
+        return "unknown"
+    if any(p.startswith("usb") for p in parts):
+        return "usb"
+    return "onboard" if "platform" in parts else "unknown"
+
+
+async def settle(operation: asyncio.Task) -> None:
+    try:
+        await asyncio.shield(operation)
+    except asyncio.CancelledError as exc:
+        # A second cancellation cannot prove that the remote operation completed.
+        operation.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise TimeoutError from exc
+
+
+class BlueZ:
+    def __init__(self) -> None:
+        self.bus: MessageBus | None = None
+        self.lock = asyncio.Lock()
+        self.owner = ""
+        self.agent = False
+        self.allowed: dict[str, Callable[[], bool]] = {}
+        self.paths: dict[str, str] = {}
+        self.devices: dict[str, dict] = {}
+        self.observers: dict[str, Callable[[dict], None]] = {}
+
+    async def call(
+        self,
+        path: str,
+        interface: str,
+        member: str,
+        sig: str = "",
+        body: list | None = None,
+        dest: str = BLUEZ,
+    ) -> list:
+        if not self.bus or not self.bus.connected:
+            raise Fault("adapter_unavailable")
+        msg = Message(
+            destination=self.owner if dest == BLUEZ and self.owner else dest,
+            path=path,
+            interface=interface,
+            member=member,
+            signature=sig,
+            body=body or [],
+        )
+        async with asyncio.timeout(
+            38 if member == "Pair" else 18 if member == "ConnectProfile" else 5
+        ):
+            reply = await self.bus.call(msg)
+        if not reply:
+            raise TimeoutError
+        if reply.message_type != MessageType.METHOD_RETURN:
+            if member in ("Pair", "ConnectProfile") and (
+                reply.sender != self.owner
+                or reply.error_name
+                in ("org.freedesktop.DBus.Error.NoReply", "org.bluez.Error.InProgress")
+            ):
+                raise TimeoutError
+            raise Fault("pairing_rejected" if member == "Pair" else "disconnected")
+        return reply.body
+
+    async def open(self) -> None:
+        async with self.lock:
+            if not self.bus or not self.bus.connected:
+                self.bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+                self.bus.add_message_handler(self.handle)
+                self.owner = ""
+                self.agent = False
+                await self.call(
+                    "/org/freedesktop/DBus",
+                    DBUS,
+                    "AddMatch",
+                    "s",
+                    ["type='signal',sender='org.bluez'"],
+                    DBUS,
+                )
+            owner = (
+                await self.call(
+                    "/org/freedesktop/DBus", DBUS, "GetNameOwner", "s", [BLUEZ], DBUS
+                )
+            )[0]
+            if owner != self.owner:
+                self.agent = False
+                self.allowed.clear()
+                self.owner = owner
+
+    def handle(self, message: Message) -> Message | None:
+        if not self.owner or message.sender != self.owner:
+            return None
+        if (
+            message.message_type == MessageType.METHOD_CALL
+            and message.path == AGENT
+            and message.interface == BLUEZ + ".Agent1"
+        ):
+            if message.member in ("Cancel", "Release"):
+                if message.member == "Release":
+                    self.agent = False
+                return Message.new_method_return(message)
+            if message.body:
+                valid = self.allowed.get(message.body[0])
+                if (
+                    valid
+                    and valid()
+                    and (
+                        message.member == "RequestAuthorization"
+                        or (
+                            message.member == "AuthorizeService"
+                            and message.body[1:] == [SINK]
+                        )
+                    )
+                ):
+                    return Message.new_method_return(message)
+            return Message.new_error(
+                message,
+                "org.bluez.Error.Rejected",
+                "Only approved Just Works pairing is supported.",
+            )
+        if message.message_type != MessageType.SIGNAL:
+            return None
+        if message.member == "InterfacesAdded":
+            path, interfaces = message.body
+            if DEVICE in interfaces:
+                self.update(path, props(interfaces[DEVICE]))
+        elif (
+            message.member == "PropertiesChanged"
+            and message.body[0] == DEVICE
+            and message.path
+        ):
+            self.update(message.path, props(message.body[1]))
+        elif message.member == "InterfacesRemoved":
+            path, removed = message.body
+            if DEVICE in removed:
+                self.devices.pop(path, None)
+        return None
+
+    def update(self, path: str, delta: dict) -> None:
+        d = self.devices.setdefault(path, {})
+        d.update(delta)
+        observe = self.observers.get(d.get("Adapter", ""))
+        if (
+            not observe
+            or "RSSI" not in delta
+            or not d.get("Address")
+            or d.get("AddressType") == "random"
+        ):
+            return
+        observe(
+            {
+                "address": d["Address"],
+                "name": d.get("Name"),
+                "sink": SINK in d.get("UUIDs", []),
+                "audio": (d.get("Class", 0) & 0x1F00) == 0x400,
+                "rssi": delta["RSSI"],
+            }
+        )
+
+    async def objects(self) -> dict:
+        return (
+            await self.call(
+                "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"
+            )
+        )[0]
+
+    async def adapters(self) -> list[dict]:
+        await self.open()
+        objects = await self.objects()
+        self.devices = {p: props(o[DEVICE]) for p, o in objects.items() if DEVICE in o}
+        self.paths = {}
+        result = []
+        for path, o in objects.items():
+            if ADAPTER not in o:
+                continue
+            d = props(o[ADAPTER])
+            if not d.get("Address"):
+                continue
+            aid = "bt-" + hashlib.sha256(d["Address"].upper().encode()).hexdigest()[:24]
+            self.paths[aid] = path
+            classic = (
+                "Roles" not in d
+                or bool(d.get("Class"))
+                or "central" not in d["Roles"]
+                or any(u.startswith("000011") for u in d.get("UUIDs", []))
+            )
+            result.append(
+                {
+                    "adapter_id": aid,
+                    "name": d.get("Name", "Bluetooth"),
+                    "transport": transport(path),
+                    "available": bool(d.get("Powered") and classic),
+                    "capacity": 1,
+                    "active_speaker_ids": [],
+                    "error_code": None if classic else "classic_unconfirmed",
+                }
+            )
+        return result
+
+    async def scan(self, adapter: str, observe: Callable[[dict], None]) -> None:
+        path = self.paths[adapter]
+        await self.call(
+            path,
+            ADAPTER,
+            "SetDiscoveryFilter",
+            "a{sv}",
+            [{"Transport": Variant("s", "bredr")}],
+        )
+        self.observers[path] = observe
+        try:
+            await self.call(path, ADAPTER, "StartDiscovery")
+            await asyncio.Event().wait()
+        finally:
+            self.observers.pop(path, None)
+            await self.call(path, ADAPTER, "StopDiscovery")
+
+    async def device(self, a: str, address: str) -> tuple[str, dict]:
+        path = self.paths[a]
+        objects = await self.objects()
+        local = props(objects.get(path, {}).get(ADAPTER, {}))
+        require(
+            a
+            == "bt-"
+            + hashlib.sha256(local.get("Address", "").upper().encode()).hexdigest()[
+                :24
+            ],
+            "adapter_unavailable",
+            409,
+        )
+        for remote, obj in objects.items():
+            if DEVICE in obj:
+                d = props(obj[DEVICE])
+                if d.get("Adapter") == path and d.get("Address", "").upper() == address:
+                    return remote, d
+        raise Fault("bond_missing")
+
+    async def pair(self, adapter: str, address: str, valid: Callable[[], bool]) -> bool:
+        path, d = await self.device(adapter, address)
+        if d.get("Paired"):
+            require(SINK in d.get("UUIDs", []), "unsupported_profile", 409)
+            return False
+        async with self.lock:
+            if not self.agent:
+                await self.call(
+                    "/org/bluez",
+                    BLUEZ + ".AgentManager1",
+                    "RegisterAgent",
+                    "os",
+                    [AGENT, "NoInputNoOutput"],
+                )
+                self.agent = True
+        require(valid(), "lease_expired", 409)
+        self.allowed[path] = valid
+
+        async def start_pair() -> None:
+            require(valid(), "lease_expired", 409)
+            await self.call(path, DEVICE, "Pair")
+
+        operation = asyncio.create_task(start_pair())
+        try:
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                self.allowed.pop(path, None)
+                await settle(operation)
+                await self.remove(adapter, address)
+                raise
+            try:
+                _, d = await self.device(adapter, address)
+                require(
+                    d.get("Paired") and SINK in d.get("UUIDs", []),
+                    "unsupported_profile",
+                    409,
+                )
+                return True
+            except BaseException:
+                await self.remove(adapter, address)
+                raise
+        finally:
+            self.allowed.pop(path, None)
+
+    async def connect(
+        self, adapter: str, address: str, valid: Callable[[], bool]
+    ) -> None:
+        path, d = await self.device(adapter, address)
+        require(d.get("Paired"), "bond_missing", 409)
+        require(SINK in d.get("UUIDs", []), "unsupported_profile", 409)
+        require(valid(), "lease_expired", 409)
+
+        async def start_connect() -> None:
+            require(valid(), "lease_expired", 409)
+            await self.call(path, DEVICE, "ConnectProfile", "s", [SINK])
+
+        operation = asyncio.create_task(start_connect())
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            # Cancellation of a Python waiter is not a BlueZ completion signal.
+            await settle(operation)
+            raise
+
+    async def disconnect(self, adapter: str, address: str) -> bool:
+        try:
+            path, d = await self.device(adapter, address)
+            if d.get("Connected"):
+                await self.call(path, DEVICE, "DisconnectProfile", "s", [SINK])
+                _, d = await self.device(adapter, address)
+            return d.get("Connected") is False
+        except Fault as exc:
+            return exc.code == "bond_missing"
+
+    async def remove(self, adapter: str, address: str) -> None:
+        path, _ = await self.device(adapter, address)
+        await self.call(self.paths[adapter], ADAPTER, "RemoveDevice", "o", [path])
+
+    async def close(self) -> None:
+        if self.bus:
+            self.bus.disconnect()

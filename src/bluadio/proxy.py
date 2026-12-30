@@ -1,0 +1,696 @@
+"""Serialize changes before yielding to the radio. Never resume work after restart."""
+
+import asyncio
+import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from .ledger import Fault, Ledger, integer, lookup, require, signature, uuid
+from .media import allowed
+from .runtime import Database, Runtime
+from .scans import Scans
+
+
+def alias(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 256:
+        raise Fault("invalid_argument", 422)
+    return value.strip() or None
+
+
+class Proxy:
+    def __init__(self, runtime: Runtime, emit: Callable[[str, dict], None]):
+        assert isinstance(runtime.store, Database) and runtime.bluetooth
+        self.runtime = runtime
+        self.db = runtime.store.db
+        self.radio = runtime.bluetooth
+        self.emit = emit
+        self.book = Ledger(self.db, runtime.clock, runtime.store.identity())
+        self.scans = Scans(self.radio, runtime.clock, runtime.store.session, emit)
+        self.work: dict[str, asyncio.Task] = {}
+        self.clean: dict[str, asyncio.Task] = {}
+        self.speakers: dict[str, dict] = {}
+        self.removing: set[str] = set()
+        self.ready = False
+        self.maintenance = False
+        self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        self.tasks: dict[str, set[asyncio.Task]] = {}
+        self.stopping: dict[str, tuple[dict, str]] = {}
+        self.locks: dict[str, asyncio.Lock] = {}
+        self.connect_deadline: dict[str, float] = {}
+        self.playing: dict[str, str] = {}
+        self.announced: dict[str, str] = {}
+        self.endings: set[asyncio.Task] = set()
+
+    @contextmanager
+    def pending(self, lid: str) -> Iterator[None]:
+        with self.db:
+            self.db.execute("INSERT INTO radio_pending VALUES(?,?)", (lid, self.boot))
+        try:
+            yield
+        except (Fault, asyncio.CancelledError):
+            with self.db:
+                self.db.execute("DELETE FROM radio_pending WHERE lid=?", (lid,))
+            raise
+        else:
+            with self.db:
+                self.db.execute("DELETE FROM radio_pending WHERE lid=?", (lid,))
+
+    def track(self, lid: str, task: asyncio.Task, b: dict, sid: str) -> None:
+        active = self.tasks.setdefault(lid, set())
+        active.add(task)
+        self.work[lid] = task
+
+        def done(t: asyncio.Task) -> None:
+            active.discard(t)
+            if self.work.get(lid) is t:
+                self.work.pop(lid, None)
+            if t.cancelled():
+                result = self.book.request(b["request_id"])
+                if result and result["status"] == "pending":
+                    self.finish_command(b, sid, "cancelled")
+
+        task.add_done_callback(done)
+
+    async def refresh(self) -> None:
+        try:
+            async with asyncio.timeout(6):
+                adapters = {v["adapter_id"]: v for v in await self.radio.adapters()}
+        except Exception:
+            adapters = {}
+        old = self.scans.adapters
+        self.scans.adapters = adapters
+        self.ready = True
+        for a in old.keys() | adapters.keys():
+            if old.get(a) != adapters.get(a):
+                self.emit(
+                    "adapter.updated", adapters.get(a) or dict(old[a], available=False)
+                )
+
+    async def monitor(self) -> None:
+        while True:
+            await self.refresh()
+            await asyncio.sleep(5)
+
+    def busy(self) -> set[str]:
+        if self.maintenance:
+            return set(self.scans.adapters)
+        return {x["adapter_id"] for x in self.book.live()} | self.removing
+
+    def tick(self, enabled: bool, subscribed: bool) -> None:
+        for lease in self.book.live():
+            lid = lease["lease_id"]
+            if self.runtime.clock() >= self.connect_deadline.get(
+                lid, float("inf")
+            ) and self.book.valid(lid):
+                self.release(lease)
+            elif not self.book.valid(lid) or (
+                self.ready and lease["adapter_id"] not in self.scans.available()
+            ):
+                self.release(lease)
+        self.scans.tick(self.busy(), enabled, subscribed)
+
+    def state(self) -> dict:
+        live = self.book.live()
+        return {
+            "adapters": [
+                dict(
+                    v,
+                    active_speaker_ids=[
+                        x["speaker_id"] for x in live if x["adapter_id"] == a
+                    ],
+                )
+                for a, v in self.scans.adapters.items()
+            ],
+            "speakers": [
+                self.speaker(row[0])
+                for row in self.db.execute("SELECT sid FROM routes")
+            ],
+            "candidates": [
+                self.scans.public(c)
+                for c in self.scans.found.values()
+                if c["expires"] > self.runtime.clock()
+            ],
+            "leases": live,
+            "maintenance": self.maintenance,
+        }
+
+    def speaker(self, sid: str) -> dict:
+        route = lookup(self.db, "SELECT body FROM routes WHERE sid=?", uuid(sid))
+        if not route:
+            raise Fault("not_found", 404)
+        return dict(route, **self.speakers.get(sid, {}))
+
+    def acquire(self, b: dict, controller: str) -> dict:
+        # A repeated request still gets its recorded result from the ledger.
+        if self.maintenance and not self.book.request(b["request_id"]):
+            raise Fault("busy")
+        lease = self.book.acquire(b, controller, self.scans.available() - self.removing)
+        self.scans.pause(lease["adapter_id"])
+        self.announce(lease["lease_id"])
+        return lease
+
+    def announce(self, lid: str) -> None:
+        """Quarantined leases are retried often but reported once per status."""
+        lease = self.book.get(lid)
+        if self.announced.get(lid) == lease["status"]:
+            return
+        self.announced[lid] = lease["status"]
+        self.emit(
+            "lease.updated",
+            {
+                k: lease[k]
+                for k in (
+                    "device_key",
+                    "speaker_id",
+                    "lease_id",
+                    "generation",
+                    "purpose",
+                    "adapter_id",
+                    "status",
+                    "ttl_s",
+                )
+                if k in lease
+            },
+        )
+
+    def released(self, lid: str) -> None:
+        self.book.released(lid)
+        self.playing.pop(lid, None)
+        self.announce(lid)
+        self.announced.pop(lid, None)
+
+    def release(self, lease: dict) -> dict:
+        lid = lease["lease_id"]
+        result = self.book.get(lid)
+        if result["status"] == "active":
+            result = self.book.cancel(lid, lease["device_key"], lease["generation"])
+        if result["status"] == "draining" and lid not in self.clean:
+            if not self.operation(lid):
+                self.released(lid)
+            else:
+                self.announce(lid)
+                for task in self.tasks.get(lid, set()) | (
+                    {self.work[lid]} if lid in self.work else set()
+                ):
+                    if task is not asyncio.current_task() and not task.cancelling():
+                        task.cancel()
+                self.clean[lid] = asyncio.create_task(self.drain(lease))
+        return self.book.get(lid)
+
+    def operation(self, lid: str) -> tuple | None:
+        return self.db.execute(
+            "SELECT address,sequence,rid FROM operations WHERE lid=?", (lid,)
+        ).fetchone()
+
+    async def drain(self, lease: dict) -> None:
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        try:
+            active = self.tasks.get(lid, set()) | (
+                {self.work[lid]} if lid in self.work else set()
+            )
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+            self.work.pop(lid, None)
+            self.tasks.pop(lid, None)
+            self.locks.pop(lid, None)
+            if self.db.execute(
+                "SELECT 1 FROM radio_pending WHERE lid=? AND boot IN (?, '')",
+                (lid, self.boot),
+            ).fetchone():
+                return
+            op = self.operation(lid)
+            assert op
+            address, _, rid = op
+            result = self.book.request(rid)
+            if lid not in self.stopping and result and result["status"] == "pending":
+                with self.db:
+                    self.book.finish(rid, "cancelled", "cancelled")
+            if self.runtime.audio and lease["purpose"] == "playback":
+                await self.runtime.audio.stop(sid)
+            async with asyncio.timeout(8):
+                if not await self.radio.disconnect(lease["adapter_id"], address):
+                    return
+            self.released(lid)
+            if lid in self.stopping:
+                self.finish_command(*self.stopping.pop(lid), None)
+            code = self.speakers.pop(sid, {}).get("error_code")
+            if code:
+                self.speakers[sid] = {"error_code": code}
+            if lease["purpose"] == "playback":
+                self.emit("speaker.updated", self.speaker(sid))
+        except Exception:
+            # An unconfirmed disconnect remains quarantined.
+            return
+        finally:
+            self.clean.pop(lid, None)
+
+    async def wait_release(self, lid: str) -> dict:
+        if lid in self.clean:
+            await asyncio.wait([self.clean[lid]], timeout=1)
+        return self.book.get(lid)
+
+    async def stop(self) -> None:
+        for lease in self.book.live():
+            self.release(lease)
+        await self.scans.close()
+        await asyncio.gather(*self.clean.values(), return_exceptions=True)
+
+    def job(self, jid: str) -> dict:
+        result = lookup(self.db, "SELECT result FROM requests WHERE job=?", uuid(jid))
+        if result is None:
+            raise Fault("not_found", 404)
+        return result
+
+    def pair(self, b: dict, match: str | None) -> dict:
+        rid = uuid(b["request_id"])
+        fp = signature({"pair": b, "match": match})
+        previous = self.book.request(rid, fp)
+        if previous:
+            return {"job_id": previous["job_id"]}
+        lease = self.book.active(b, "pair")
+        lid = lease["lease_id"]
+        require(not self.operation(lid), "busy", 409)
+        address = self.scans.candidate(b, lease)
+        integer(b["name_revision"])
+        alias(b.get("display_name"))
+        current = lookup(
+            self.db, "SELECT body FROM routes WHERE sid=?", lease["speaker_id"]
+        )
+        if current or match:
+            require(current and current["route_id"] == match, "route_mismatch", 412)
+            assert current
+            require(
+                b["name_revision"] >= current["name_revision"], "stale_revision", 409
+            )
+            if b["name_revision"] == current["name_revision"]:
+                require(
+                    alias(b.get("display_name")) == current["display_name"],
+                    "stale_revision",
+                    409,
+                )
+        jid = str(uuid4())
+        with self.db:
+            self.book.record(rid, fp, "pairing", lid, job_id=jid)
+            self.db.execute(
+                "INSERT INTO operations VALUES(?,?,0,?)", (lid, address, rid)
+            )
+        self.work[lid] = asyncio.create_task(self.pair_task(b, lease, address))
+        return {"job_id": jid}
+
+    async def yield_scan(self, adapter: str) -> None:
+        task = self.scans.tasks.get(adapter)
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def pair_task(self, b: dict, lease: dict, address: str) -> None:
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        a = lease["adapter_id"]
+        rid = b["request_id"]
+        made = False
+        saved = False
+
+        def valid() -> bool:
+            return self.book.valid(lid) and a in self.scans.available()
+
+        try:
+            async with asyncio.timeout(40):
+                await self.yield_scan(a)
+                require(valid(), "lease_expired", 409)
+                self.scans.candidate(b, lease)
+                name = self.scans.found[b["candidate_id"]]["data"]["name"]
+                with self.pending(lid):
+                    made = await self.radio.pair(a, address, valid)
+                require(valid(), "lease_expired", 409)
+                display = alias(b.get("display_name"))
+                route = str(uuid4())
+                data = {
+                    "adapter_id": a,
+                    "device_key": lease["device_key"],
+                    "speaker_id": sid,
+                    "route_id": route,
+                    "bond_state": "paired",
+                    "name_revision": b["name_revision"],
+                    "device_name": name,
+                    "display_name": display,
+                    "name": display or name,
+                    "connection": "disconnected",
+                    "playback": "idle",
+                    "volume": 0.5,
+                    "muted": False,
+                    "error_code": None,
+                    "lease_id": None,
+                    "generation": None,
+                    "command_seq": None,
+                }
+                with self.db:
+                    old = self.db.execute(
+                        "SELECT body,owned FROM routes WHERE sid=?", (sid,)
+                    ).fetchone()
+                    owned = made or bool(
+                        old and old[1] and json.loads(old[0])["adapter_id"] == a
+                    )
+                    self.db.execute(
+                        "INSERT INTO routes VALUES(?,?,?,?,?) ON CONFLICT(sid) DO UPDATE SET body=excluded.body,address=excluded.address,owned=excluded.owned",
+                        (sid, lease["device_key"], json.dumps(data), address, owned),
+                    )
+                    self.book.finish(rid, "succeeded", speaker_id=sid, route_id=route)
+                saved = True
+                self.emit("speaker.added", data)
+        except (Exception, asyncio.CancelledError) as exc:
+            if not saved:
+                code = (
+                    exc.code
+                    if isinstance(exc, Fault)
+                    else "timeout"
+                    if isinstance(exc, TimeoutError)
+                    else "pairing_rejected"
+                )
+                with self.db:
+                    self.book.finish(
+                        rid,
+                        "cancelled"
+                        if isinstance(exc, asyncio.CancelledError)
+                        else "failed",
+                        code,
+                    )
+                if made:
+                    try:
+                        await self.radio.remove(a, address)
+                    except Exception:
+                        with self.db:
+                            self.book.finish(rid, "failed", "bond_cleanup_failed")
+        finally:
+            self.work.pop(lid, None)
+            self.release(lease)
+
+    def edit(self, sid: str, match: str | None, b: dict) -> dict:
+        current = self.speaker(sid)
+        require(match == current["route_id"], "route_mismatch", 412)
+        require(
+            not any(
+                x["device_key"] == current["device_key"] and x["purpose"] == "pair"
+                for x in self.book.live()
+            ),
+            "busy",
+            409,
+        )
+        revision = integer(b["name_revision"])
+        display = alias(b["display_name"])
+        if revision == current["name_revision"] and display == current["display_name"]:
+            return current
+        require(revision > current["name_revision"], "stale_revision", 409)
+        base = lookup(self.db, "SELECT body FROM routes WHERE sid=?", sid)
+        assert base
+        base.update(
+            display_name=display,
+            name=display or base["device_name"],
+            name_revision=revision,
+        )
+        with self.db:
+            self.db.execute(
+                "UPDATE routes SET body=? WHERE sid=?", (json.dumps(base), sid)
+            )
+        self.emit("speaker.updated", self.speaker(sid))
+        return self.speaker(sid)
+
+    async def delete(self, sid: str, match: str | None, unpair: bool) -> dict:
+        previous = lookup(
+            self.db,
+            "SELECT result FROM removed WHERE sid=? AND route=?",
+            uuid(sid),
+            match,
+        )
+        if previous:
+            return previous
+        s = self.speaker(sid)
+        require(s["route_id"] == match, "route_mismatch", 412)
+        a = s["adapter_id"]
+        require(
+            not self.maintenance
+            and a not in self.removing
+            and not any(x["device_key"] == s["device_key"] for x in self.book.live()),
+            "busy",
+            409,
+        )
+        address, owned = self.db.execute(
+            "SELECT address,owned FROM routes WHERE sid=?", (sid,)
+        ).fetchone()
+        result = {
+            "unpair_status": "not_requested"
+            if not unpair
+            else "unknown"
+            if owned
+            else "not_owned"
+        }
+        with self.db:
+            self.db.execute(
+                "INSERT INTO removed VALUES(?,?,?)", (match, sid, json.dumps(result))
+            )
+            self.db.execute("DELETE FROM routes WHERE sid=?", (sid,))
+        self.speakers.pop(sid, None)
+        self.emit("speaker.removed", {"speaker_id": sid, "route_id": match})
+        if unpair and owned:
+            self.removing.add(a)
+            try:
+                await self.radio.remove(a, address)
+                result["unpair_status"] = "succeeded"
+            except Exception:
+                result["unpair_status"] = "failed"
+            finally:
+                self.removing.discard(a)
+            with self.db:
+                self.db.execute(
+                    "UPDATE removed SET result=? WHERE route=?",
+                    (json.dumps(result), match),
+                )
+        return result
+
+    def command(self, sid: str, b: dict) -> dict:
+        rid = uuid(b["request_id"])
+        fp = signature({"speaker": sid, "command": b})
+        if self.book.request(rid, fp):
+            return {"request_id": rid}
+        lease = self.book.active(b, "playback")
+        lid = lease["lease_id"]
+        require(lease["speaker_id"] == sid, "route_mismatch", 412)
+        s = self.speaker(sid)
+        require(s["route_id"] == lease["route_id"], "route_mismatch", 412)
+        op = self.operation(lid)
+        seq = integer(b["command_seq"])
+        require(not op or seq > op[1], "stale_command", 409)
+        cmd = b["command"]
+        args = b["args"]
+        require(
+            isinstance(args, dict)
+            and cmd
+            in (
+                "stop",
+                "disconnect",
+                "switch_to",
+                "connect",
+                "play_url",
+                "pause",
+                "resume",
+                "volume_set",
+                "mute_set",
+            )
+        )
+        if cmd == "switch_to":
+            require(args["expected_active_id"] == sid, "busy", 409)
+        if cmd == "volume_set":
+            require(type(args["volume"]) in (float, int) and 0 <= args["volume"] <= 1)
+        if cmd == "mute_set":
+            require(type(args["muted"]) is bool)
+        if cmd == "play_url":
+            require(isinstance(args["url"], str))
+            volume = args.get("volume", 0)
+            require(type(volume) in (float, int) and 0 <= volume <= 1)
+            require(type(args.get("muted", False)) is bool)
+        address = self.db.execute(
+            "SELECT address FROM routes WHERE sid=?", (sid,)
+        ).fetchone()[0]
+        with self.db:
+            self.book.record(rid, fp, "command", lid)
+            self.db.execute(
+                "INSERT OR REPLACE INTO operations VALUES(?,?,?,?)",
+                (lid, address, seq, rid),
+            )
+        if cmd in ("stop", "disconnect", "switch_to"):
+            self.stopping[lid] = (b, sid)
+            self.release(lease)
+        else:
+            if cmd == "play_url":
+                self.playing[lid] = rid
+                for task in self.tasks.get(lid, set()):
+                    if not task.cancelling():
+                        task.cancel()
+            task = asyncio.create_task(self.serial(lease, address, b))
+            self.track(lid, task, b, sid)
+        return {"request_id": rid}
+
+    def finish_command(self, b: dict, sid: str, code: str | None) -> None:
+        with self.db:
+            self.book.finish(
+                b["request_id"],
+                "cancelled"
+                if code == "cancelled"
+                else "failed"
+                if code
+                else "succeeded",
+                code,
+            )
+        self.emit(
+            "command.finished",
+            dict(
+                speaker_id=sid,
+                error_code=code,
+                **{
+                    k: b[k]
+                    for k in ("request_id", "lease_id", "generation", "command_seq")
+                },
+            ),
+        )
+
+    async def serial(self, lease: dict, address: str, b: dict) -> None:
+        async with self.locks.setdefault(lease["lease_id"], asyncio.Lock()):
+            await self.execute(lease, address, b)
+
+    def observe(self, lease: dict, rid: str, changes: dict) -> None:
+        """Reports from an earlier track or a closing lease change nothing."""
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        if not self.book.valid(lid) or self.playing.get(lid) != rid:
+            return
+        if changes.get("ended"):
+            task = asyncio.create_task(self.finish_playback(lease, rid, changes))
+            self.endings.add(task)
+            task.add_done_callback(self.endings.discard)
+            return
+        self.speakers.setdefault(sid, {}).update(
+            {k: v for k, v in changes.items() if k in ("volume", "muted", "playback")}
+        )
+        self.emit("speaker.updated", self.speaker(sid))
+
+    async def finish_playback(self, lease: dict, rid: str, changes: dict) -> None:
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        lock = self.locks.get(lid)
+        if not lock:
+            return
+        # Let the play command publish its own result first.
+        async with lock:
+            if self.playing.get(lid) != rid or not self.book.valid(lid):
+                return
+            self.speakers.setdefault(sid, {}).update(
+                playback="idle", error_code=changes["error_code"]
+            )
+            self.emit("speaker.updated", self.speaker(sid))
+            self.release(lease)
+
+    async def execute(self, lease: dict, address: str, b: dict) -> None:
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        a = lease["adapter_id"]
+        cmd = b["command"]
+        args = b["args"]
+
+        def valid() -> bool:
+            return self.book.valid(lid) and a in self.scans.available()
+
+        def current() -> dict:
+            return {
+                "connection": "connected",
+                "lease_id": lid,
+                "generation": lease["generation"],
+                "command_seq": b["command_seq"],
+            }
+
+        try:
+            if cmd == "play_url":
+                # Reject before the radio is touched.
+                session = self.runtime.store.session()
+                allowed(args["url"], session.origins if session else [])
+            await self.yield_scan(a)
+            require(valid(), "lease_expired", 409)
+            audio = self.runtime.audio
+            if cmd != "connect" and not audio:
+                raise Fault("sink_missing")
+            if (
+                cmd in ("connect", "play_url")
+                and self.speaker(sid)["connection"] != "connected"
+            ):
+                self.connect_deadline[lid] = self.runtime.clock() + 20
+                async with asyncio.timeout(20):
+                    with self.pending(lid):
+                        await self.radio.connect(a, address, valid)
+                if self.runtime.clock() >= self.connect_deadline.pop(lid):
+                    raise TimeoutError
+                require(valid(), "lease_expired", 409)
+            state = self.speakers.setdefault(sid, {})
+            if cmd != "connect":
+                assert audio
+                require(valid(), "lease_expired", 409)
+                if cmd == "play_url":
+                    before = self.speaker(sid)
+                    args = {
+                        "volume": before["volume"],
+                        "muted": before["muted"],
+                        **args,
+                    }
+                    state.update(current(), playback="buffering", error_code=None)
+                    self.emit("speaker.updated", self.speaker(sid))
+                changes = await audio.command(
+                    sid,
+                    a,
+                    address,
+                    cmd,
+                    args,
+                    valid,
+                    lambda changes: self.observe(lease, b["request_id"], changes),
+                )
+                require(valid(), "lease_expired", 409)
+                state.update(
+                    {
+                        k: v
+                        for k, v in changes.items()
+                        if k in ("volume", "muted", "playback")
+                    }
+                )
+            state.update(current())
+            self.emit("speaker.updated", self.speaker(sid))
+            self.finish_command(b, sid, None)
+        except asyncio.CancelledError:
+            expired = self.runtime.clock() >= self.connect_deadline.get(
+                lid, float("inf")
+            )
+            if expired:
+                self.speakers.setdefault(sid, {}).update(error_code="timeout")
+            self.finish_command(b, sid, "timeout" if expired else "cancelled")
+        except Exception as exc:
+            code = (
+                exc.code
+                if isinstance(exc, Fault)
+                else "timeout"
+                if isinstance(exc, TimeoutError)
+                else "playback_failed"
+            )
+            # The watcher may release an overdue connect before it settles here.
+            overdue = self.runtime.clock() >= self.connect_deadline.get(
+                lid, float("inf")
+            )
+            if overdue or self.book.valid(lid):
+                self.speakers.setdefault(sid, {}).update(
+                    playback="idle", error_code=code
+                )
+            self.finish_command(b, sid, code)
+            self.release(lease)
+        finally:
+            self.connect_deadline.pop(lid, None)
+            if self.work.get(lid) is asyncio.current_task():
+                self.work.pop(lid, None)

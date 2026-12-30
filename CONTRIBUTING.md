@@ -1,0 +1,23 @@
+# Contributing
+
+Use a Linux user account with uv, OpenSSL and dbus-daemon. Read [the design](DESIGN.md) and [acceptance tasks](TASKS.md). Use synthetic devices and isolated data directories. Keep enrollment data, recordings and addresses out of commits and CI output.
+
+```sh
+uv sync --locked --python 3.14
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked mypy src
+uv run --locked python -m pytest -q
+```
+
+Repeat with Python 3.12. See [CI](.github/workflows/ci.yml) for the minimum dependency and clean wheel checks. Run actionlint after workflow changes.
+
+## Virtual audio
+
+On Debian trixie install pipewire, pipewire-bin, wireplumber, mpv and ffmpeg. In Docker use `--init` so orphaned children are reaped. Run `uv run --locked python tools/audio_smoke.py`. The script starts a private D-Bus and PipeWire session. It measures virtual outputs and simulates Bluetooth devices.
+
+## ARM64 rehearsal
+
+On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass a stable candidate tag check. Never distribute these files.
+
+With an active user systemd session run `.venv/bin/python tools/install_smoke.py dist/bluadio` to check installation in a temporary home. Record missing coverage and independently review sensitive changes as described in TASKS.md.

@@ -1,0 +1,409 @@
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from test_proxy import command, lab, register  # noqa: F401
+
+from bluadio import player as players
+from bluadio.graph import DEVICE, LINK, NODE, Graph, Sink
+from bluadio.ledger import Fault
+from bluadio.media import allowed, fetch
+from bluadio.player import Playback, Player
+
+ORIGIN = "https://ha.example"
+ADDRESS = "12:34:56:78:90:AB"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://ha.example/a",
+        "https://ha.example:8443/a",
+        "https://ha.example.evil/a",
+        "https://ha.example@evil.example/a",
+        "https://user@ha.example/a",
+        "https://evil.example\\@ha.example/a",
+        "https://ha.example/a\n",
+        "file:///etc/passwd",
+        "//ha.example/a",
+        "https://ha.example:bad/a",
+        "",
+    ],
+)
+def test_denied_urls(url):
+    with pytest.raises(Fault, match="origin_denied") as caught:
+        allowed(url, [ORIGIN])
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+def test_signed_url_is_kept():
+    url = ORIGIN + "/api/tts/a.mp3?authSig=a.b-c_d%2Be"
+    assert str(allowed(url, [ORIGIN])) == url
+
+
+async def test_redirect_uses_current_policy():
+    hits = []
+
+    async def serve(r):
+        hits.append((r.path, r.headers.get("Authorization"), r.headers.get("Cookie")))
+        if r.path == "/loop":
+            raise web.HTTPFound("/loop")
+        if r.path == "/start":
+            reply = web.HTTPFound("/audio")
+            reply.set_cookie("a", "b")
+            raise reply
+        return web.Response(body=b"abc", content_type="audio/mpeg")
+
+    app = web.Application()
+    app.router.add_get("/{x}", serve)
+    async with TestServer(app) as server:
+        base = str(server.make_url("/")).rstrip("/")
+        got = []
+
+        async def write(chunk):
+            got.append(chunk)
+
+        await fetch(base + "/start", lambda: [base], write)
+        assert b"".join(got) == b"abc"
+        assert hits == [("/start", None, None), ("/audio", None, None)]
+        with pytest.raises(Fault, match="playback_failed"):
+            await fetch(base + "/loop", lambda: [base], write)
+        # Permission withdrawn while the first response was in flight.
+        policies = iter([[base], []])
+        hits.clear()
+        with pytest.raises(Fault, match="origin_denied"):
+            await fetch(base + "/start", lambda: next(policies), write)
+        assert len(hits) == 1
+    with pytest.raises(Fault, match="playback_failed"):
+        await fetch(base + "/gone", lambda: [base], write)
+
+
+def node(i, **props):
+    return {
+        "id": i,
+        "type": NODE,
+        "info": {"props": {k.replace("__", "."): v for k, v in props.items()}},
+    }
+
+
+def link(i, a, b):
+    return {"id": i, "type": LINK, "info": {"output-node-id": a, "input-node-id": b}}
+
+
+def speaker(i, device, profile="a2dp-sink"):
+    return node(
+        i,
+        node__name=f"bluez_output.{i}",
+        object__serial=i,
+        media__class="Audio/Sink",
+        device__id=device,
+        api__bluez5__address=ADDRESS,
+        api__bluez5__profile=profile,
+    )
+
+
+def device(i, adapter):
+    path = f"/org/bluez/{adapter}/dev_x"
+    return {
+        "id": i,
+        "type": DEVICE,
+        "info": {"props": {"api.bluez5.path": path}},
+    }
+
+
+def test_sink_matches_controller_and_profile():
+    g = Graph()
+    g.apply([device(1, "hci0"), device(2, "hci1"), speaker(3, 1), speaker(4, 2)])
+    assert g.sink("/org/bluez/hci0", ADDRESS).id == 3
+    assert g.sink("/org/bluez/hci1", ADDRESS.lower()).id == 4
+    assert not g.sink("/org/bluez/hci", ADDRESS)
+    assert not g.sink("/org/bluez/hci0", "12:34:56:78:90:AC")
+    g.apply([speaker(3, 1, "headset-head-unit"), {"id": 4, "info": None}])
+    assert not g.sink("/org/bluez/hci0", ADDRESS)
+    assert not g.sink("/org/bluez/hci1", ADDRESS)
+    # The same address without a known controller cannot be verified.
+    g.apply([speaker(5, 99)])
+    assert not g.sink("/org/bluez/hci0", ADDRESS)
+
+
+def test_link_verification():
+    g = Graph()
+    g.apply([device(1, "hci0"), speaker(3, 1), node(9, bluadio__playback="t")])
+    sink = Sink(3, "bluez_output.3", 3, 1)
+    assert g.present(sink) and not g.linked("t", sink) and not g.linked("x", sink)
+    g.apply([link(20, 9, 3)])
+    assert g.linked("t", sink)
+    g.apply([link(21, 9, 8)])
+    with pytest.raises(Fault, match="sink_missing"):
+        g.linked("t", sink)
+    g.apply([{"id": 21, "info": None}, {"id": 20, "info": None}])
+
+    front = {"node__link-group": "g", "bluez5__sink-loopback": True}
+    g.apply(
+        [
+            node(10, device__id=1, **front),
+            node(11, **front),
+            link(22, 9, 10),
+        ]
+    )
+    assert not g.linked("t", sink)
+    g.apply([link(23, 11, 3)])
+    assert g.linked("t", sink)
+    g.apply([link(24, 11, 8)])
+    with pytest.raises(Fault, match="sink_missing"):
+        g.linked("t", sink)
+    g.apply([node(10, device__id=2, **front), {"id": 24, "info": None}])
+    with pytest.raises(Fault, match="sink_missing"):
+        g.linked("t", sink)
+    # A reused object ID is not the speaker that was verified.
+    g.apply([node(3, node__name="bluez_output.3", object__serial=77)])
+    assert not g.present(sink)
+
+
+async def playing(x):
+    """Start one playback and keep the backend's report callback."""
+    grant = await register(x)
+    x.p.acquire(grant, x.controller)
+    reports = []
+
+    async def backend(sid, a, address, cmd, args, valid, report):
+        reports.append((args, report))
+        return {"playback": "playing"} if cmd == "play_url" else {}
+
+    x.radio.command = backend
+    body = command(grant)
+    x.p.command(grant["speaker_id"], body)
+    await x.p.work[grant["lease_id"]]
+    return grant, body, reports
+
+
+async def wait_released(proxy, lease_id):
+    async with asyncio.timeout(2):
+        while proxy.book.get(lease_id)["status"] != "released":
+            await asyncio.sleep(0.005)
+
+
+async def test_natural_end_releases(lab):  # noqa: F811
+    x = await lab()
+    grant, _, reports = await playing(x)
+    sid = grant["speaker_id"]
+    assert reports[0][0] == {
+        "url": "https://ha.example/secret-url",
+        "volume": 0.5,
+        "muted": False,
+    }
+    assert x.p.speaker(sid)["playback"] == "playing"
+    reports[0][1]({"playback": "idle", "ended": True, "error_code": None})
+    await wait_released(x.p, grant["lease_id"])
+    assert x.p.book.get(grant["lease_id"])["status"] == "released"
+    assert x.p.speaker(sid)["error_code"] is None
+    seen = len(x.events)
+    reports[0][1]({"playback": "playing"})
+    assert len(x.events) == seen
+
+
+async def test_replaced_track_cannot_end_new_one(lab):  # noqa: F811
+    x = await lab()
+    grant, _, reports = await playing(x)
+    sid = grant["speaker_id"]
+    x.p.command(sid, command(grant, 2))
+    old = reports[0][1]
+    old({"playback": "idle", "ended": True, "error_code": "sink_missing"})
+    await x.p.work[grant["lease_id"]]
+    old({"playback": "idle", "ended": True, "error_code": "sink_missing"})
+    await asyncio.sleep(0.01)
+    s = x.p.speaker(sid)
+    assert (s["playback"], s["command_seq"], s["error_code"]) == ("playing", 2, None)
+    assert x.p.book.get(grant["lease_id"])["status"] == "active"
+
+
+async def test_failure_is_kept_after_release(lab):  # noqa: F811
+    x = await lab()
+    grant, _, reports = await playing(x)
+    x.radio.confirm = False
+    reports[0][1]({"playback": "idle", "ended": True, "error_code": "sink_missing"})
+    await asyncio.sleep(0.01)
+    for _ in range(3):
+        x.p.tick(False, False)
+        await asyncio.sleep(0.01)
+    x.radio.confirm = True
+    x.p.tick(False, False)
+    await wait_released(x.p, grant["lease_id"])
+    s = x.p.speaker(grant["speaker_id"])
+    assert (s["error_code"], s["connection"]) == ("sink_missing", "disconnected")
+    states = [
+        d["status"]
+        for k, d in x.events
+        if k == "lease.updated" and d["lease_id"] == grant["lease_id"]
+    ]
+    assert states == ["active", "draining", "released"]
+
+
+async def test_denied_source_never_connects(lab):  # noqa: F811
+    x = await lab()
+    grant = await register(x)
+    x.p.acquire(grant, x.controller)
+    body = command(grant)
+    body["args"] = {"url": "https://evil.example/a", "volume": 1, "muted": False}
+    x.p.command(grant["speaker_id"], body)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.book.request(body["request_id"])["error_code"] == "origin_denied"
+    assert not x.radio.connections and not x.radio.plays
+
+
+@pytest.mark.parametrize("extra", [{"volume": 1.1}, {"volume": True}, {"muted": 0}])
+async def test_invalid_play_arguments(lab, extra):  # noqa: F811
+    x = await lab()
+    grant = await register(x)
+    x.p.acquire(grant, x.controller)
+    body = command(grant)
+    body["args"].update(extra)
+    with pytest.raises(Fault, match="invalid_argument"):
+        x.p.command(grant["speaker_id"], body)
+    assert not x.p.book.request(body["request_id"])
+
+
+async def test_early_end_follows_command_result(lab):  # noqa: F811
+    x = await lab()
+    grant = await register(x)
+    x.p.acquire(grant, x.controller)
+
+    async def blip(sid, a, address, cmd, args, valid, report):
+        report({"playback": "idle", "ended": True, "error_code": None})
+        await asyncio.sleep(0)
+        return {"playback": "playing"}
+
+    x.radio.command = blip
+    x.events.clear()
+    x.p.command(grant["speaker_id"], command(grant))
+    await wait_released(x.p, grant["lease_id"])
+    states = [
+        d["playback"]
+        for k, d in x.events
+        if k == "speaker.updated" and d["lease_id"] == grant["lease_id"]
+    ]
+    assert states == ["buffering", "playing", "idle"]
+    assert x.p.book.get(grant["lease_id"])["status"] == "released"
+
+
+class Stuck:
+    """A process that ignores SIGKILL until told otherwise."""
+
+    returncode = None
+
+    def __init__(self):
+        self.gone = asyncio.Event()
+        self.kill = Mock()
+
+    async def wait(self):
+        await self.gone.wait()
+        self.returncode = -9
+
+
+def backend(monkeypatch, play):
+    monkeypatch.setattr(players, "EXIT", 0.05)
+    monkeypatch.setattr(Playback, "play", play)
+    player = Player(lambda a: "/org/bluez/hci0", lambda: [])
+    reports = []
+
+    async def send(cmd, **args):
+        return await player.command(
+            "s", "a", ADDRESS, cmd, args, lambda: True, reports.append
+        )
+
+    return player, reports, send
+
+
+async def test_unreaped_process_is_never_confirmed(monkeypatch):
+    process = Stuck()
+    over = asyncio.Event()
+
+    async def play(self):
+        self.process = process
+        self.start()
+        await over.wait()
+
+    player, reports, send = backend(monkeypatch, play)
+    await send("play_url", url="", volume=1, muted=False)
+    over.set()
+    async with asyncio.timeout(1):
+        while not process.kill.called:
+            await asyncio.sleep(0)
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            await player.stop("s")
+        assert "s" in player.active
+    with pytest.raises(TimeoutError):
+        await send("play_url", url="", volume=1, muted=False)
+    process.gone.set()
+    await player.stop("s")
+    assert not player.active and process.returncode == -9 and not reports
+
+
+async def test_commands_around_the_end_do_not_fail(monkeypatch):
+    async def play(self):
+        self.writer = Mock()
+        self.start()
+        await asyncio.Event().wait()
+
+    player, _, send = backend(monkeypatch, play)
+    await send("play_url", url="", volume=1, muted=False)
+    playback = player.active["s"]
+    inflight = asyncio.create_task(send("volume_set", volume=0.3))
+    await asyncio.sleep(0)
+    assert playback.replies
+    playback.finish()
+    assert await asyncio.wait_for(inflight, 0.5) == {"volume": 0.3}
+    playback.writer.write.reset_mock()
+    assert await send("volume_set", volume=0.2) == {"volume": 0.2}
+    assert await send("mute_set", muted=True) == {"muted": True}
+    assert await send("pause") == {} and await send("resume") == {}
+    assert not playback.writer.write.called
+    await player.stop("s")
+
+
+async def test_overlapping_stop_keeps_newer_playback():
+    player = Player(lambda a: "", lambda: [])
+    newer = Mock()
+
+    async def close():
+        player.active["s"] = newer
+
+    player.active["s"] = Mock(close=AsyncMock(side_effect=close))
+    await player.stop("s")
+    assert player.active["s"] is newer
+
+
+async def test_overdue_connect_settling_after_release(lab):  # noqa: F811
+    x = await lab()
+    grant = await register(x)
+    x.p.acquire(grant, x.controller)
+    started = asyncio.Event()
+    settle = asyncio.Event()
+
+    async def connect(a, address, valid):
+        started.set()
+        while not settle.is_set():
+            try:
+                await settle.wait()
+            except asyncio.CancelledError:
+                pass
+        raise TimeoutError
+
+    x.radio.connect = connect
+    body = command(grant)
+    lid = grant["lease_id"]
+    x.p.command(grant["speaker_id"], body)
+    await asyncio.wait_for(started.wait(), 1)
+    # Expire the connect without expiring the lease.
+    x.clock[0] = 14
+    x.p.book.renew(lid, grant)
+    x.clock[0] = 20
+    x.p.tick(False, False)
+    assert x.p.book.get(lid)["status"] == "draining"
+    settle.set()
+    await x.p.wait_release(lid)
+    assert x.p.book.request(body["request_id"])["error_code"] == "timeout"
+    assert x.p.speaker(grant["speaker_id"])["error_code"] == "timeout"

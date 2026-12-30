@@ -1,0 +1,45 @@
+name: ARM64 package rehearsal
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full SHA of the selected branch or tag
+        required: true
+        type: string
+      tag:
+        description: Optional stable tag for the version gate (empty for dev smoke)
+        type: string
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          python-version: '3.14'
+          enable-cache: false
+      - name: Check the selected revision
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Build and exercise the archive with a disposable key
+        env:
+          CANDIDATE_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test -z "$CANDIDATE_TAG" || test "$CANDIDATE_TAG" = "$GITHUB_REF_NAME"
+            export CANDIDATE_TAG="$GITHUB_REF_NAME"
+          fi
+          sh tools/build-linux.sh
+          .venv/bin/python tools/package_smoke.py
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          systemctl --user show-environment >/dev/null || {
+            echo 'Use an ARM64 runner with a user systemd session.' >&2
+            exit 1
+          }
+          .venv/bin/python tools/install_smoke.py dist/bluadio

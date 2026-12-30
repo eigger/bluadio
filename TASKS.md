@@ -55,14 +55,24 @@
 
 ## S0. 저장소 준비
 
-- [ ] 기존 Git 상태와 지침을 읽고 사용자 파일을 보존한다. 로컬 Git 초기화가 필요하면 문서 3개와 최소 제외 규칙을 검토해 첫 커밋을 만든다. 키·녹음·빌드 폴더가 포함되지 않아야 한다.
-- [ ] 최초 push 전에 eigger/bluadio 원격과 가시성을 확인해 연결한다. 최초 push 후 기본 브랜치, 이슈, Actions 권한, 릴리스 정책을 기록한다. 이후 변경은 작업 브랜치에서 진행한다.
+- [x] 기존 Git 상태와 지침을 읽고 사용자 파일을 보존한다. 로컬 Git 초기화가 필요하면 문서 3개와 최소 제외 규칙을 검토해 첫 커밋을 만든다. 키·녹음·빌드 폴더가 포함되지 않아야 한다.
+- [x] 최초 push 전에 eigger/bluadio 원격과 가시성을 확인해 연결한다. 최초 push 후 기본 브랜치, 이슈, Actions 권한, 릴리스 정책을 기록한다. 이후 변경은 작업 브랜치에서 진행한다.
+
+로컬 main 9ae8028, development 분기. 사용자 승인 후 gh repo create로 eigger/bluadio 생성, PUBLIC 및 isEmpty=true와 origin 확인.
+
+2026-12-30 사용자 승인 후 첫 push. main 9ae8028, development e49f115이며 원격 SHA와 로컬이 일치한다. 기본 브랜치는 main, 이슈 사용, Actions 기본 권한 read다. 릴리스 정책은 아래 태그 보호 규칙을 따른다. 태그와 릴리스는 만들지 않았다. push 전 전체 이력에서 비밀값과 실제 장치 주소가 없음을 확인했다.
+
+### GitHub 정책 확인
+
+사용자 승인 범위에서 eigger/chirp의 master 보호 및 eigger/blesession의 main 보호·릴리스 규칙을 비교했다. eigger/bluadio에 Protect release tags 규칙 30848122를 추가했다. refs/tags/v* 수정·삭제 금지, 우회 주체 없음, active 확인. Actions 기본 권한 read 유지, can_approve_pull_request_reviews=false 적용 후 재조회했다. 태그·릴리스는 수행하지 않았다. 기본 브랜치 main의 보호는 아직 없다. 필수 CI 검사 이름을 S6 실행 후 확인해 보호 설정을 마친다.
 
 ## S1. 실행 뼈대와 계약
 
 - [ ] pyproject.toml, src/bluadio, tests, CLI와 설정 경로를 만든다. Python 하한과 지원 OS는 실제 번들 시험으로 고정한다. 설정 없는 빈 환경에서 시작·종료와 버전 표시를 확인한다.
-- [ ] API v1의 HTTP 경로 22개와 이벤트 예시를 버전 관리한다. 정상 응답, 401·403·404·409·412·422, 순서 누락, 만료, 중복 ID를 포함한다. H2가 참조할 커밋과 비밀 없는 fixture를 제공한다.
-- [ ] 시계, 상태 저장소, BlueZ, 오디오, 업데이트 실행기를 대체 가능한 경계로 분리하고 테스트에서 실제 호스트를 변경하지 않는지 확인한다.
+- [x] API v1의 HTTP 경로 22개와 이벤트 예시를 버전 관리한다. 정상 응답, 401·403·404·409·412·422, 순서 누락, 만료, 중복 ID를 포함한다. H2가 참조할 커밋과 비밀 없는 fixture를 제공한다.
+- [x] 시계, 상태 저장소, BlueZ, 오디오, 업데이트 실행기를 대체 가능한 경계로 분리하고 테스트에서 실제 호스트를 변경하지 않는지 확인한다.
+
+H2 인수 기준은 로컬 3c3af75의 tests/fixtures/v1.json과 DESIGN.md S1 전송 형식 보충. tools/examples.py로 재생성한다. HTTP 22조합과 예시를 고정했으며 실제 구현 범위는 별도다. WSL2 Ubuntu x86_64 Python 3.14.4에서 uv sync 후 ruff check ., ruff format --check ., mypy src, pytest -q (3 passed). 빈 경로에서 CLI 버전과 SIGTERM 종료, 재시작 ID 유지, 가짜 장치 무호출 확인. Python 3.12 하한은 잠정이며 OS별 번들 미검증.
 
 ## S2. 설치 기반과 프록시 등록
 
@@ -70,11 +80,39 @@
 - [ ] mDNS, HTTPS 등록, 토큰 범위와 폐기, WebSocket snapshot·증분 이벤트, status/enroll/revoke/doctor를 구현한다. HA 미연결 상태에서는 임의 스캔과 연결을 시작하지 않는다.
 - [ ] installer와 사용자 systemd 유닛의 사전 검사, 설치 내역, 이전 버전 복원, uninstall 및 --keep-data를 구현한다. 일반 사용자 실행과 반복 제거를 시험한다.
 
+S2 진행 기록 / 6c38ac3 → 42c3a40 / Codex 구현, 별도 Codex 검토자 review가 인증·권한 변경을 정적 독립 검토. 다중 WebSocket 순차 종료 지연을 동시 종료로 수정. WSL2 Ubuntu Python 3.14.4에서 ruff check ., ruff format --check ., mypy src, pytest -q 6 passed, uv build --wheel --offline 성공. 임시 OpenSSL 인증서와 모의 HA로 HTTPS 지문 고정, 코드 만료·5회 제한, 타 관리자·다른 키 거부, 재인증과 폐기, snapshot 일치와 평문 거부 확인. 다중 종료는 모의 연결 3개로 검증. 실제 HA 공동 시험과 ARM64 번들은 미실행.
+
+S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토자 review가 영속화와 권한 변경을 독립 검토. 원격 DELETE가 로컬 코드까지 무효화한 문제와 복원한 SQLite 파일 권한·링크 검증 누락을 수정하고 변경분 재검토 완료. 로컬 revoke는 코드도 폐기한다.
+
+- WSL2 Ubuntu x86_64 Python 3.14.4에서 ruff check ., ruff format --check ., mypy src, pytest -q 22 passed, uv build --wheel --offline 성공. v1 DB 마이그레이션, 트랜잭션 도중 os._exit 이후 복구, 인증서 손실·교체 시 자동 신뢰 거부, 모의 IPv4 mDNS 광고·해제 확인. 실제 LAN, 전원 차단, OS 재부팅, 재설치, Pi 시험은 남았다.
+- 서비스 2ce2c46 + hass-bluadio 4b50698 api.py. 서비스 CLI가 PATH에 있는 상태에서 각 HA 환경의 python -B tools/ha_smoke.py ../hass-bluadio/custom_components/bluadio/api.py 실행. HA 2026.6.4, 2026.10.4, 2026.12.4 모두 HTTPS 등록, REST와 WS snapshot, discovery.settings, 재시작 후 지문·토큰 유지, 로컬 폐기 후 401 통과. 실제 클라이언트 전송 계층만 사용했다. 전체 HA 설정 흐름과 B01~B08은 미실행.
+- H2 참고 변경. 7fb793f fixture에서 예시 hci0를 adapter-demo로 바꾸고 설계의 어댑터 필드를 보충했다. 메서드와 경로는 동일하다. 현재 HA는 최초 지문과 코드 모두 입력한다. 사용자 요청에 따라 HA가 등록 전 인증서 지문을 자동 표시하고 사용자가 대조·확인 후 코드만 입력하도록 상대 프로젝트에 반영 필요. 확인 전 코드를 전송하지 않는다.
+- 개발 실행은 uv sync --locked 후 uv run bluadio serve, 별도 터미널에서 uv run bluadio enroll 또는 status, doctor, revoke. 기본 127.0.0.1:8787, LAN 시험 시 --host에 해당 IPv4를 지정한다. 등록값을 로그에 남기지 않는다. 인증서는 최초 자동 생성·보존까지 구현했다. 인증서 교체 절차와 장기 갱신 정책은 미확정이다.
+
+### S2 사용자 설치와 자동 시작 시험
+
+- [x] 1ab31be → 6b1d28c → 530e470에서 Linux 단일 실행 파일, install/preflight/uninstall, 사용자 systemd 유닛과 default.target.wants, 시작 실패 시 이번 설치 철회, 등록 정보 제외 보존, 일반 사용자 재설치와 반복 제거 시험을 구현했다. [시험 안내](INSTALL.ko.md)
+- Codex 구현, 별도 Codex 검토자 review가 파일 변경 범위와 중단 복구를 정적 독립 검토했다. 유닛 파일 유실 시에도 실제 systemd FragmentPath와 상태를 확인하도록 수정하고 상위 디렉터리 쓰기 권한과 소유자를 검사했다. 표식 기록 중 중단 문제는 표식 포함 디렉터리의 원자적 게시로 수정했다. 세 지적 모두 변경분 재검토 완료.
+- WSL2 Ubuntu 26.04 x86_64 Python 3.14.4, 530e470에서 ruff check ., ruff format --check ., mypy src, pytest -q 46 passed. sh tools/build-linux.sh 후 python tools/install_smoke.py dist/bluadio 통과. systemd-analyze --user verify와 systemd-run --user 임시 유닛으로 실제 실행 파일과 HTTPS 401 응답, 인증서 대조, 재시작 지문 유지, --keep-data 후 지문 교체, 기본 제거와 반복 제거 확인. 첫 수동 시험은 PrivateTmp로 /tmp 소켓이 격리돼 실패했다. 사용자 런타임 경로로 변경해 재검증했다.
+- 호스트 사전 검사에서 BlueZ, PipeWire, WirePlumber, Bluetooth 오디오 플러그인이 확인되지 않아 실제 상시 설치를 하지 않았다. 시험 전후 Linger=no. 자동 시작 링크와 권한 분기, 실패·중단은 격리 시험이며 실제 로그인 전 부팅과 LAN 광고, ARM64/MPV 번들, 서명된 버전 전환·이전 버전 복원은 미검증이다. S2 상위 체크 유지. 이번 변경은 API 계약에 영향이 없으며 HA 공동 인수 시험은 별도다.
+
 ## S3. 검색·등록과 단일 실행
 
-- [ ] 내장·USB 어댑터 열거, 자동·수동 검색 공유, 후보 만료, 승인된 Just Works 페어링과 취소를 구현한다. 가짜 BlueZ 호출 기록에서 승인 전 Pair와 Connect가 0회여야 한다.
-- [ ] device_key, speaker_id, route_id와 name_revision 저장, 이름 수정·등록 삭제·선택적 bond 해제를 구현한다. 늦게 온 삭제가 새 경로를 건드리지 않아야 한다.
-- [ ] 임대 발급·갱신·취소·종료, 어댑터 용량, 영속 요청 중복 제거와 command_seq를 구현한다. 가짜 시계로 15초 만료, 20초 연결, 생성 전 취소, 재시작과 지연 명령을 시험한다.
+- [x] 내장·USB 어댑터 열거, 자동·수동 검색 공유, 후보 만료, 승인된 Just Works 페어링과 취소를 구현한다. 가짜 BlueZ 호출 기록에서 승인 전 Pair와 Connect가 0회여야 한다.
+- [x] device_key, speaker_id, route_id와 name_revision 저장, 이름 수정·등록 삭제·선택적 bond 해제를 구현한다. 늦게 온 삭제가 새 경로를 건드리지 않아야 한다.
+- [x] 임대 발급·갱신·취소·종료, 어댑터 용량, 영속 요청 중복 제거와 command_seq를 구현한다. 가짜 시계로 15초 만료, 20초 연결, 생성 전 취소, 재시작과 지연 명령을 시험한다.
+
+### S3 구현 및 모의 검증 근거
+
+체크 범위는 서비스 코드와 모의 시험이다. 실기기 및 실제 오디오 출력을 승인한 결과로 사용하지 않는다.
+
+- 서비스 04a2968 → f0371a1 → 066c1ff / Codex 구현, 별도 Codex 검토자 review의 읽기 전용 독립 리뷰. BlueZ 연결 대기 취소 직후의 잘못된 종료 확인, 정지 직전 접수된 명령의 pending 잔류와 정지 조기 성공, 외부 Pair까지 취소할 위험을 수정했다. 재검토에서 중복 취소 시 격리 기록 유실을 발견해 재수정했다. 마지막 변경분 재검토에서 추가 중대 지적 없음.
+- WSL2 Ubuntu x86_64, Python 3.14.7, dbus-fast 5.2.0. ruff check ., ruff format --check ., mypy src, pytest -q 67 passed. uv pip check는 셸 변수 전달 오류로 첫 실행이 실패했고 가상환경 Python 경로를 명시해 30개 패키지 적합 확인. sh tools/build-linux.sh와 python tools/install_smoke.py dist/bluadio로 갱신된 단일 파일의 격리 설치·제거 재검증 통과.
+- tests/test_bluez.py에서 독립 dbus-daemon과 모의 org.bluez를 사용했다. BR/EDR 필터, RSSI 신호, 승인 전 Pair·ConnectProfile 0회, 기존 bond 재사용, 지정 대상 이외의 Agent 요청과 PIN 거부, 연결 대기 취소를 검증했다. 실제 컨트롤러의 Classic 지원·내장/USB 구분과 이어지는 프로필 동작은 실기기 확인 대상이다.
+- tests/test_proxy.py에서 자동·수동 공유, 만료·취소, 동일 스피커 3개 경로, 같은 이름의 두 기기와 어댑터별 점유, 세대·명령 역전, 변경된 중복 ID, 생성 전 취소, 15초 만료·갱신·20초 대기 한도, USB 제거, 재시작 후 unknown 및 격리, 과거 삭제 재전송과 별칭을 검증했다. 실제 MPV는 아직 연결하지 않았다. 오디오 백엔드가 없으면 play_url은 sink_missing으로 종료한다.
+- 서비스 066c1ff + hass-bluadio 6e363b7. 각 HA 환경에서 PYTHONPATH=src:tests python -B tools/ha_proxy_smoke.py ../hass-bluadio/custom_components/bluadio 실행. HA 2026.6.4, 2026.10.4, 2026.12.4 통과. 실제 api.Client와 sessions.Sessions, 독립 HTTPS/WS 3개, 서비스별 SQLite 사용. HA 저장소와 엔트리, BlueZ·오디오는 대역이다. 3개 경로의 동일 키, 승인 전 연결 0회, 중복 페어링 요청당 job 하나, 선택 경로만 재생 호출 1회, 종료 미확인 인계 차단 후 확인 시 인계 성공을 확인했다. 전체 HA UI·재부팅·실제 재생을 포함한 B01~B08은 미완료다.
+- HA 연동 메모. 생성보다 DELETE가 먼저 오면 서비스가 알 수 있는 lease_id, bridge_id, generation, device_key로 취소를 영속화한다. 기존 HA Sessions.matches는 이 경우에도 speaker_id, adapter_id까지 요구해 안전하게 격리하지만 자동 복구가 막힐 수 있다. 두 저장소 공동 시험에서 이 응답의 구분과 인계 조건을 확정한다. HA 저장소 파일은 변경하지 않았다.
+- 실기기 별도 시험은 S5에서 Raspberry Pi 내장/USB 단독·병용, BLE 전용 제외, 무인 부팅, 방별 출력, 전원·동글 제거 및 실제 Just Works 거부·취소를 수행한다. 다음 구현은 S4의 허용 출처 다운로드와 MPV 전용 출력 검증이다.
 
 ## S4. 재생과 유지보수
 
@@ -82,11 +120,43 @@
 - [ ] 전원 단절과 USB 제거 시 해당 경로만 정리한다. 종료 코드 0에도 출력 소멸을 감지하고 기본 출력 우회를 차단한다.
 - [ ] 서명된 릴리스 조회, CLI와 HA 업데이트, 유지보수 잠금과 롤백을 구현한다. 테스트 키로 변조·공간 부족·전원 차단을 재현한다. 실배포 키는 사용하지 않는다.
 
+### S4 재생 구현 근거 (업데이트 제외)
+
+상위 체크는 유지한다. 재생 코드와 가상 출력 시험까지 마쳤다. 실제 A2DP 확인이 남았다. 서명 업데이트와 롤백은 아래 별도 절에 기록한다.
+
+- 대상은 3d8f784 → 009bf2f다. src/bluadio의 media.py, graph.py, player.py를 추가하고 proxy.py, runtime.py, cli.py, host.py를 연결했다. 동작 기준은 DESIGN.md의 S4 절에 있다. GitHub 후원 설정 .github/FUNDING.yml은 eigger의 다른 저장소와 같은 값으로 추가했다.
+- Claude 구현, 구현에 참여하지 않은 별도 Claude 검토자의 읽기 전용 독립 리뷰. 지적 5건을 모두 채택했다. (1) 프로세스 종료를 확인하지 못해도 임대가 해제될 수 있던 문제, (2) 곡이 끝난 직후의 음량 명령이 성공한 재생을 실패로 바꾸던 문제, (3) 아주 짧은 음원의 이벤트 순서 역전, (4) 연결 시간 초과 사유 유실, (5) 겹친 정지가 새 재생을 목록에서 지울 수 있던 문제. 각각 회귀 시험을 추가했다. 변경분 재검토에서 (1)(2)(3)(5) 해결을 확인했다. (4)는 드문 순서 하나가 남아 추가로 수정하고 회귀 시험으로 확인했다. 이 마지막 수정은 자체 검토다.
+- WSL2 Ubuntu 26.04 x86_64, Python 3.14.7에서 ruff check ., ruff format --check ., mypy src, pytest -q 94 passed. sh tools/build-linux.sh와 python tools/install_smoke.py dist/bluadio 통과.
+- python tools/audio_smoke.py <압축 해제 경로> 통과, 약 32초. MPV 0.41.0, PipeWire 1.6.2, WirePlumber 0.5.13을 독립 D-Bus에서 실행했다. PipeWire 도구는 Ubuntu 공식 deb 6개를 ~/bluadio-audio-lab에 풀어 사용했고 시스템에는 설치하지 않았다. 짧은 WAV·MP3·Opus·FLAC, 출처 거부와 401·403·404, 재생목록 4종의 외부 요청 0회, 없는 스피커, 모니터에서 측정한 음량·음소거·일시정지, 음원 중단, 재생 중 출력 제거 시 다른 출력 무음과 무관한 재생 유지, 중간 출력 경로, 서비스 SIGKILL 후 MPV 잔류 0개, 자연 종료 후 임대 해제를 확인했다. 별도 수동 시험에서 22초 일시정지 후 재개도 확인했다.
+- 첫 시도에서 WirePlumber가 대상이 잠시 준비되지 않은 사이 스트림을 제거했다. node.linger=true로 변경해 재검증했다.
+- 서비스 변경분 + hass-bluadio 6e363b7로 tools/ha_proxy_smoke.py를 HA 2026.10.4에서 통과했다. 2026.6.4와 2026.12.4 환경은 찾지 못해 이번 변경으로 다시 실행하지 않았다.
+- 미검증 범위는 실제 Bluetooth 스피커와 A2DP 끝음 보존, 동글 제거, 두 어댑터 동시 출력, 구버전 MPV·WirePlumber, ARM64다. 가상 시험의 PipeWire Device 객체는 대역이다. 다음 작업은 실기기 재생 확인이다.
+
+### S4 서명 업데이트와 롤백 근거
+
+상위 체크는 유지한다. 테스트 키와 x86_64 시험 번들로 확인했다. 실제 배포 키, 배포 주소와 공개 릴리스는 만들지 않았다.
+
+- 대상은 67a1177 위의 변경분이다. src/bluadio의 release.py(서명 목록과 다운로드), update.py(전환 기록과 복구), maintenance.py(서비스 쪽 잠금)를 추가하고 install.py, host.py, runtime.py, proxy.py, ledger.py, api.py, cli.py를 연결했다. DB 스키마는 5이며 기존 등록에는 업데이트 권한을 주지 않는다. 동작 기준은 DESIGN.md의 S4 서명 업데이트 절에 있다.
+- WSL2 Ubuntu 26.04 x86_64, Python 3.14.7에서 ruff check ., ruff format --check ., mypy src, pytest -q 159 passed. 다른 키·본문 변조·서명 손상, 해시 불일치, 크기 초과, 공간 부족, 지원하지 않는 API·CPU·glibc, 전환 각 단계에서의 중단과 재개, 권한 없는 요청, 같은 요청 재전송, 동시 임대 요청을 포함한다.
+- python tools/update_smoke.py <작업 폴더> 통과, 약 105초. 시험 번들 1.0.0과 2.0.0을 만들고 격리된 사용자 systemd 세 개에서 실행했다. 변조 파일 거부, API 원격 업데이트 후 등록·브리지 ID 유지, 로컬 롤백, 전환 중 전체 프로세스 SIGKILL 후 자동 복구, 시작하지 못하는 버전의 자동 복구, 제거 후 잔여 파일 0개를 확인했다.
+- python tools/audio_smoke.py, tools/ha_proxy_smoke.py(HA 2026.10.4, hass-bluadio 6e363b7), tools/install_smoke.py 통과. HA의 업데이트 화면에서 직접 누르는 시험은 하지 않았다.
+- Claude 구현, 구현에 참여하지 않은 별도 Claude 검토자의 읽기 전용 독립 리뷰. 지적 9건을 모두 채택했다. 높음은 (1) 다운로드 중 디스크가 가득 차면 잠금이 풀리지 않고 서비스가 다시 시작하지 못하던 문제, (2) 정리 중 오류가 나면 잠금이 남던 문제, (3) 로컬 롤백과 서비스 시작이 겹치면 복구용 파일이 지워지던 문제다. 보통은 (4) 중단된 DB 사본에 등록 비밀이 남던 문제, (5) 중단된 로컬 롤백이 다음 롤백을 막던 문제, (6) 복구 실패 후 실행 파일을 지우던 문제다. 낮음은 되돌린 뒤의 백업 잔류, 누락된 상태 이벤트, 부정확한 오류 안내다. 각각 고치고 회귀 시험을 추가했다. 이 과정에서 미완료 업데이트 뒤 제거가 새 스키마를 거부하던 문제도 고쳤다. 변경분 재검토에서 9건의 해결을 확인했다. 재검토에서 새로 나온 중간 1건(전환 중 디스크가 가득 차면 전환을 되풀이하던 문제)과 낮음 3건도 수정하고 회귀 시험을 추가했다. 이 마지막 수정은 자체 검토다.
+- 미검증 범위는 실제 전원 차단과 SD 카드, ARM64, 실제 Bluetooth 어댑터가 있는 상태 검사, GitHub Releases에서의 다운로드다. SIGKILL 시험은 디스크 캐시 유실을 재현하지 않는다. 배포용 trust.json과 서명 절차는 S6에서 다룬다.
+
 ## S5. 통합 전후 테스트
 
-- [ ] 격리 환경에서 ruff check ., ruff format --check ., mypy src, python -m pytest -q, python -m pip check, python -m build를 실행한다. 생성한 wheel을 새 환경에 설치하고 CLI를 실행한다.
+- [x] 격리 환경에서 ruff check ., ruff format --check ., mypy src, python -m pytest -q, python -m pip check, python -m build를 실행한다. 생성한 wheel을 새 환경에 설치하고 CLI를 실행한다.
 - [ ] H5와 후보 SHA를 맞춰 실제 HTTP·WebSocket으로 B01~B08을 시험한다. 모의 프록시 3대, 두 어댑터, 동명 기기, 네트워크 분할, 취소 경합과 중복 재생을 계측한다.
 - [ ] Pi에서 깨끗한 설치, 무인 부팅, 내장·동글 단독 및 병용, Wi-Fi·LAN, 짧은 TTS와 장시간 재생, 업그레이드·제거 전후를 기록한다. 시험하지 않은 단일 어댑터 다중 출력은 활성화하지 않는다.
+
+### S5 검증 기록
+
+- 서비스 5425076 + 작업 폴더 tests/test_audio.py, tools/ha_proxy_smoke.py 변경. 상대 프로젝트 hass-bluadio 558abf5. Codex 구현 및 자체 검토. 서비스 런타임 변경 없음.
+- macOS ARM64에서 초기 pytest 104 통과, 55 실패. Linux 부팅 ID와 glibc 등에 의존한다. macOS에서 Ruff, mypy, build, pip check와 별도 Python 3.12 wheel CLI는 통과했다.
+- Debian trixie ARM64 컨테이너 일반 사용자로 Python 3.12 최소 직접 의존성, 3.12 및 3.14 잠금 버전에서 각각 159 passed. 최소 조합에서 초기 시험 경로 누락을 바로잡고, 10ms 후에도 draining이던 사례는 최대 2초 동안 실제 released 상태를 기다리도록 회귀 시험을 수정했다. [CI 절차](.github/workflows/ci.yml) 참고. 3.14에서 Ruff 검사·포맷, mypy src, pytest 159 passed, pip check, python -m build, 새 환경 wheel 설치 및 pip check, CLI 0.1.0.dev0 확인.
+- B01~B04, B08 일부. HA 2026.6.4, 2026.10.4, 2026.12.4별 독립 환경에서 서비스 설치 후 HA 저장소에서 BLUADIO_SOURCE를 서비스 절대 경로로 설정하고 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p pytest_asyncio.plugin --asyncio-mode=auto -q tools/test_live.py 실행. 각 2 passed, 경고 7개. 일반 HA 단위 시험 플러그인이 로컬 소켓도 차단해 이 연동 시험에서만 자동 로드를 껐다. 실제 HA 엔트리, HTTPS/WS 3대, 등록·재로드·제거와 선택 경로 재생 1회 확인. BlueZ와 오디오는 대역이다.
+- S3의 tools/ha_proxy_smoke.py에서 HA 저장소 대역을 Records로 갱신하고 각 서버의 WS snapshot을 세션 초기 상태로 전달했다. 세 버전에서 승인 전 연결 0회, 중복 요청, 미확인 정지 중 인계 거절과 확인 후 인계 통과.
+- B05·B06 일부. MPV 0.40.0, PipeWire 1.4.2, WirePlumber 0.5.8. 컨테이너의 고아 프로세스 회수 문제와 시험 도중 환경 교체 문제를 분리했다. 고정 환경에서 tini -s -- .venv/bin/python tools/audio_smoke.py 통과. 가상 출력 제거, 음량, 출처 거절, 짧은 음원과 종료 후 해제 확인. 실제 A2DP와 전체 장애 조합, 사용자 systemd에서 B07 재검증은 남았다.
 
 ## S6. CI/CD 구현
 
@@ -94,10 +164,21 @@
 - [ ] ARM64 번들 빌드, 체크섬·서명 검증, 공개하지 않는 패키징 시험을 자동화한다. 잘못된 버전·서명과 누락된 자산에서 실패하는지 확인한다.
 - [ ] 실제 검사 이름으로 필수 상태 검사를 설정하고 배포 권한과 비밀 접근을 분리한다. 예약·수동 실행과 실패 시 로그의 민감값 제거를 확인한다.
 
+### S6 진행 기록
+
+- 기준 5425076 + .github/workflows, .github/dependabot.yml, tools/package_smoke.py. Codex 구현, 배포 경로 관련 별도 Codex 검토자 review의 읽기 전용 독립 리뷰. 태그 실행 시 실제 ref 대조, 누락 자산 거절, 사용자 systemd 세션 사전 확인을 반영하고 변경분 재검토 완료.
+- actionlint 1.7.12 통과. Debian ARM64에서 sh tools/build-linux.sh 및 .venv/bin/python tools/package_smoke.py 통과. 개발판은 파서 시험용 안정 버전 메타데이터를 사용한다. 임시 키, 잘린 서명, 아카이브 누락, 압축 해제 및 바이너리 일치 확인. CANDIDATE_TAG=v0.1.0은 개발판에서 거절됐다.
+- release.yml은 읽기 전용 수동 패키징 시험이다. 배포 키·업로드·공개 권한 없음. 실제 Actions 실행, 사용자 systemd 설치 시험, main 보호, install.sh, 배포용 trust.json, 보호된 서명과 draft는 미완료. 다음 단계는 PR에서 CI와 가상 오디오 검사 이름 및 결과 확인이다.
+
 ## S7. README와 지원 체계
 
 - [ ] README.md와 README.ko.md를 작성하고 양쪽 첫 설치·HA 연결·복구·삭제 명령을 새 사용자 세션에서 복사 실행한다. 실제 원격, 배지, 상대 프로젝트 링크와 명령 결과를 확인한다.
 - [ ] LICENSE 결정, 제3자 고지와 재배포 검토, CHANGELOG.md, SECURITY.md, CONTRIBUTING.md, 이슈·PR 양식, 저장소 설명과 topics를 마친다.
+
+### S7 진행 기록
+
+- 5425076 기준 작업 폴더에 한·영 README, CONTRIBUTING, CHANGELOG, SECURITY, 제3자 의존성 목록과 버그·PR 양식 추가. Codex 자체 검토. HA 558abf5는 지문 직접 입력 방식이다. 원격 브랜치 확인 완료. 공개 릴리스와 라이선스가 없어 해당 배지를 보류했다. 서비스 저장소의 비공개 신고는 비활성 상태다.
+- 남은 작업은 소유자의 LICENSE 결정, 번들별 고지와 재배포 검토, 저장소 설정, 실제 CI 배지와 일반 사용자 설치·제거 전 과정 확인이다.
 
 ## S8. 출시 후보 확정
 
