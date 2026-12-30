@@ -2,7 +2,9 @@
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from .ledger import Fault, Ledger, integer, lookup, require, signature, uuid
@@ -32,6 +34,40 @@ class Proxy:
         self.speakers: dict[str, dict] = {}
         self.removing: set[str] = set()
         self.ready = False
+        self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        self.tasks: dict[str, set[asyncio.Task]] = {}
+        self.stopping: dict[str, tuple[dict, str]] = {}
+        self.locks: dict[str, asyncio.Lock] = {}
+
+    @contextmanager
+    def pending(self, lid: str) -> Iterator[None]:
+        with self.db:
+            self.db.execute("INSERT INTO radio_pending VALUES(?,?)", (lid, self.boot))
+        try:
+            yield
+        except (Fault, asyncio.CancelledError):
+            with self.db:
+                self.db.execute("DELETE FROM radio_pending WHERE lid=?", (lid,))
+            raise
+        else:
+            with self.db:
+                self.db.execute("DELETE FROM radio_pending WHERE lid=?", (lid,))
+
+    def track(self, lid: str, task: asyncio.Task, b: dict, sid: str) -> None:
+        active = self.tasks.setdefault(lid, set())
+        active.add(task)
+        self.work[lid] = task
+
+        def done(t: asyncio.Task) -> None:
+            active.discard(t)
+            if self.work.get(lid) is t:
+                self.work.pop(lid, None)
+            if t.cancelled():
+                result = self.book.request(b["request_id"])
+                if result and result["status"] == "pending":
+                    self.finish_command(b, sid, "cancelled")
+
+        task.add_done_callback(done)
 
     async def refresh(self) -> None:
         try:
@@ -107,8 +143,11 @@ class Proxy:
             if not self.operation(lid):
                 self.book.released(lid)
             else:
-                if lid in self.work and not self.work[lid].cancelling():
-                    self.work[lid].cancel()
+                for task in self.tasks.get(lid, set()) | (
+                    {self.work[lid]} if lid in self.work else set()
+                ):
+                    if task is not asyncio.current_task() and not task.cancelling():
+                        task.cancel()
                 self.clean[lid] = asyncio.create_task(self.drain(lease))
         return self.book.get(lid)
 
@@ -121,13 +160,24 @@ class Proxy:
         lid = lease["lease_id"]
         sid = lease["speaker_id"]
         try:
-            if lid in self.work:
-                await asyncio.gather(self.work[lid], return_exceptions=True)
+            active = self.tasks.get(lid, set()) | (
+                {self.work[lid]} if lid in self.work else set()
+            )
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+            self.work.pop(lid, None)
+            self.tasks.pop(lid, None)
+            self.locks.pop(lid, None)
+            if self.db.execute(
+                "SELECT 1 FROM radio_pending WHERE lid=? AND boot IN (?, '')",
+                (lid, self.boot),
+            ).fetchone():
+                return
             op = self.operation(lid)
             assert op
             address, _, rid = op
             result = self.book.request(rid)
-            if result and result["status"] == "pending":
+            if lid not in self.stopping and result and result["status"] == "pending":
                 with self.db:
                     self.book.finish(rid, "cancelled", "cancelled")
             if self.runtime.audio and lease["purpose"] == "playback":
@@ -136,6 +186,8 @@ class Proxy:
                 if not await self.radio.disconnect(lease["adapter_id"], address):
                     return
             self.book.released(lid)
+            if lid in self.stopping:
+                self.finish_command(*self.stopping.pop(lid), None)
             self.speakers.pop(sid, None)
             if lease["purpose"] == "playback":
                 self.emit("speaker.updated", self.speaker(sid))
@@ -220,7 +272,8 @@ class Proxy:
                 require(valid(), "lease_expired", 409)
                 self.scans.candidate(b, lease)
                 name = self.scans.found[b["candidate_id"]]["data"]["name"]
-                made = await self.radio.pair(a, address, valid)
+                with self.pending(lid):
+                    made = await self.radio.pair(a, address, valid)
                 require(valid(), "lease_expired", 409)
                 display = alias(b.get("display_name"))
                 route = str(uuid4())
@@ -408,13 +461,15 @@ class Proxy:
                 (lid, address, seq, rid),
             )
         if cmd in ("stop", "disconnect", "switch_to"):
+            self.stopping[lid] = (b, sid)
             self.release(lease)
-            self.finish_command(b, sid, None)
         else:
-            prior = self.work.get(lid)
-            if prior and cmd == "play_url" and not prior.cancelling():
-                prior.cancel()
-            self.work[lid] = asyncio.create_task(self.execute(lease, address, b, prior))
+            if cmd == "play_url":
+                for task in self.tasks.get(lid, set()):
+                    if not task.cancelling():
+                        task.cancel()
+            task = asyncio.create_task(self.serial(lease, address, b))
+            self.track(lid, task, b, sid)
         return {"request_id": rid}
 
     def finish_command(self, b: dict, sid: str, code: str | None) -> None:
@@ -440,9 +495,11 @@ class Proxy:
             ),
         )
 
-    async def execute(
-        self, lease: dict, address: str, b: dict, prior: asyncio.Task | None
-    ) -> None:
+    async def serial(self, lease: dict, address: str, b: dict) -> None:
+        async with self.locks.setdefault(lease["lease_id"], asyncio.Lock()):
+            await self.execute(lease, address, b)
+
+    async def execute(self, lease: dict, address: str, b: dict) -> None:
         lid = lease["lease_id"]
         sid = lease["speaker_id"]
         a = lease["adapter_id"]
@@ -452,8 +509,6 @@ class Proxy:
             return self.book.valid(lid) and a in self.scans.available()
 
         try:
-            if prior:
-                await asyncio.gather(prior, return_exceptions=True)
             await self.yield_scan(a)
             require(valid(), "lease_expired", 409)
             audio = self.runtime.audio
@@ -464,7 +519,8 @@ class Proxy:
                 and self.speaker(sid)["connection"] != "connected"
             ):
                 async with asyncio.timeout(20):
-                    await self.radio.connect(a, address, valid)
+                    with self.pending(lid):
+                        await self.radio.connect(a, address, valid)
                 require(valid(), "lease_expired", 409)
             state = self.speakers.setdefault(sid, {})
             if cmd != "connect":
@@ -498,9 +554,7 @@ class Proxy:
                 else "playback_failed"
             )
             self.finish_command(b, sid, code)
-            if self.work.get(lid) is asyncio.current_task():
-                self.work.pop(lid, None)
-                self.release(lease)
+            self.release(lease)
         finally:
             if self.work.get(lid) is asyncio.current_task():
                 self.work.pop(lid, None)

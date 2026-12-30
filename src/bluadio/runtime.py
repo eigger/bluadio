@@ -93,7 +93,7 @@ class Database:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 3:
+                if version > 4:
                     raise RuntimeError(
                         "Newer database schema. Restore the matching service version."
                     )
@@ -121,7 +121,15 @@ class Database:
                         "ALTER TABLE identity ADD COLUMN owner_hash TEXT",
                     ):
                         self.db.execute(sql)
-                    self.db.execute("PRAGMA user_version=3")
+                if version < 4:
+                    self.db.execute(
+                        "CREATE TABLE radio_pending(lid TEXT PRIMARY KEY, boot TEXT NOT NULL)"
+                    )
+                    if version == 3:
+                        self.db.execute(
+                            "INSERT INTO radio_pending SELECT id,'' FROM leases JOIN operations ON lid=id WHERE status IN ('active','draining')"
+                        )
+                    self.db.execute("PRAGMA user_version=4")
         except BaseException:
             self.db.close()
             raise

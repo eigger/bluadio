@@ -319,3 +319,72 @@ async def test_three_proxies(lab):
     owner.p.command(sid, command(active))
     await owner.p.work[active["lease_id"]]
     assert [len(x.radio.plays) for x in nodes] == [1, 0, 0]
+
+
+async def test_immediate_stop_before_scheduler(lab):
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    p.acquire(grant, x.controller)
+    x.radio.confirm = False
+    sid = grant["speaker_id"]
+    play = command(grant)
+    stop = command(grant, 2, "stop")
+    p.command(sid, play)
+    p.command(sid, stop)
+    lid = grant["lease_id"]
+    assert (await p.wait_release(lid))["status"] == "draining"
+    assert p.book.request(play["request_id"])["status"] == "cancelled"
+    assert p.book.request(stop["request_id"])["status"] == "pending"
+    x.radio.confirm = True
+    p.tick(False, False)
+    assert (await p.wait_release(lid))["termination_confirmed"]
+    assert p.book.request(stop["request_id"])["status"] == "succeeded"
+    assert not x.radio.connections and not x.radio.plays
+
+
+async def test_lost_radio_reply(lab):
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    p.acquire(grant, x.controller)
+
+    async def lost(*args):
+        raise TimeoutError
+
+    x.radio.connect = lost
+    lid = grant["lease_id"]
+    p.command(grant["speaker_id"], command(grant))
+    await p.work[lid]
+    assert not (await p.wait_release(lid))["termination_confirmed"]
+    other = Proxy(p.runtime, lambda *a: None)
+    await other.stop()
+    assert other.book.get(lid)["status"] == "draining"
+    assert not x.radio.plays
+
+
+async def test_disconnect_while_pairing(lab):
+    x = await lab()
+    x.radio.gate.clear()
+    grant = lease(x)
+    body, job = await submit(x, grant)
+    async with asyncio.timeout(1):
+        while not x.radio.pairs:
+            await asyncio.sleep(0)
+    x.radio.available.remove("onboard")
+    await x.p.refresh()
+    x.p.tick(True, True)
+    await x.p.wait_release(grant["lease_id"])
+    assert x.p.job(job)["status"] == "cancelled"
+    assert not x.p.state()["speakers"]
+
+
+async def test_unknown_after_crash(lab):
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    rid = uid()
+    with p.db:
+        p.book.record(rid, "dummy", "command", grant["lease_id"])
+    restarted = Proxy(p.runtime, lambda *a: None)
+    assert restarted.book.request(rid)["status"] == "unknown"

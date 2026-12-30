@@ -36,7 +36,7 @@ def transport(path: str) -> str:
 
 
 class BlueZ:
-    def __init__(self):
+    def __init__(self) -> None:
         self.bus: MessageBus | None = None
         self.lock = asyncio.Lock()
         self.owner = ""
@@ -69,7 +69,15 @@ class BlueZ:
             38 if member == "Pair" else 18 if member == "ConnectProfile" else 5
         ):
             reply = await self.bus.call(msg)
-        if not reply or reply.message_type != MessageType.METHOD_RETURN:
+        if not reply:
+            raise TimeoutError
+        if reply.message_type != MessageType.METHOD_RETURN:
+            if member in ("Pair", "ConnectProfile") and (
+                reply.sender != self.owner
+                or reply.error_name
+                in ("org.freedesktop.DBus.Error.NoReply", "org.bluez.Error.InProgress")
+            ):
+                raise TimeoutError
             raise Fault("pairing_rejected" if member == "Pair" else "disconnected")
         return reply.body
 
@@ -262,27 +270,26 @@ class BlueZ:
                 self.agent = True
         require(valid(), "lease_expired", 409)
         self.allowed[path] = valid
-        created = False
+        operation = asyncio.create_task(self.call(path, DEVICE, "Pair"))
         try:
-            await self.call(path, DEVICE, "Pair")
-            created = True
-            _, d = await self.device(adapter, address)
-            require(
-                d.get("Paired") and SINK in d.get("UUIDs", []),
-                "unsupported_profile",
-                409,
-            )
-            return True
-        except BaseException:
-            self.allowed.pop(path, None)
-            if created:
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                self.allowed.pop(path, None)
+                await operation
                 await self.remove(adapter, address)
-            else:
-                try:
-                    await self.call(path, DEVICE, "CancelPairing")
-                except Fault:
-                    pass
-            raise
+                raise
+            try:
+                _, d = await self.device(adapter, address)
+                require(
+                    d.get("Paired") and SINK in d.get("UUIDs", []),
+                    "unsupported_profile",
+                    409,
+                )
+                return True
+            except BaseException:
+                await self.remove(adapter, address)
+                raise
         finally:
             self.allowed.pop(path, None)
 
@@ -293,7 +300,15 @@ class BlueZ:
         require(d.get("Paired"), "bond_missing", 409)
         require(SINK in d.get("UUIDs", []), "unsupported_profile", 409)
         require(valid(), "lease_expired", 409)
-        await self.call(path, DEVICE, "ConnectProfile", "s", [SINK])
+        operation = asyncio.create_task(
+            self.call(path, DEVICE, "ConnectProfile", "s", [SINK])
+        )
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            # Cancellation of a Python waiter is not a BlueZ completion signal.
+            await operation
+            raise
 
     async def disconnect(self, adapter: str, address: str) -> bool:
         try:
