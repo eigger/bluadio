@@ -421,3 +421,90 @@ async def test_bonded_filters_random_and_missing_addresses():
     bonded = await radio.bonded()
     assert len(bonded) == 1
     assert bonded[0][1:] == ("02:00:00:00:00:02", "Living Room", True)
+
+
+async def test_disconnect_falls_back_to_device_disconnect():
+    radio = BlueZ()
+    calls = []
+    connected = True
+
+    async def device(adapter, address):
+        return "/d", {"Connected": connected}
+
+    async def call(path, interface, member, sig="", body=None):
+        nonlocal connected
+        calls.append((member, body))
+        if member == "Disconnect":
+            connected = False
+
+    radio.device = device
+    radio.call = call
+    assert await radio.disconnect("a", "addr") is True
+    assert calls == [("DisconnectProfile", [SINK]), ("Disconnect", None)]
+
+
+async def test_disconnect_falls_back_when_profile_disconnect_fails():
+    radio = BlueZ()
+    calls = []
+    connected = True
+
+    async def device(adapter, address):
+        return "/d", {"Connected": connected}
+
+    async def call(path, interface, member, sig="", body=None):
+        nonlocal connected
+        calls.append(member)
+        if member == "DisconnectProfile":
+            raise Fault("disconnected")
+        connected = False
+
+    radio.device = device
+    radio.call = call
+    assert await radio.disconnect("a", "addr") is True
+    assert calls == ["DisconnectProfile", "Disconnect"]
+
+
+async def test_disconnect_single_profile_skips_device_disconnect():
+    radio = BlueZ()
+    calls = []
+    connected = True
+
+    async def device(adapter, address):
+        return "/d", {"Connected": connected}
+
+    async def call(path, interface, member, sig="", body=None):
+        nonlocal connected
+        calls.append(member)
+        if member == "DisconnectProfile":
+            connected = False
+
+    radio.device = device
+    radio.call = call
+    assert await radio.disconnect("a", "addr") is True
+    assert calls == ["DisconnectProfile"]
+
+
+async def test_disconnect_error_and_timeout_handling():
+    radio = BlueZ()
+
+    async def device(adapter, address):
+        return "/d", {"Connected": True}
+
+    async def fail_device(path, interface, member, sig="", body=None):
+        if member == "Disconnect":
+            raise Fault("disconnected")
+
+    radio.device = device
+    radio.call = fail_device
+    assert await radio.disconnect("a", "addr") is False
+
+    calls = []
+
+    async def hang(path, interface, member, sig="", body=None):
+        calls.append(member)
+        raise TimeoutError
+
+    radio.call = hang
+    with pytest.raises(TimeoutError):
+        await radio.disconnect("a", "addr")
+    assert calls == ["DisconnectProfile"]

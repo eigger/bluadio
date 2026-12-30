@@ -294,7 +294,7 @@ class Proxy:
                     self.book.finish(rid, "cancelled", "cancelled")
             if self.runtime.audio and lease["purpose"] == "playback":
                 await self.runtime.audio.stop(sid)
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(12):
                 if not await self.radio.disconnect(lease["adapter_id"], address):
                     return
             self.released(lid)
