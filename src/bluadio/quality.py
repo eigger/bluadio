@@ -3,7 +3,7 @@
 import asyncio
 import re
 
-from .graph import DEVICE, LINK, Graph, Sink, snapshot
+from .graph import DEVICE, LINK, NODE, Graph, Sink, snapshot
 from .host import environment
 
 CODECS = ("quality", "ldac", "aptx_hd", "aptx", "aac", "sbc_xq", "sbc")
@@ -136,6 +136,22 @@ def idle(graph: Graph, sink: Sink) -> bool:
     return graph.objects[sink.id]["info"].get("state") == "suspended" and not any(
         item.get("type") == LINK and item["info"].get("input-node-id") == sink.id
         for item in graph.objects.values()
+    )
+
+
+def silent(graph: Graph, adapter: str, address: str) -> bool | None:
+    """Whether no node of this speaker runs. Calls do not show up as A2DP in BlueZ.
+
+    None if this PipeWire does not know the speaker.
+    """
+    path = f"{adapter}/dev_{address.upper().replace(':', '_')}"
+    cards = {i for i, p in graph.props(DEVICE) if p.get("api.bluez5.path") == path}
+    if not cards:
+        return None
+    return not any(
+        p.get("device.id") in cards
+        and graph.objects[i]["info"].get("state") == "running"
+        for i, p in graph.props(NODE)
     )
 
 

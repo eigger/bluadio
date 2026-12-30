@@ -72,6 +72,7 @@ class Runtime:
     outputs: Callable[[], Awaitable[list[dict]]] | None = None
     output_options: Callable[[str, str], list[str]] | None = None
     output_delay: Callable[[str, str], dict | None] | None = None
+    quiet: Callable[[str, str], bool] | None = None
 
 
 class Database:

@@ -388,12 +388,12 @@ class BlueZ:
             if d.get("Address", "").upper() == address.upper()
         )
 
-    def output_delay(self, adapter: str, address: str) -> dict | None:
+    def outgoing(self, adapter: str, address: str) -> list[dict]:
         """Match the full BlueZ device and adapter, never the display suffix."""
         root = self.paths.get(adapter)
+        rows: list[dict] = []
         if not root:
-            return None
-        rows = []
+            return rows
         for path, device in self.delay_devices.items():
             info = self.devices.get(device, {})
             if (
@@ -402,6 +402,14 @@ class BlueZ:
                 and info.get("Address", "").upper() == address.upper()
             ):
                 rows.append(self.delays[path])
+        return rows
+
+    def quiet(self, adapter: str, address: str) -> bool:
+        """No app of any user streams to this speaker. An unknown state is not quiet."""
+        return all(r["state"] == "idle" for r in self.outgoing(adapter, address))
+
+    def output_delay(self, adapter: str, address: str) -> dict | None:
+        rows = self.outgoing(adapter, address)
         active = [row for row in rows if row["state"] == "active"]
         rows = active or rows
         if len(rows) != 1:

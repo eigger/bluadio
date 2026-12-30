@@ -643,3 +643,19 @@ async def test_delay_snapshot_signals_and_reconnect():
     }
     assert radio.output_delay("bt-b", address) is None
     assert radio.output_delay("bt-a", "00:00:00:00:55:66") is None
+
+
+def test_quiet_needs_every_stream_idle():
+    from bluadio.bluez import SOURCE
+
+    radio = BlueZ()
+    address, device = "11:22:33:44:55:66", "/hci0/dev_11_22_33_44_55_66"
+    radio.paths = {"bt-a": "/hci0"}
+    radio.devices[device] = {"Address": address, "Adapter": "/hci0", "Connected": True}
+    assert radio.quiet("bt-a", address)  # Connected, but without audio.
+    values = {"UUID": SOURCE, "Device": device}
+    radio.observe_delay("/t", values, snapshot=True)
+    assert not radio.quiet("bt-a", address)  # The state is not known yet.
+    for state, quiet in (("idle", True), ("pending", False), ("active", False)):
+        radio.observe_delay("/t", {"State": state})
+        assert radio.quiet("bt-a", address) is quiet

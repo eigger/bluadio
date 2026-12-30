@@ -1,14 +1,12 @@
 ## What’s new · 변경 사항
 
-- Use USB DAC, AUX and HDMI outputs as speakers. Select a preferred Bluetooth codec or wired audio format and check the negotiated output.
-- Inspect Bluetooth delay reporting in `bluadio doctor`, `debug` and `monitor`. API v1 adds optional speaker field `a2dp_delay` for hass-bluadio 0.7.0. Playback timing is unchanged.
+- With **Keep Bluetooth connected** off, disconnect a speaker that connects by itself, for example when switched on, after about 10 to 15 seconds without sound. Speakers playing audio or a call from another app stay connected. A speaker that keeps connecting is disconnected at most 3 times in 10 minutes. API v1 is unchanged. Tested with simulated Bluetooth, not yet with physical speakers.
 
-- USB DAC, AUX, HDMI 출력을 스피커로 사용할 수 있습니다. Bluetooth 코덱이나 유선 오디오 형식을 선택하고 실제 적용 결과를 확인하세요.
-- `bluadio doctor`, `debug`, `monitor`에서 Bluetooth 지연 보고를 확인할 수 있습니다. hass-bluadio 0.7.0과 함께 사용하면 HA에서도 현재 보고값을 볼 수 있습니다. 재생 시점은 바꾸지 않습니다.
+- **블루투스 연결 유지**를 끈 스피커가 전원을 켤 때처럼 스스로 연결하면 약 10~15초 동안 소리가 없을 때 연결을 끊습니다. 다른 앱의 음악이나 통화 소리가 나는 스피커는 그대로 둡니다. 계속 다시 연결하는 스피커는 10분에 3번까지만 끊습니다. API v1은 바뀌지 않았습니다. 모의 Bluetooth로 시험했으며 실제 스피커로는 아직 확인하지 않았습니다.
 
-Stop playback before updating. If 0.8.0 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
+Stop playback before updating. If 0.9.0 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
 
-업데이트 전에 재생을 정지하세요. 0.8.0이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
+업데이트 전에 재생을 정지하세요. 0.9.0이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
 
 ## Install · 설치
 
