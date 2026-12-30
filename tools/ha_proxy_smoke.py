@@ -30,14 +30,14 @@ async def main():
     sys.modules["peer"] = peer
     api = importlib.import_module("peer.api")
     sessions = importlib.import_module("peer.sessions")
-    sessions.Store = lambda *args, **kw: SimpleNamespace(
+    sessions.Records = lambda *args, **kw: SimpleNamespace(
         async_save=AsyncMock(), async_load=AsyncMock(return_value=None)
     )
     fake = importlib.import_module("test_proxy").Fake
     controller = uid()
     entry = SimpleNamespace(
         entry_id=uid(),
-        data={"controller_id": controller},
+        data={"controller_id": controller, "speakers": {}},
         async_create_background_task=lambda hass, coro, name: asyncio.create_task(coro),
     )
     bridges = {}
@@ -66,8 +66,16 @@ async def main():
                 },
             )
             bid = reply["bridge_id"]
+            client = api.Client(http, base, pin, reply["token"])
+            stream = client.events()
+            stack.push_async_callback(stream.aclose)
+            snapshot = await anext(stream)
+            assert snapshot["type"] == "snapshot"
             bridges[bid] = SimpleNamespace(
-                client=api.Client(http, base, pin, reply["token"])
+                last_update_success=True,
+                data=snapshot["data"],
+                client=client,
+                stream=stream,
             )
             hardware[bid] = radio
         rt = sessions.Sessions(None, entry, bridges)
@@ -77,9 +85,7 @@ async def main():
         keys = set()
         for bid, bridge in bridges.items():
             client = bridge.client
-            stream = client.events()
-            stack.push_async_callback(stream.aclose)
-            assert (await anext(stream))["type"] == "snapshot"
+            stream = bridge.stream
             await client.request("POST", "scans", {"adapter_id": "onboard"})
             event = await anext(stream)
             assert event["type"] == "discovery.updated"

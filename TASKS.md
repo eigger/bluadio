@@ -145,9 +145,18 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 
 ## S5. 통합 전후 테스트
 
-- [ ] 격리 환경에서 ruff check ., ruff format --check ., mypy src, python -m pytest -q, python -m pip check, python -m build를 실행한다. 생성한 wheel을 새 환경에 설치하고 CLI를 실행한다.
+- [x] 격리 환경에서 ruff check ., ruff format --check ., mypy src, python -m pytest -q, python -m pip check, python -m build를 실행한다. 생성한 wheel을 새 환경에 설치하고 CLI를 실행한다.
 - [ ] H5와 후보 SHA를 맞춰 실제 HTTP·WebSocket으로 B01~B08을 시험한다. 모의 프록시 3대, 두 어댑터, 동명 기기, 네트워크 분할, 취소 경합과 중복 재생을 계측한다.
 - [ ] Pi에서 깨끗한 설치, 무인 부팅, 내장·동글 단독 및 병용, Wi-Fi·LAN, 짧은 TTS와 장시간 재생, 업그레이드·제거 전후를 기록한다. 시험하지 않은 단일 어댑터 다중 출력은 활성화하지 않는다.
+
+### S5 검증 기록
+
+- 서비스 5425076 + 작업 폴더 tests/test_audio.py, tools/ha_proxy_smoke.py 변경. 상대 프로젝트 hass-bluadio 558abf5. Codex 구현 및 자체 검토. 서비스 런타임 변경 없음.
+- macOS ARM64에서 초기 pytest 104 통과, 55 실패. Linux 부팅 ID와 glibc 등에 의존한다. macOS에서 Ruff, mypy, build, pip check와 별도 Python 3.12 wheel CLI는 통과했다.
+- Debian trixie ARM64 컨테이너 일반 사용자로 Python 3.12 최소 직접 의존성, 3.12 및 3.14 잠금 버전에서 각각 159 passed. 최소 조합에서 초기 시험 경로 누락을 바로잡고, 10ms 후에도 draining이던 사례는 최대 2초 동안 실제 released 상태를 기다리도록 회귀 시험을 수정했다. [CI 절차](.github/workflows/ci.yml) 참고. 3.14에서 Ruff 검사·포맷, mypy src, pytest 159 passed, pip check, python -m build, 새 환경 wheel 설치 및 pip check, CLI 0.1.0.dev0 확인.
+- B01~B04, B08 일부. HA 2026.6.4, 2026.10.4, 2026.12.4별 독립 환경에서 서비스 설치 후 HA 저장소에서 BLUADIO_SOURCE를 서비스 절대 경로로 설정하고 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p pytest_asyncio.plugin --asyncio-mode=auto -q tools/test_live.py 실행. 각 2 passed, 경고 7개. 일반 HA 단위 시험 플러그인이 로컬 소켓도 차단해 이 연동 시험에서만 자동 로드를 껐다. 실제 HA 엔트리, HTTPS/WS 3대, 등록·재로드·제거와 선택 경로 재생 1회 확인. BlueZ와 오디오는 대역이다.
+- S3의 tools/ha_proxy_smoke.py에서 HA 저장소 대역을 Records로 갱신하고 각 서버의 WS snapshot을 세션 초기 상태로 전달했다. 세 버전에서 승인 전 연결 0회, 중복 요청, 미확인 정지 중 인계 거절과 확인 후 인계 통과.
+- B05·B06 일부. MPV 0.40.0, PipeWire 1.4.2, WirePlumber 0.5.8. 컨테이너의 고아 프로세스 회수 문제와 시험 도중 환경 교체 문제를 분리했다. 고정 환경에서 tini -s -- .venv/bin/python tools/audio_smoke.py 통과. 가상 출력 제거, 음량, 출처 거절, 짧은 음원과 종료 후 해제 확인. 실제 A2DP와 전체 장애 조합, 사용자 systemd에서 B07 재검증은 남았다.
 
 ## S6. CI/CD 구현
 
@@ -155,10 +164,21 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 - [ ] ARM64 번들 빌드, 체크섬·서명 검증, 공개하지 않는 패키징 시험을 자동화한다. 잘못된 버전·서명과 누락된 자산에서 실패하는지 확인한다.
 - [ ] 실제 검사 이름으로 필수 상태 검사를 설정하고 배포 권한과 비밀 접근을 분리한다. 예약·수동 실행과 실패 시 로그의 민감값 제거를 확인한다.
 
+### S6 진행 기록
+
+- 기준 5425076 + .github/workflows, .github/dependabot.yml, tools/package_smoke.py. Codex 구현, 배포 경로 관련 별도 Codex 검토자 review의 읽기 전용 독립 리뷰. 태그 실행 시 실제 ref 대조, 누락 자산 거절, 사용자 systemd 세션 사전 확인을 반영하고 변경분 재검토 완료.
+- actionlint 1.7.12 통과. Debian ARM64에서 sh tools/build-linux.sh 및 .venv/bin/python tools/package_smoke.py 통과. 개발판은 파서 시험용 안정 버전 메타데이터를 사용한다. 임시 키, 잘린 서명, 아카이브 누락, 압축 해제 및 바이너리 일치 확인. CANDIDATE_TAG=v0.1.0은 개발판에서 거절됐다.
+- release.yml은 읽기 전용 수동 패키징 시험이다. 배포 키·업로드·공개 권한 없음. 실제 Actions 실행, 사용자 systemd 설치 시험, main 보호, install.sh, 배포용 trust.json, 보호된 서명과 draft는 미완료. 다음 단계는 PR에서 CI와 가상 오디오 검사 이름 및 결과 확인이다.
+
 ## S7. README와 지원 체계
 
 - [ ] README.md와 README.ko.md를 작성하고 양쪽 첫 설치·HA 연결·복구·삭제 명령을 새 사용자 세션에서 복사 실행한다. 실제 원격, 배지, 상대 프로젝트 링크와 명령 결과를 확인한다.
 - [ ] LICENSE 결정, 제3자 고지와 재배포 검토, CHANGELOG.md, SECURITY.md, CONTRIBUTING.md, 이슈·PR 양식, 저장소 설명과 topics를 마친다.
+
+### S7 진행 기록
+
+- 5425076 기준 작업 폴더에 한·영 README, CONTRIBUTING, CHANGELOG, SECURITY, 제3자 의존성 목록과 버그·PR 양식 추가. Codex 자체 검토. HA 558abf5는 지문 직접 입력 방식이다. 원격 브랜치 확인 완료. 공개 릴리스와 라이선스가 없어 해당 배지를 보류했다. 서비스 저장소의 비공개 신고는 비활성 상태다.
+- 남은 작업은 소유자의 LICENSE 결정, 번들별 고지와 재배포 검토, 저장소 설정, 실제 CI 배지와 일반 사용자 설치·제거 전 과정 확인이다.
 
 ## S8. 출시 후보 확정
 

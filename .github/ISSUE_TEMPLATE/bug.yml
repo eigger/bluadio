@@ -1,0 +1,28 @@
+name: Bug report
+description: Report a reproducible service or playback problem
+body:
+  - type: markdown
+    attributes:
+      value: Please use SECURITY.md for vulnerabilities. Remove credentials, addresses, IDs, fingerprints, pairing codes and signed URLs.
+  - type: input
+    id: versions
+    attributes:
+      label: Bluadio version, HA integration version and API major
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS, CPU, Bluetooth adapter models and audio stack
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce, expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostic excerpts

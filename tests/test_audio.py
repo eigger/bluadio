@@ -179,6 +179,12 @@ async def playing(x):
     return grant, body, reports
 
 
+async def wait_released(proxy, lease_id):
+    async with asyncio.timeout(2):
+        while proxy.book.get(lease_id)["status"] != "released":
+            await asyncio.sleep(0.005)
+
+
 async def test_natural_end_releases(lab):  # noqa: F811
     x = await lab()
     grant, _, reports = await playing(x)
@@ -190,7 +196,7 @@ async def test_natural_end_releases(lab):  # noqa: F811
     }
     assert x.p.speaker(sid)["playback"] == "playing"
     reports[0][1]({"playback": "idle", "ended": True, "error_code": None})
-    await asyncio.sleep(0.01)
+    await wait_released(x.p, grant["lease_id"])
     assert x.p.book.get(grant["lease_id"])["status"] == "released"
     assert x.p.speaker(sid)["error_code"] is None
     seen = len(x.events)
@@ -224,7 +230,7 @@ async def test_failure_is_kept_after_release(lab):  # noqa: F811
         await asyncio.sleep(0.01)
     x.radio.confirm = True
     x.p.tick(False, False)
-    await asyncio.sleep(0.01)
+    await wait_released(x.p, grant["lease_id"])
     s = x.p.speaker(grant["speaker_id"])
     assert (s["error_code"], s["connection"]) == ("sink_missing", "disconnected")
     states = [
@@ -272,7 +278,7 @@ async def test_early_end_follows_command_result(lab):  # noqa: F811
     x.radio.command = blip
     x.events.clear()
     x.p.command(grant["speaker_id"], command(grant))
-    await asyncio.sleep(0.01)
+    await wait_released(x.p, grant["lease_id"])
     states = [
         d["playback"]
         for k, d in x.events
