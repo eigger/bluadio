@@ -112,6 +112,9 @@ async def serve(
                     "subscribers": len(api.clients),
                     "maintenance": api.state()["maintenance"],
                 }
+                if action == b"doctor\n" and isinstance(runtime.bluetooth, BlueZ):
+                    radio = runtime.bluetooth
+                    data["a2dp_delay"] = [*radio.delays.values(), *radio.closed_delays]
                 if action == b"health\n":
                     data.update(
                         bridge_id=store.identity(),
@@ -214,7 +217,14 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
             )
             await serve(
                 Runtime(
-                    store, time.monotonic, radio, player, updater, outputs, options
+                    store,
+                    time.monotonic,
+                    radio,
+                    player,
+                    updater,
+                    outputs,
+                    options,
+                    output_delay=radio.output_delay,
                 ),
                 stop,
                 path,

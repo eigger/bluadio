@@ -1,11 +1,14 @@
 ## What’s new · 변경 사항
 
-- Report the real Bluetooth connection of idle speakers. With **Keep Bluetooth connected** on, a speaker that was switched off, or whose adapter was unplugged, still appeared connected. Integration 0.6.0 or newer shows this state as a sensor; older integrations continue to work.
-- 대기 중인 스피커의 실제 블루투스 연결 상태를 보고합니다. **블루투스 연결 유지**를 켠 스피커의 전원을 끄거나 어댑터를 뽑아도 연결된 것으로 남던 문제를 고쳤습니다. 통합 0.6.0 이상에서 센서로 표시하며 구버전 통합도 그대로 동작합니다.
+- Use USB DAC, AUX and HDMI outputs as speakers. Select a preferred Bluetooth codec or wired audio format and check the negotiated output.
+- Inspect Bluetooth delay reporting in `bluadio doctor`, `debug` and `monitor`. API v1 adds optional speaker field `a2dp_delay` for hass-bluadio 0.7.0. Playback timing is unchanged.
 
-Stop playback before updating. If 0.7.1 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
+- USB DAC, AUX, HDMI 출력을 스피커로 사용할 수 있습니다. Bluetooth 코덱이나 유선 오디오 형식을 선택하고 실제 적용 결과를 확인하세요.
+- `bluadio doctor`, `debug`, `monitor`에서 Bluetooth 지연 보고를 확인할 수 있습니다. hass-bluadio 0.7.0과 함께 사용하면 HA에서도 현재 보고값을 볼 수 있습니다. 재생 시점은 바꾸지 않습니다.
 
-업데이트 전에 재생을 정지하세요. 0.7.1이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
+Stop playback before updating. If 0.8.0 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
+
+업데이트 전에 재생을 정지하세요. 0.8.0이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
 
 ## Install · 설치
 

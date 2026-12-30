@@ -71,6 +71,7 @@ class Runtime:
     update: "Updater | None" = None
     outputs: Callable[[], Awaitable[list[dict]]] | None = None
     output_options: Callable[[str, str], list[str]] | None = None
+    output_delay: Callable[[str, str], dict | None] | None = None
 
 
 class Database:

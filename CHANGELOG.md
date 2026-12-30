@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0 · 2026-12-31 · API v1
+
+- Use USB DAC, AUX and HDMI outputs as speakers. Select a preferred Bluetooth codec or wired audio format and check the negotiated output.
+- Inspect Bluetooth delay reporting in `bluadio doctor`, `debug` and `monitor`. API v1 adds optional speaker field `a2dp_delay` for hass-bluadio 0.7.0. Playback timing is unchanged.
+
+- USB DAC, AUX, HDMI 출력을 스피커로 사용할 수 있습니다. Bluetooth 코덱이나 유선 오디오 형식을 선택하고 실제 적용 결과를 확인하세요.
+- `bluadio doctor`, `debug`, `monitor`에서 Bluetooth 지연 보고를 확인할 수 있습니다. hass-bluadio 0.7.0과 함께 사용하면 HA에서도 현재 보고값을 볼 수 있습니다. 재생 시점은 바꾸지 않습니다.
+
 ## 0.7.1 · 2026-12-31 · API v1
 
 - Report the real Bluetooth connection of idle speakers. A speaker kept connected with `keep_connected` stayed `connected` after it was switched off or its adapter was unplugged. Changes are announced with `speaker.updated` within about 5 seconds, and a lasting BlueZ outage is reported as `disconnected`. Connecting, disconnecting and playback are unchanged.

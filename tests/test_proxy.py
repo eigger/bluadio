@@ -1556,3 +1556,22 @@ async def test_output_snapshot_failure_and_removal(lab):
     assert "pw-example" in x.p.scans.available()
     await x.p.refresh()
     assert "pw-example" not in x.p.scans.available()
+
+
+async def test_delay_updates_without_connection_change(lab):
+    from dataclasses import replace
+
+    x = await lab()
+    sid, _ = await kept(x)
+    report = {"reporting": "available", "current_ms": 0}
+    x.p.runtime = replace(x.p.runtime, output_delay=lambda a, d: report.copy())
+    await x.p.refresh()
+    assert x.p.speaker(sid)["a2dp_delay"] == report
+    await x.p.refresh()
+    assert heard(x) == ["connected"]
+    report["current_ms"] = 130.5
+    await x.p.refresh()
+    assert heard(x) == ["connected", "connected"]
+    x.radio.link = False
+    await x.p.refresh()
+    assert "a2dp_delay" not in x.p.speaker(sid)

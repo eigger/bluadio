@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import time
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -15,6 +17,8 @@ BLUEZ = "org.bluez"
 DBUS = "org.freedesktop.DBus"
 ADAPTER = BLUEZ + ".Adapter1"
 DEVICE = BLUEZ + ".Device1"
+MEDIA = BLUEZ + ".MediaTransport1"
+SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"
 SINK = "0000110b-0000-1000-8000-00805f9b34fb"
 AGENT = "/org/bluadio/agent"
 SEARCH = 12
@@ -73,6 +77,9 @@ class BlueZ:
         self.paths: dict[str, str] = {}
         self.devices: dict[str, dict] = {}
         self.observers: dict[str, Callable[[dict], None]] = {}
+        self.delays: dict[str, dict] = {}
+        self.delay_devices: dict[str, str] = {}
+        self.closed_delays: deque[dict] = deque(maxlen=4)
         self.listed = False  # BlueZ has answered, even if it had no adapter.
         self.trace: Callable[[str, dict], None] | None = None
         self.repeated = ("", "")
@@ -161,7 +168,58 @@ class BlueZ:
             if owner != self.owner:
                 self.agent = False
                 self.allowed.clear()
+                for path in list(self.delays):
+                    self.end_delay(path)
                 self.owner = owner
+
+    def end_delay(self, path: str) -> None:
+        if row := self.delays.pop(path, None):
+            self.delay_devices.pop(path, None)
+            row["state"] = "closed"
+            self.closed_delays.appendleft(row)
+
+    def observe_delay(
+        self, path: str, values: dict, invalid=(), *, snapshot=False
+    ) -> None:
+        row = self.delays.get(path)
+        new = row is None
+        if row is None:
+            # BlueZ exposes the local endpoint UUID. Only track outgoing A2DP.
+            if values.get("UUID", "").lower() != SOURCE or not values.get("Device"):
+                return
+            self.delay_devices[path] = values["Device"]
+            row = self.delays[path] = {
+                "device": ending(values["Device"]),
+                "state": "unknown",
+                "reporting": "unknown",
+                "initial_ms": None,
+                "current_ms": None,
+                "changes": [],
+            }
+        row["state"] = values.get("State", row["state"])
+        if "Delay" in values:
+            value = values["Delay"] / 10
+        elif snapshot or "Delay" in invalid:
+            value = None
+        else:
+            return
+        if value == row["current_ms"] and not new:
+            return
+        if value is not None:
+            row["reporting"] = "available"
+            if row["initial_ms"] is None:
+                row["initial_ms"] = value
+            else:
+                self.record_change(row, value)
+        elif row["current_ms"] is not None:
+            self.record_change(row, None)
+        row["current_ms"] = value
+        self.tell("delay", **row)
+
+    @staticmethod
+    def record_change(row: dict, value: float | None) -> None:
+        row["changes"].append({"at": time.time(), "ms": value, "state": row["state"]})
+        del row["changes"][:-16]
 
     def handle(self, message: Message) -> Message | None:
         if not self.owner or message.sender != self.owner:
@@ -201,8 +259,16 @@ class BlueZ:
             return None
         if message.member == "InterfacesAdded":
             path, interfaces = message.body
+            if MEDIA in interfaces:
+                self.observe_delay(path, props(interfaces[MEDIA]), snapshot=True)
             if DEVICE in interfaces:
                 self.update(path, props(interfaces[DEVICE]))
+        elif (
+            message.member == "PropertiesChanged"
+            and message.body[0] == MEDIA
+            and message.path
+        ):
+            self.observe_delay(message.path, props(message.body[1]), message.body[2])
         elif (
             message.member == "PropertiesChanged"
             and message.body[0] == DEVICE
@@ -211,6 +277,8 @@ class BlueZ:
             self.update(message.path, props(message.body[1]))
         elif message.member == "InterfacesRemoved":
             path, removed = message.body
+            if MEDIA in removed:
+                self.end_delay(path)
             if DEVICE in removed:
                 self.devices.pop(path, None)
                 self.tell("forgotten", device=ending(path))
@@ -249,6 +317,12 @@ class BlueZ:
     async def adapters(self) -> list[dict]:
         await self.open()
         objects = await self.objects()
+        for path in list(self.delays):
+            if MEDIA not in objects.get(path, {}):
+                self.end_delay(path)
+        for path, interfaces in objects.items():
+            if MEDIA in interfaces:
+                self.observe_delay(path, props(interfaces[MEDIA]), snapshot=True)
         self.devices = {p: props(o[DEVICE]) for p, o in objects.items() if DEVICE in o}
         self.paths = {}
         self.listed = True
@@ -313,6 +387,26 @@ class BlueZ:
             for d in self.devices.values()
             if d.get("Address", "").upper() == address.upper()
         )
+
+    def output_delay(self, adapter: str, address: str) -> dict | None:
+        """Match the full BlueZ device and adapter, never the display suffix."""
+        root = self.paths.get(adapter)
+        if not root:
+            return None
+        rows = []
+        for path, device in self.delay_devices.items():
+            info = self.devices.get(device, {})
+            if (
+                info.get("Adapter") == root
+                and info.get("Connected")
+                and info.get("Address", "").upper() == address.upper()
+            ):
+                rows.append(self.delays[path])
+        active = [row for row in rows if row["state"] == "active"]
+        rows = active or rows
+        if len(rows) != 1:
+            return None
+        return {k: rows[0][k] for k in ("reporting", "current_ms")}
 
     def verify(self, adapter: str, obj: dict) -> dict:
         """The path may belong to another adapter after one was unplugged."""

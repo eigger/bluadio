@@ -68,14 +68,17 @@ class Proxy:
         self.local: set[str] = set()  # Adapters used from the terminal.
         self.disconnecting: set[str] = set()
         self.told: dict[str, str] = {}  # Each speaker's connection last announced.
-        self.reported_options: dict[str, list[str]] = {}
+        self.reported_output: dict[str, tuple[list[str], dict | None]] = {}
         self.output_misses = 0
         self.missed = 0  # Refreshes in a row that BlueZ did not answer.
 
     def emit(self, kind: str, data: dict) -> None:
         if kind in ("speaker.added", "speaker.updated") and "connection" in data:
             self.told[data["speaker_id"]] = data["connection"]
-            self.reported_options[data["speaker_id"]] = data.get("output_options", [])
+            self.reported_output[data["speaker_id"]] = (
+                data.get("output_options", []),
+                data.get("a2dp_delay"),
+            )
         self.publish(kind, data)
 
     def linked(self, adapter: str, address: str) -> bool | None:
@@ -164,10 +167,10 @@ class Proxy:
         live = {x["speaker_id"] for x in self.book.live()}
         rows = self.db.execute("SELECT sid, body, address FROM routes").fetchall()
         self.told = {sid: self.told[sid] for sid, *_ in rows if sid in self.told}
-        self.reported_options = {
-            sid: self.reported_options[sid]
+        self.reported_output = {
+            sid: self.reported_output[sid]
             for sid, *_ in rows
-            if sid in self.reported_options
+            if sid in self.reported_output
         }
         for sid, body, address in rows:
             route = json.loads(body)
@@ -177,7 +180,10 @@ class Proxy:
             known = {**route, **self.speakers.get(sid, {})}["connection"]
             if (
                 sid not in live and speaker["connection"] != self.told.get(sid, known)
-            ) or speaker["output_options"] != self.reported_options.get(sid, []):
+            ) or (
+                speaker["output_options"],
+                speaker.get("a2dp_delay"),
+            ) != self.reported_output.get(sid, ([], None)):
                 self.emit("speaker.updated", speaker)
 
     async def monitor(self) -> None:
@@ -296,6 +302,15 @@ class Proxy:
             linked = self.linked(route["adapter_id"], address)
             if linked is not None:
                 state["connection"] = "connected" if linked else "disconnected"
+        if (
+            self.runtime.output_delay
+            and not self.missed
+            and not route["adapter_id"].startswith("pw-")
+            and state["connection"] == "connected"
+        ):
+            delay = self.runtime.output_delay(route["adapter_id"], address)
+            if delay is not None:
+                state["a2dp_delay"] = delay
         state["output_options"] = (
             self.runtime.output_options(route["adapter_id"], address)
             if self.runtime.output_options

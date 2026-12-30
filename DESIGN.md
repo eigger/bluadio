@@ -203,6 +203,8 @@ scan, speakers, pair, connect, test, play, stop, remove는 HA 없이 스피커�
 
 logs, monitor, history, debug는 읽기 전용이다. Bluetooth 주소는 마지막 두 자리만 보인다. debug에는 스피커 이름도 넣지 않는다.
 
+로컬 doctor와 debug의 a2dp_delay는 BlueZ 송신용 MediaTransport1별로 최초 관측값과 현재 Delay를 ms로 표시한다. 속성을 한 번이라도 관측하면 available, 아니면 unknown이다. 0은 유효하며 속성이 무효화되면 현재값은 null이다. monitor는 새 관측과 변경을 알린다. 변경 이력은 전송별 최근 16건, 종료된 전송은 최근 4개만 메모리에 둔다. 실제 음향 지연을 추정하거나 재생 시점을 바꾸지 않는다. API v1의 연결된 Bluetooth 스피커 상태와 speaker.updated에는 선택 필드 `a2dp_delay`로 `reporting`(available 또는 unknown), `current_ms`(숫자 또는 null)만 전달한다. 전송이 사라지면 필드를 생략한다. 기기 경로와 주소, 이력은 전송하지 않는다.
+
 | 관리 API | 계약 |
 |---|---|
 | GET /v1/update | installed_version, deployment, latest_version, supported_api_majors(대상 버전 기준), release_url, request_id, status(idle/pending/installing/succeeded/rolled_back/failed), error_code, checked_at(마지막으로 성공한 확인의 UTC 시각, 없으면 null), check_error(마지막 확인의 실패 코드, 성공하면 null) |
