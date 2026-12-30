@@ -56,13 +56,15 @@
 ## S0. 저장소 준비
 
 - [x] 기존 Git 상태와 지침을 읽고 사용자 파일을 보존한다. 로컬 Git 초기화가 필요하면 문서 3개와 최소 제외 규칙을 검토해 첫 커밋을 만든다. 키·녹음·빌드 폴더가 포함되지 않아야 한다.
-- [ ] 최초 push 전에 eigger/bluadio 원격과 가시성을 확인해 연결한다. 최초 push 후 기본 브랜치, 이슈, Actions 권한, 릴리스 정책을 기록한다. 이후 변경은 작업 브랜치에서 진행한다.
+- [x] 최초 push 전에 eigger/bluadio 원격과 가시성을 확인해 연결한다. 최초 push 후 기본 브랜치, 이슈, Actions 권한, 릴리스 정책을 기록한다. 이후 변경은 작업 브랜치에서 진행한다.
 
-로컬 main 9ae8028, development 분기. 사용자 승인 후 gh repo create로 eigger/bluadio 생성, PUBLIC 및 isEmpty=true와 origin 확인. push와 이후 설정 미실행.
+로컬 main 9ae8028, development 분기. 사용자 승인 후 gh repo create로 eigger/bluadio 생성, PUBLIC 및 isEmpty=true와 origin 확인.
+
+2026-12-30 사용자 승인 후 첫 push. main 9ae8028, development e49f115이며 원격 SHA와 로컬이 일치한다. 기본 브랜치는 main, 이슈 사용, Actions 기본 권한 read다. 릴리스 정책은 아래 태그 보호 규칙을 따른다. 태그와 릴리스는 만들지 않았다. push 전 전체 이력에서 비밀값과 실제 장치 주소가 없음을 확인했다.
 
 ### GitHub 정책 확인
 
-사용자 승인 범위에서 eigger/chirp의 master 보호 및 eigger/blesession의 main 보호·릴리스 규칙을 비교했다. eigger/bluadio에 Protect release tags 규칙 30848122를 추가했다. refs/tags/v* 수정·삭제 금지, 우회 주체 없음, active 확인. Actions 기본 권한 read 유지, can_approve_pull_request_reviews=false 적용 후 재조회했다. 저장소는 PUBLIC, isEmpty=true다. 첫 push·태그·릴리스는 수행하지 않았다. 실제 기본 브랜치와 필수 CI 검사 이름은 첫 push 및 S6 실행 후 확인해 보호 설정을 마친다.
+사용자 승인 범위에서 eigger/chirp의 master 보호 및 eigger/blesession의 main 보호·릴리스 규칙을 비교했다. eigger/bluadio에 Protect release tags 규칙 30848122를 추가했다. refs/tags/v* 수정·삭제 금지, 우회 주체 없음, active 확인. Actions 기본 권한 read 유지, can_approve_pull_request_reviews=false 적용 후 재조회했다. 태그·릴리스는 수행하지 않았다. 기본 브랜치 main의 보호는 아직 없다. 필수 CI 검사 이름을 S6 실행 후 확인해 보호 설정을 마친다.
 
 ## S1. 실행 뼈대와 계약
 
