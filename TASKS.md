@@ -122,7 +122,7 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 
 상위 체크는 유지한다. 재생 코드와 가상 출력 시험까지 마쳤다. 실제 A2DP 확인이 남았고 서명 업데이트와 롤백은 시작하지 않았다.
 
-- 대상은 기준 커밋 3d8f784 위의 미커밋 변경이다. src/bluadio의 media.py, graph.py, player.py를 추가하고 proxy.py, runtime.py, cli.py, host.py를 연결했다. 동작 기준은 DESIGN.md의 S4 절에 있다. GitHub 후원 설정 .github/FUNDING.yml은 eigger의 다른 저장소와 같은 값으로 추가했다.
+- 대상은 3d8f784 → 009bf2f다. src/bluadio의 media.py, graph.py, player.py를 추가하고 proxy.py, runtime.py, cli.py, host.py를 연결했다. 동작 기준은 DESIGN.md의 S4 절에 있다. GitHub 후원 설정 .github/FUNDING.yml은 eigger의 다른 저장소와 같은 값으로 추가했다.
 - Claude 구현, 구현에 참여하지 않은 별도 Claude 검토자의 읽기 전용 독립 리뷰. 지적 5건을 모두 채택했다. (1) 프로세스 종료를 확인하지 못해도 임대가 해제될 수 있던 문제, (2) 곡이 끝난 직후의 음량 명령이 성공한 재생을 실패로 바꾸던 문제, (3) 아주 짧은 음원의 이벤트 순서 역전, (4) 연결 시간 초과 사유 유실, (5) 겹친 정지가 새 재생을 목록에서 지울 수 있던 문제. 각각 회귀 시험을 추가했다. 변경분 재검토에서 (1)(2)(3)(5) 해결을 확인했다. (4)는 드문 순서 하나가 남아 추가로 수정하고 회귀 시험으로 확인했다. 이 마지막 수정은 자체 검토다.
 - WSL2 Ubuntu 26.04 x86_64, Python 3.14.7에서 ruff check ., ruff format --check ., mypy src, pytest -q 94 passed. sh tools/build-linux.sh와 python tools/install_smoke.py dist/bluadio 통과.
 - python tools/audio_smoke.py <압축 해제 경로> 통과, 약 32초. MPV 0.41.0, PipeWire 1.6.2, WirePlumber 0.5.13을 독립 D-Bus에서 실행했다. PipeWire 도구는 Ubuntu 공식 deb 6개를 ~/bluadio-audio-lab에 풀어 사용했고 시스템에는 설치하지 않았다. 짧은 WAV·MP3·Opus·FLAC, 출처 거부와 401·403·404, 재생목록 4종의 외부 요청 0회, 없는 스피커, 모니터에서 측정한 음량·음소거·일시정지, 음원 중단, 재생 중 출력 제거 시 다른 출력 무음과 무관한 재생 유지, 중간 출력 경로, 서비스 SIGKILL 후 MPV 잔류 0개, 자연 종료 후 임대 해제를 확인했다. 별도 수동 시험에서 22초 일시정지 후 재개도 확인했다.
