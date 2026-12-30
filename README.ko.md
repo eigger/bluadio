@@ -113,6 +113,10 @@ Home Assistant의 **설정 → 기기 및 서비스 → Bluadio → 스피커 �
 | `~/.local/bin/bluadio history` | 최근 Home Assistant 요청과 오류 |
 | `~/.local/bin/bluadio debug` | 공유용 진단 보고서. 스피커 이름과 주소 대부분을 숨깁니다 |
 
+스피커로 재생하는 동안 `bluadio doctor`의 `a2dp_delay`를 확인하세요. `available`은 BlueZ에서 Delay 값을 관측했다는 뜻입니다. `unknown`은 지원 여부 미확인, 빈 목록은 관측된 출력 연결이 없다는 뜻입니다. `initial_ms`와 `current_ms`는 최초 관측값과 현재 보고값입니다. `null`은 값 없음이며 0과 다릅니다. `changes`에는 최근 16회 변경 시각(Unix 초), 지연(ms), 전송 상태가 남습니다. 종료된 연결은 최근 4개까지 보관하며 서비스 재시작 시 이력이 사라집니다. `bluadio monitor`에서는 새 `bluetooth.delay` 이벤트를 볼 수 있습니다. 실제 음향 지연을 측정하거나 출력을 보정하지 않습니다.
+
+HA에서도 확인하려면 hass-bluadio와 서비스를 함께 업데이트하세요. 스피커 기기의 **진단**에 현재 연결의 지연 보고 지원 여부와 보고값(ms)이 표시됩니다.
+
 터미널을 닫으면 재생이 끝납니다. Home Assistant가 어댑터를 쓰는 동안 이 명령은 `busy`를 표시하고, 반대도 같습니다. Home Assistant에서 쓰려면 거기서도 스피커를 승인합니다. `/tmp`에 있는 파일은 재생할 수 없습니다.
 
 ## 복구와 제거

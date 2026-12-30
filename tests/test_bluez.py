@@ -562,3 +562,84 @@ async def test_already_connected_only_succeeds_for_owned_connect_profile(
         with pytest.raises(expected):
             await radio.call("/d", DEVICE, member, "s", [SINK])
         assert traced[0][1]["error"] == "org.bluez.Error.AlreadyConnected"
+
+
+async def test_delay_snapshot_signals_and_reconnect():
+    from bluadio.bluez import MEDIA, SOURCE
+
+    radio = BlueZ()
+    radio.owner = ":1.3"
+    radio.open = AsyncMock()
+    device = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    path = device + "/sep1/fd0"
+    attrs = {"Device": Variant("o", device), "UUID": Variant("s", SOURCE)}
+    radio.objects = AsyncMock(return_value={path: {MEDIA: attrs}})
+    await radio.adapters()
+    row = radio.delays[path]
+    assert row["reporting"] == "unknown"
+    events = []
+    radio.trace = lambda k, data: events.append((k, data["current_ms"]))
+
+    def signal(member, signature, body, sender=":1.3"):
+        radio.handle(
+            Message(
+                message_type=MessageType.SIGNAL,
+                path=path,
+                interface="org.freedesktop.DBus.Properties",
+                member=member,
+                signature=signature,
+                body=body,
+                sender=sender,
+            )
+        )
+
+    def change(delay, sender=":1.3"):
+        signal(
+            "PropertiesChanged",
+            "sa{sv}as",
+            [
+                MEDIA,
+                {"State": Variant("s", "active"), "Delay": Variant("q", delay)},
+                [],
+            ],
+            sender,
+        )
+
+    change(999, ":1.4")
+    change(0)
+    change(0)
+    change(1512)
+    assert events == [("bluetooth.delay", 0), ("bluetooth.delay", 151.2)]
+    assert row["device"] == "55:66" and row["reporting"] == "available"
+    assert row["initial_ms"] == 0 and row["changes"][0]["state"] == "active"
+    signal("PropertiesChanged", "sa{sv}as", [MEDIA, {}, ["Delay"]])
+    assert row["current_ms"] is None
+    for i in range(20):
+        change(i)
+    assert len(row["changes"]) == 16 and row["initial_ms"] == 0
+    signal("InterfacesRemoved", "oas", [path, [MEDIA]])
+    assert not radio.delays and radio.closed_delays[0]["state"] == "closed"
+    signal(
+        "InterfacesAdded",
+        "oa{sa{sv}}",
+        [path, {MEDIA: attrs | {"Delay": Variant("q", 1234)}}],
+    )
+    assert radio.delays[path]["initial_ms"] == 123.4
+    assert not radio.delays[path]["changes"]
+    radio.observe_delay(
+        "/input", {"UUID": SINK, "Device": device, "Delay": 10}, snapshot=True
+    )
+    assert "/input" not in radio.delays
+    radio.paths = {"bt-a": "/org/bluez/hci0", "bt-b": "/org/bluez/hci1"}
+    address = "11:22:33:44:55:66"
+    radio.devices[device] = {
+        "Adapter": radio.paths["bt-a"],
+        "Address": address,
+        "Connected": True,
+    }
+    assert radio.output_delay("bt-a", address) == {
+        "reporting": "available",
+        "current_ms": 123.4,
+    }
+    assert radio.output_delay("bt-b", address) is None
+    assert radio.output_delay("bt-a", "00:00:00:00:55:66") is None

@@ -113,6 +113,10 @@ Put the speaker in pairing mode and run these on the device. Use the name or the
 | `~/.local/bin/bluadio history` | Show recent Home Assistant requests and errors |
 | `~/.local/bin/bluadio debug` | Print one report to share. It hides speaker names and most of each address |
 
+During playback, check `a2dp_delay` in `bluadio doctor`. Reporting is `available` if BlueZ exposed a Delay value and `unknown` if unconfirmed. An empty list means no output transport was observed. `initial_ms` and `current_ms` show the first observed and current reported values. A missing value is `null`, distinct from zero. Each transport retains its last 16 `changes` with Unix time in seconds, delay in ms and transport state. The last four closed transports remain available until service restart. Watch new `bluetooth.delay` events with `bluadio monitor`. This neither measures acoustic latency nor adjusts playback.
+
+Update both the service and hass-bluadio to see reporting status and current delay in ms under **Diagnostics** on each Bluetooth speaker in Home Assistant.
+
 Playback ends when the terminal closes. While Home Assistant uses the adapter these commands answer `busy`, and the other way round. To use the speaker in Home Assistant, approve it there too. Files must be outside `/tmp`.
 
 ## Recovery and removal

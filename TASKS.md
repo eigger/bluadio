@@ -394,3 +394,12 @@ M1–M5 검증 기록
 - [x] 24비트 3바이트와 4바이트 형식 지원, 설정 복원과 센서 비교를 추가했다. 독립 리뷰에 따라 재생 시작 전 중단 시 MPV를 먼저 종료하고 복원 결과를 다시 조회하도록 변경했다. Linux 프록시 371개, HA 351개 테스트 통과.
 - [x] 격리한 Debian 컨테이너에서 MPV 0.40.0, PipeWire 1.4.2, WirePlumber 0.5.8로 확인했다. 형식별로 새 세션을 열고 api.alsa.pcm.sink 어댑터에 api.alsa.path="null", node.name=alsa_output.test, audio.rate=48000, audio.channels=2를 지정했다. USB Device 객체와 device.id만 시험용으로 주입했다. Playback에 6초 24비트 무음 WAV를 공급하고 48000/S24LE와 48000/S24_32LE 각각 ready 이후 pw-dump Format 및 output_audio 일치와 Props의 audio.format=UNKNOWN 복원을 확인했다.
 - [ ] 물리 USB DAC, AUX, HDMI에서 지원 목록과 실제 출력 확인이 남았다. 가상 시험으로 물리 DAC의 유효 비트 수나 비트 단위 무변환은 확인할 수 없다.
+
+### A2DP Delay Reporting 로컬 진단
+
+- [x] 01f0aad 기반 작업본 · Codex 자체 검토. 읽기 전용이며 출력 제어와 공개 API 변경 없음. BlueZ 모의 신호로 0과 미확인 구분, 중복 제거, 무효화, 최근 16건 제한과 재연결 분리를 확인했다. macOS에서 Linux 전용 검사 실패 후 Linux Docker에서 프로젝트 설치 및 일반 사용자 환경으로 전체 372건 통과. Ruff와 Linux mypy 통과.
+- [ ] 실기기에서 재생 전 monitor를 켜고 재생 중 doctor의 a2dp_delay와 대조한다. 스피커별 값 제공 여부와 갱신 빈도는 미확인이다.
+
+### HA 스피커별 지연 진단
+
+- [x] 01f0aad 기반 작업본 · Codex 자체 검토. API v1 스피커 상태의 선택 필드만 추가했다. 주소 끝자리가 같은 기기와 다른 어댑터를 구분하고 지연만 변경된 경우에도 상태를 발행하는지 검사했다. Linux Docker 373건, Ruff, Linux 대상 mypy 통과. 실기기 확인은 남아 있다.
