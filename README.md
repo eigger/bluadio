@@ -16,7 +16,7 @@ Use a 64-bit ARM host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.0
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
-If system packages are missing, the script changes nothing and prints the `sudo apt install` line to run. Install them, sign in again and paste the same line. It asks once before allowing startup without login. When it finishes it shows the address, fingerprint and code for Home Assistant.
+Bluadio needs `openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth` and `mpv`. If any are missing, the script lists them and asks before installing them with sudo. After installing audio packages it asks you to sign in again and paste the same line. Without a terminal it only prints the command. The packages stay when you remove Bluadio. It asks once before allowing startup without login. When it finishes it shows the address, fingerprint and code for Home Assistant.
 
 To remove Bluadio, delete its Home Assistant entry and paste:
 
@@ -42,7 +42,7 @@ Resolve anything `preflight` reports, then run `./dist/bluadio install`. Install
 
 ## Connect Home Assistant
 
-Follow the [integration guide](https://github.com/eigger/hass-bluadio/tree/main) for a development install. [HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration) is for a future release. Set HA’s internal URL. Add Bluadio under Settings → Devices & services. Enter the host address, SHA-256 fingerprint from the local terminal and enrollment code. Approve only the intended speaker.
+Install the integration through [HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration) and restart Home Assistant. It needs Home Assistant 2026.7.0 or newer. The [integration guide](https://github.com/eigger/hass-bluadio#installation) has the details. Set HA’s internal URL. Add Bluadio under Settings → Devices & services. Enter the host address, SHA-256 fingerprint from the local terminal and enrollment code. Approve only the intended speaker.
 
 Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one. If the fingerprint changes, stop and verify it on the host. Use `~/.local/bin/bluadio revoke` to revoke access, then enroll again.
 

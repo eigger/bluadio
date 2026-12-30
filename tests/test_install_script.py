@@ -116,6 +116,45 @@ class Site:
             timeout=30,
         )
 
+    def terminal(self, answers):
+        """Pipe the script to sh as a person at a terminal would."""
+        script = self.home.parent / "install.sh"
+        script.write_text(installer.render(self.trust))
+        outer, inner = os.openpty()
+        with subprocess.Popen(
+            ["setsid", "--ctty", "--wait", "sh", "-c", f"cat '{script}' | sh"],
+            env=self.env,
+            stdin=inner,
+            stdout=inner,
+            stderr=inner,
+        ) as process:
+            os.write(outer, answers.encode())
+            code = process.wait(30)
+        os.close(inner)
+        text = b""
+        try:
+            while part := os.read(outer, 65536):
+                text += part
+        except OSError:  # Linux reports the closed terminal this way.
+            pass
+        os.close(outer)
+        return code, text.decode().replace("\r\n", "\n")
+
+    def packages(self, *missing, works=True):
+        """Until sudo apt-get install runs, these packages are absent."""
+        names = "|".join(missing)
+        self.tool(
+            "dpkg-query",
+            f'case "$4" in {names}) [ -e "$HOME/apt" ] || exit 1;; esac\n'
+            "echo 'install ok installed'",
+        )
+        done = 'case "$*" in *" install "*) touch "$HOME/apt";; esac'
+        self.tool("sudo", f'echo "$*" >>"$HOME/sudo"\n{done if works else "exit 100"}')
+
+    def sudo(self):
+        path = self.home / "sudo"
+        return path.read_text().splitlines() if path.exists() else []
+
     def calls(self):
         path = self.home / "calls"
         return path.read_text().splitlines() if path.exists() else []
@@ -172,21 +211,8 @@ def test_install_runs_the_verified_program(site):
     assert site.calls()[1].endswith("install --enable-linger answer=none")
 
 
-def test_questions_reach_the_terminal_although_the_script_is_piped(site, tmp_path):
-    script = tmp_path / "install.sh"
-    script.write_text(installer.render(site.trust))
-    outer, inner = os.openpty()
-    with subprocess.Popen(
-        ["setsid", "--ctty", "--wait", "sh", "-c", f"cat '{script}' | sh"],
-        env=site.env,
-        stdin=inner,
-        stdout=inner,
-        stderr=inner,
-    ) as process:
-        os.write(outer, b"yes\n")
-        assert process.wait(30) == 0
-    os.close(inner)
-    os.close(outer)
+def test_questions_reach_the_terminal_although_the_script_is_piped(site):
+    assert site.terminal("yes\n")[0] == 0
     assert site.calls()[0].endswith("install answer=yes")
 
 
@@ -365,9 +391,53 @@ def test_missing_packages_are_named_without_installing_them(site):
     site.tool("apt", 'echo apt >>"$HOME/calls"')
     site.tool("sudo", 'echo sudo >>"$HOME/calls"')
     result = site.run()
-    assert result.returncode == 1 and site.seen == []
+    assert result.returncode == 1
+    assert not any("tar.gz" in line for line in site.seen)
     assert "  sudo apt install bluez mpv\n" in result.stderr
     assert site.untouched()
+
+
+def test_missing_packages_are_installed_after_consent(site):
+    site.packages("mpv")
+    code, text = site.terminal("y\nyes\n")
+    assert code == 0, text
+    assert "system packages: mpv\n" in text
+    assert site.sudo() == [
+        "apt-get update",
+        "apt-get install -y --no-remove --no-install-recommends mpv",
+    ]
+    assert site.calls()[0].endswith("install answer=yes")
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", "yep\n"])
+def test_packages_are_not_installed_without_consent(site, answer):
+    site.packages("mpv", "bluez")
+    code, text = site.terminal(answer)
+    assert code == 1 and "sudo apt install bluez mpv" in text
+    assert site.sudo() == [] and site.untouched()
+
+
+def test_failed_package_installation_stops(site):
+    site.packages("mpv", works=False)
+    code, text = site.terminal("y\n")
+    assert code == 1 and "still missing: mpv" in text
+    assert len(site.sudo()) == 2 and site.untouched()
+
+
+@pytest.mark.parametrize("name", ["bluez", "pipewire-bin", "libspa-0.2-bluetooth"])
+def test_new_audio_services_need_another_sign_in(site, name):
+    site.packages("mpv", name)
+    code, text = site.terminal("y\n")
+    assert code == 1 and "sign in again" in text
+    assert site.untouched()
+
+
+def test_packages_are_not_offered_for_a_release_that_cannot_run(site):
+    site.publish(glibc="2.999")
+    site.packages("mpv")
+    code, text = site.terminal("y\n")
+    assert code == 1 and "needs glibc 2.999" in text
+    assert "Install them" not in text and site.sudo() == [] and site.untouched()
 
 
 def test_root_and_other_systems_are_refused(site):

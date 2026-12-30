@@ -1,5 +1,8 @@
 #!/bin/sh
-# Install or remove Bluadio for the current user. No sudo and no system changes.
+# Install or remove Bluadio for the current user. Needs a 64-bit Debian-based system
+# with openssl, bluez, pipewire, pipewire-bin, wireplumber, libspa-0.2-bluetooth and
+# mpv. Missing packages are installed with sudo only after you agree. Nothing else
+# uses sudo.
 # Paste one of these lines, with the address of the release you want:
 #   curl -fsSL ADDRESS/install.sh | sh
 #   curl -fsSL ADDRESS/install.sh | sh -s -- uninstall
@@ -93,7 +96,7 @@ signed_release() { # sets version, name, size, unpacked and sum
     unpacked=$(number unpacked "$asset") sum=$(text sha256 "$asset")
 }
 
-download() { # leaves the checked program at $work/bluadio
+choose() { # sets version, name, size, unpacked and sum, or stops on an unsuitable system
     if [ -z "$FEED" ] || [ -z "$KEYS$PIN" ]; then
         fail 'There is no public release yet. No files changed.'
     fi
@@ -119,7 +122,9 @@ EOF
         ! only '[1-9][0-9]{0,8}' "$size" || ! only '[1-9][0-9]{0,8}' "$unpacked"; then
         fail 'The release list is damaged. No files changed.'
     fi
+}
 
+download() { # leaves the checked program at $work/bluadio
     say "Downloading Bluadio $version for $arch"
     fetch "$name" "$size"
     if [ "$(sha256sum "$work/$name" | cut -d ' ' -f 1)" != "$sum" ]; then
@@ -132,9 +137,9 @@ EOF
     chmod 700 "$work/bluadio"
 }
 
-packages() {
-    command -v dpkg-query >/dev/null 2>&1 ||
-        fail 'Only Debian-based systems are supported. No files changed.'
+terminal() { (: </dev/tty) 2>/dev/null; }
+
+find_missing() {
     missing=
     for package in openssl bluez pipewire pipewire-bin wireplumber libspa-0.2-bluetooth mpv; do
         case $(dpkg-query -W -f '${Status}' "$package" 2>/dev/null) in
@@ -142,15 +147,48 @@ packages() {
             *) missing="$missing $package" ;;
         esac
     done
+}
+
+packages() {
+    command -v dpkg-query >/dev/null 2>&1 ||
+        fail 'Only Debian-based systems are supported. No files changed.'
+    find_missing
     [ -z "$missing" ] && return
-    say 'Bluadio needs these system packages. Install them, sign in again and rerun the same line.' >&2
-    say "  sudo apt install$missing" >&2
-    fail 'No files changed.'
+    wanted=$missing
+    if ! terminal || ! command -v sudo >/dev/null 2>&1; then
+        say 'Bluadio needs these system packages. Install them, sign in again and rerun the same line.' >&2
+        say "  sudo apt install$wanted" >&2
+        fail 'No files changed.'
+    fi
+    say "Bluadio needs these system packages:$wanted"
+    say 'They stay installed if you remove Bluadio later.'
+    printf 'Install them now with sudo? [y/N] '
+    answer=
+    read -r answer </dev/tty
+    case $answer in
+        [Yy] | [Yy][Ee][Ss]) ;;
+        *) fail "No files changed. To install them yourself, run: sudo apt install$wanted" ;;
+    esac
+    # The redirects are for questions from sudo and apt, not for file access.
+    # An unrelated broken source must not stop this. The next command decides.
+    # shellcheck disable=SC2024
+    sudo apt-get update </dev/tty
+    # Never let apt remove something else to make room for these.
+    # shellcheck disable=SC2024,SC2086
+    sudo apt-get install -y --no-remove --no-install-recommends $wanted </dev/tty
+    find_missing
+    [ -z "$missing" ] ||
+        fail "These packages are still missing:$missing. Bluadio is not installed. Read the apt message above, fix it and run the same line again."
+    case " $wanted " in
+        *' bluez '* | *' pipewire'* | *' wireplumber '* | *' libspa'*)
+            fail 'The packages are installed. To start their audio services, sign out, sign in again and run the same line once more.'
+            ;;
+    esac
 }
 
 run() {
     # The script itself arrives on stdin, so questions must be read from the terminal.
-    if (: </dev/tty) 2>/dev/null; then
+    if terminal; then
         "$@" </dev/tty
     else
         "$@" </dev/null
@@ -186,7 +224,15 @@ main() {
     work=$(mktemp -d) || fail 'Could not create a temporary folder. No files changed. Set TMPDIR to a folder you can write to.'
     trap 'rm -rf "$work"' EXIT
     trap 'exit 130' HUP INT PIPE TERM
-    [ "$action" = uninstall ] || packages
+    if [ "$action" = install ]; then
+        # Checking the signature needs openssl. Otherwise look at the system first,
+        # so nobody installs packages for a release that cannot run here.
+        command -v openssl >/dev/null 2>&1 || packages
+        choose
+        packages
+    else
+        choose
+    fi
     download
     "$work/bluadio" --version >/dev/null ||
         fail 'The program does not start on this system. No files changed. Use a 64-bit OS. If the temporary folder forbids programs, set TMPDIR to another folder.'
