@@ -38,6 +38,7 @@ class Proxy:
         self.tasks: dict[str, set[asyncio.Task]] = {}
         self.stopping: dict[str, tuple[dict, str]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
+        self.connect_deadline: dict[str, float] = {}
 
     @contextmanager
     def pending(self, lid: str) -> Iterator[None]:
@@ -95,7 +96,11 @@ class Proxy:
     def tick(self, enabled: bool, subscribed: bool) -> None:
         for lease in self.book.live():
             lid = lease["lease_id"]
-            if not self.book.valid(lid) or (
+            if self.runtime.clock() >= self.connect_deadline.get(
+                lid, float("inf")
+            ) and self.book.valid(lid):
+                self.release(lease)
+            elif not self.book.valid(lid) or (
                 self.ready and lease["adapter_id"] not in self.scans.available()
             ):
                 self.release(lease)
@@ -138,7 +143,9 @@ class Proxy:
 
     def release(self, lease: dict) -> dict:
         lid = lease["lease_id"]
-        result = self.book.cancel(lid, lease["device_key"], lease["generation"])
+        result = self.book.get(lid)
+        if result["status"] == "active":
+            result = self.book.cancel(lid, lease["device_key"], lease["generation"])
         if result["status"] == "draining" and lid not in self.clean:
             if not self.operation(lid):
                 self.book.released(lid)
@@ -328,7 +335,11 @@ class Proxy:
                         code,
                     )
                 if made:
-                    await self.radio.remove(a, address)
+                    try:
+                        await self.radio.remove(a, address)
+                    except Exception:
+                        with self.db:
+                            self.book.finish(rid, "failed", "bond_cleanup_failed")
         finally:
             self.work.pop(lid, None)
             self.release(lease)
@@ -518,9 +529,12 @@ class Proxy:
                 cmd in ("connect", "play_url")
                 and self.speaker(sid)["connection"] != "connected"
             ):
+                self.connect_deadline[lid] = self.runtime.clock() + 20
                 async with asyncio.timeout(20):
                     with self.pending(lid):
                         await self.radio.connect(a, address, valid)
+                if self.runtime.clock() >= self.connect_deadline.pop(lid):
+                    raise TimeoutError
                 require(valid(), "lease_expired", 409)
             state = self.speakers.setdefault(sid, {})
             if cmd != "connect":
@@ -544,7 +558,10 @@ class Proxy:
             self.emit("speaker.updated", self.speaker(sid))
             self.finish_command(b, sid, None)
         except asyncio.CancelledError:
-            self.finish_command(b, sid, "cancelled")
+            expired = self.runtime.clock() >= self.connect_deadline.get(
+                lid, float("inf")
+            )
+            self.finish_command(b, sid, "timeout" if expired else "cancelled")
         except Exception as exc:
             code = (
                 exc.code
@@ -556,5 +573,6 @@ class Proxy:
             self.finish_command(b, sid, code)
             self.release(lease)
         finally:
+            self.connect_deadline.pop(lid, None)
             if self.work.get(lid) is asyncio.current_task():
                 self.work.pop(lid, None)

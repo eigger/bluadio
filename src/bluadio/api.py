@@ -129,9 +129,13 @@ class Control:
         await self.disconnect_clients()
 
     async def disconnect_clients(self) -> None:
-        if self.proxy:
-            await self.proxy.stop()
-        await asyncio.gather(*(ws.close(code=1008) for ws in tuple(self.clients)))
+        clients = tuple(self.clients)
+        self.clients.clear()
+        self.queues.clear()
+        await asyncio.gather(
+            *(ws.close(code=1008) for ws in clients),
+            *([self.proxy.stop()] if self.proxy else []),
+        )
 
     def state(self) -> dict:
         return {

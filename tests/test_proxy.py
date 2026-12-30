@@ -388,3 +388,119 @@ async def test_unknown_after_crash(lab):
         p.book.record(rid, "dummy", "command", grant["lease_id"])
     restarted = Proxy(p.runtime, lambda *a: None)
     assert restarted.book.request(rid)["status"] == "unknown"
+
+
+async def test_second_cancel_during_bluez_completion(lab):
+    from unittest.mock import AsyncMock
+
+    from bluadio.bluez import SINK, BlueZ
+
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    p.acquire(grant, x.controller)
+    radio = BlueZ()
+    radio.device = AsyncMock(
+        return_value=("/d", {"Paired": True, "Connected": False, "UUIDs": [SINK]})
+    )
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def delayed(*args):
+        started.set()
+        await finished.wait()
+
+    radio.call = delayed
+    x.radio.connect = radio.connect
+    lid = grant["lease_id"]
+    p.command(grant["speaker_id"], command(grant))
+    await asyncio.wait_for(started.wait(), 1)
+    worker = p.work[lid]
+    p.release(grant)
+    await asyncio.sleep(0)
+    worker.cancel()
+    assert (await p.wait_release(lid))["status"] == "draining"
+    finished.set()
+    await asyncio.sleep(0)
+    assert not x.radio.plays
+    assert p.db.execute("SELECT 1 FROM radio_pending WHERE lid=?", (lid,)).fetchone()
+
+
+async def test_slow_connect_with_renewals(lab):
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    p.acquire(grant, x.controller)
+    x.radio.gate.clear()
+    play = command(grant)
+    lid = grant["lease_id"]
+    p.command(grant["speaker_id"], play)
+    await asyncio.sleep(0)
+    for now in (5, 10, 15, 19):
+        x.clock[0] = now
+        p.tick(False, False)
+        assert p.book.renew(lid, grant)["status"] == "active"
+    x.clock[0] = 20
+    p.tick(False, False)
+    assert (await p.wait_release(lid))["termination_confirmed"]
+    assert p.book.request(play["request_id"])["error_code"] == "timeout"
+    assert not x.radio.plays
+
+
+async def test_old_route_cannot_remove_replacement(lab):
+    x = await lab()
+    old = await register(x)
+    sid = old["speaker_id"]
+    removed = await x.p.delete(sid, old["route_id"], False)
+    replacement = lease(x, 3, speaker_id=sid)
+    _, jid = await submit(x, replacement)
+    await x.p.work[replacement["lease_id"]]
+    await x.p.wait_release(replacement["lease_id"])
+    new = x.p.job(jid)["route_id"]
+    assert new != old["route_id"]
+    assert await x.p.delete(sid, old["route_id"], True) == removed
+    assert x.p.speaker(sid)["route_id"] == new
+    assert not x.radio.removed
+
+
+async def test_two_adapters_and_distinct_devices(lab):
+    x = await lab()
+    first = await register(x)
+    other = "12:34:56:78:90:AC"
+    scan = x.p.scans.start({"usb"})
+    x.p.scans.observe("usb", {"address": other, "sink": True, "name": "Room"})
+    c = x.p.scans.result(scan)["candidates"][0]
+    second = lease(x, adapter_id="usb", device_key=c["device_key"])
+    x.p.acquire(second, x.controller)
+    result = x.p.pair(
+        dict(
+            second,
+            scan_id=scan,
+            candidate_id=c["candidate_id"],
+            request_id=uid(),
+            name_revision=1,
+        ),
+        None,
+    )
+    await x.p.work[second["lease_id"]]
+    await x.p.wait_release(second["lease_id"])
+    playback = lease(
+        x,
+        2,
+        adapter_id="usb",
+        device_key=c["device_key"],
+        purpose="playback",
+        speaker_id=second["speaker_id"],
+        route_id=x.p.job(result["job_id"])["route_id"],
+    )
+    for grant in [first, playback]:
+        x.p.acquire(grant, x.controller)
+        x.p.command(grant["speaker_id"], command(grant))
+        await x.p.work[grant["lease_id"]]
+    assert len(x.radio.plays) == 2
+    x.radio.available.remove("usb")
+    await x.p.refresh()
+    x.p.tick(True, True)
+    await x.p.wait_release(playback["lease_id"])
+    assert x.p.speaker(first["speaker_id"])["playback"] == "playing"
+    assert x.p.speaker(playback["speaker_id"])["playback"] == "idle"

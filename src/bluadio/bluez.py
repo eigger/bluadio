@@ -35,6 +35,15 @@ def transport(path: str) -> str:
     return "onboard" if "platform" in parts else "unknown"
 
 
+async def settle(operation: asyncio.Task) -> None:
+    try:
+        await asyncio.shield(operation)
+    except asyncio.CancelledError as exc:
+        # A second cancellation cannot prove that the remote operation completed.
+        operation.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise TimeoutError from exc
+
+
 class BlueZ:
     def __init__(self) -> None:
         self.bus: MessageBus | None = None
@@ -270,13 +279,18 @@ class BlueZ:
                 self.agent = True
         require(valid(), "lease_expired", 409)
         self.allowed[path] = valid
-        operation = asyncio.create_task(self.call(path, DEVICE, "Pair"))
+
+        async def start_pair() -> None:
+            require(valid(), "lease_expired", 409)
+            await self.call(path, DEVICE, "Pair")
+
+        operation = asyncio.create_task(start_pair())
         try:
             try:
                 await asyncio.shield(operation)
             except asyncio.CancelledError:
                 self.allowed.pop(path, None)
-                await operation
+                await settle(operation)
                 await self.remove(adapter, address)
                 raise
             try:
@@ -300,14 +314,17 @@ class BlueZ:
         require(d.get("Paired"), "bond_missing", 409)
         require(SINK in d.get("UUIDs", []), "unsupported_profile", 409)
         require(valid(), "lease_expired", 409)
-        operation = asyncio.create_task(
-            self.call(path, DEVICE, "ConnectProfile", "s", [SINK])
-        )
+
+        async def start_connect() -> None:
+            require(valid(), "lease_expired", 409)
+            await self.call(path, DEVICE, "ConnectProfile", "s", [SINK])
+
+        operation = asyncio.create_task(start_connect())
         try:
             await asyncio.shield(operation)
         except asyncio.CancelledError:
             # Cancellation of a Python waiter is not a BlueZ completion signal.
-            await operation
+            await settle(operation)
             raise
 
     async def disconnect(self, adapter: str, address: str) -> bool:

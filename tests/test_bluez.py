@@ -94,3 +94,101 @@ async def test_cancel_waits_for_bluez():
     reply.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_private_dbus(monkeypatch):
+    from dbus_fast.aio import MessageBus
+
+    from bluadio.bluez import BLUEZ
+
+    daemon = await asyncio.create_subprocess_exec(
+        "dbus-daemon",
+        "--session",
+        "--nofork",
+        "--print-address=1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    radio = BlueZ()
+    server = None
+    scan = None
+    try:
+        address = (await asyncio.wait_for(daemon.stdout.readline(), 2)).decode().strip()
+        assert address.startswith("unix:")
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+        a = "/org/bluez/hci7"
+        path = a + "/dev_02_00_00_00_00_01"
+        remote = "02:00:00:00:00:01"
+        attrs = {
+            "Adapter": Variant("o", a),
+            "Address": Variant("s", remote),
+            "UUIDs": Variant("as", [SINK]),
+            "Paired": Variant("b", False),
+            "Connected": Variant("b", False),
+        }
+        objects = {
+            a: {
+                ADAPTER: {
+                    "Address": Variant("s", "02:00:00:00:00:02"),
+                    "Powered": Variant("b", True),
+                }
+            },
+            path: {DEVICE: attrs},
+        }
+        calls = []
+
+        def handle(msg):
+            if msg.message_type != MessageType.METHOD_CALL:
+                return None
+            calls.append(msg.member)
+            if msg.member == "GetManagedObjects":
+                return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "SetDiscoveryFilter":
+                assert msg.body[0]["Transport"].value == "bredr"
+            if msg.member == "StartDiscovery":
+                server.send(
+                    Message.new_signal(
+                        path,
+                        "org.freedesktop.DBus.Properties",
+                        "PropertiesChanged",
+                        "sa{sv}as",
+                        [DEVICE, {"RSSI": Variant("n", -45)}, []],
+                    )
+                )
+            if msg.member == "Pair":
+                attrs["Paired"] = Variant("b", True)
+            if msg.member in ("ConnectProfile", "DisconnectProfile"):
+                assert msg.body == [SINK]
+                attrs["Connected"] = Variant("b", msg.member == "ConnectProfile")
+            return Message.new_method_return(msg)
+
+        server.add_message_handler(handle)
+        async with asyncio.timeout(5):
+            adapter = (await radio.adapters())[0]["adapter_id"]
+            found = asyncio.Queue()
+            scan = asyncio.create_task(radio.scan(adapter, found.put_nowait))
+            assert (await found.get())["address"] == remote
+            scan.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scan
+            assert "Pair" not in calls and "ConnectProfile" not in calls
+            assert await radio.pair(adapter, remote, lambda: True)
+            assert not await radio.pair(adapter, remote, lambda: True)
+            await radio.connect(adapter, remote, lambda: True)
+            assert await radio.disconnect(adapter, remote)
+            assert (
+                calls.count("StartDiscovery")
+                == calls.count("StopDiscovery")
+                == calls.count("Pair")
+                == 1
+            )
+    finally:
+        if scan:
+            scan.cancel()
+            await asyncio.gather(scan, return_exceptions=True)
+        await radio.close()
+        if server:
+            server.disconnect()
+        daemon.terminate()
+        await daemon.wait()
