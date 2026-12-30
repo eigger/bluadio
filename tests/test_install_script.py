@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import platform
+import shutil
 import ssl
 import subprocess
 import tarfile
@@ -104,17 +105,70 @@ class Site:
             openssl("dgst", "-sha256", "-sign", self.private, input=body)
         )
 
+    def render(self):
+        line = "radios=/sys/class/rfkill\n"
+        script = installer.render(self.trust)
+        assert script.count(line) == 1
+        return script.replace(line, f"radios='{self.home.parent}/radios'\n")
+
     def run(self, *args, script=None, **env):
         """Pipe the script to sh in a session without a terminal, as cron would."""
         return subprocess.run(
             ["sh", "-s", "--", *args],
-            input=script or installer.render(self.trust),
+            input=script or self.render(),
             env=self.env | env,
             text=True,
             capture_output=True,
             start_new_session=True,
             timeout=30,
         )
+
+    def terminal(self, answers):
+        """Pipe the script to sh as a person at a terminal would."""
+        script = self.home.parent / "install.sh"
+        script.write_text(self.render())
+        outer, inner = os.openpty()
+        with subprocess.Popen(
+            ["setsid", "--ctty", "--wait", "sh", "-c", f"cat '{script}' | sh"],
+            env=self.env,
+            stdin=inner,
+            stdout=inner,
+            stderr=inner,
+        ) as process:
+            os.write(outer, answers.encode())
+            code = process.wait(30)
+        os.close(inner)
+        text = b""
+        try:
+            while part := os.read(outer, 65536):
+                text += part
+        except OSError:  # Linux reports the closed terminal this way.
+            pass
+        os.close(outer)
+        return code, text.decode().replace("\r\n", "\n")
+
+    def radio(self, kind="bluetooth", soft=1, hard=0):
+        """Add a radio switch and return its software block."""
+        folder = self.home.parent / f"radios/rfkill{kind}"
+        folder.mkdir(parents=True)
+        for name, value in {"type": kind, "soft": soft, "hard": hard}.items():
+            (folder / name).write_text(f"{value}\n")
+        return folder / "soft"
+
+    def packages(self, *missing, works=True):
+        """Until sudo apt-get install runs, these packages are absent."""
+        names = "|".join(missing)
+        self.tool(
+            "dpkg-query",
+            f'case "$4" in {names}) [ -e "$HOME/apt" ] || exit 1;; esac\n'
+            "echo 'install ok installed'",
+        )
+        done = 'case "$*" in *" install "*) touch "$HOME/apt";; esac'
+        self.tool("sudo", f'echo "$*" >>"$HOME/sudo"\n{done if works else "exit 100"}')
+
+    def sudo(self):
+        path = self.home / "sudo"
+        return path.read_text().splitlines() if path.exists() else []
 
     def calls(self):
         path = self.home / "calls"
@@ -172,21 +226,8 @@ def test_install_runs_the_verified_program(site):
     assert site.calls()[1].endswith("install --enable-linger answer=none")
 
 
-def test_questions_reach_the_terminal_although_the_script_is_piped(site, tmp_path):
-    script = tmp_path / "install.sh"
-    script.write_text(installer.render(site.trust))
-    outer, inner = os.openpty()
-    with subprocess.Popen(
-        ["setsid", "--ctty", "--wait", "sh", "-c", f"cat '{script}' | sh"],
-        env=site.env,
-        stdin=inner,
-        stdout=inner,
-        stderr=inner,
-    ) as process:
-        os.write(outer, b"yes\n")
-        assert process.wait(30) == 0
-    os.close(inner)
-    os.close(outer)
+def test_questions_reach_the_terminal_although_the_script_is_piped(site):
+    assert site.terminal("yes\n")[0] == 0
     assert site.calls()[0].endswith("install answer=yes")
 
 
@@ -365,9 +406,89 @@ def test_missing_packages_are_named_without_installing_them(site):
     site.tool("apt", 'echo apt >>"$HOME/calls"')
     site.tool("sudo", 'echo sudo >>"$HOME/calls"')
     result = site.run()
-    assert result.returncode == 1 and site.seen == []
+    assert result.returncode == 1
+    assert not any("tar.gz" in line for line in site.seen)
     assert "  sudo apt install bluez mpv\n" in result.stderr
     assert site.untouched()
+
+
+def test_missing_packages_are_installed_after_consent(site):
+    site.packages("mpv")
+    code, text = site.terminal("y\nyes\n")
+    assert code == 0, text
+    assert "system packages: mpv\n" in text
+    assert site.sudo() == [
+        "apt-get update",
+        "apt-get install -y --no-remove --no-install-recommends mpv",
+    ]
+    assert site.calls()[0].endswith("install answer=yes")
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", "yep\n"])
+def test_packages_are_not_installed_without_consent(site, answer):
+    site.packages("mpv", "bluez")
+    code, text = site.terminal(answer)
+    assert code == 1 and "sudo apt install bluez mpv" in text
+    assert site.sudo() == [] and site.untouched()
+
+
+def test_failed_package_installation_stops(site):
+    site.packages("mpv", works=False)
+    code, text = site.terminal("y\n")
+    assert code == 1 and "still missing: mpv" in text
+    assert len(site.sudo()) == 2 and site.untouched()
+
+
+@pytest.mark.parametrize("name", ["bluez", "pipewire-bin", "libspa-0.2-bluetooth"])
+def test_new_audio_services_need_another_sign_in(site, name):
+    site.packages("mpv", name)
+    code, text = site.terminal("y\n")
+    assert code == 1 and "sign in again" in text
+    assert site.untouched()
+
+
+def test_only_openssl_is_offered_before_the_release_is_checked(site):
+    """Hide the real openssl, then let the pretend apt put it back."""
+    tools = site.home.parent / "tools"
+    tools.mkdir()
+    for folder in ("/usr/bin", "/bin"):
+        for path in Path(folder).iterdir():
+            link = tools / path.name
+            if path.name != "openssl" and not link.is_symlink():
+                link.symlink_to(path)
+    site.env["PATH"] = f"{site.bin}:{tools}"
+    site.publish(glibc="2.999")
+    site.packages("openssl", "mpv")
+    real = shutil.which("openssl")
+    with (site.bin / "sudo").open("a") as file:
+        file.write(f'ln -sf {real} "{site.bin}/openssl"\n')
+    code, text = site.terminal("y\n")
+    assert code == 1 and "needs glibc 2.999. System packages were installed" in text
+    assert site.sudo()[-1].endswith("--no-install-recommends openssl")
+
+    (site.home / "sudo").unlink()
+    (site.bin / "openssl").unlink()
+    (site.home / "apt").unlink()
+    site.tool("uname", '[ "$1" = -m ] && echo armv7l || echo Linux')
+    code, text = site.terminal("y\n")
+    assert code == 1 and "armv7l" in text and site.sudo() == []
+
+
+def test_later_failure_does_not_hide_installed_packages(site):
+    site.packages("mpv")
+    site.archive.write_bytes(b"x" * site.archive.stat().st_size)
+    code, text = site.terminal("y\n")
+    assert code == 1 and "does not match" in text
+    assert "System packages were installed and stay" in text
+    assert "No files changed" not in text and site.calls() == []
+
+
+def test_packages_are_not_offered_for_a_release_that_cannot_run(site):
+    site.publish(glibc="2.999")
+    site.packages("mpv")
+    code, text = site.terminal("y\n")
+    assert code == 1 and "needs glibc 2.999" in text
+    assert "Install them" not in text and site.sudo() == [] and site.untouched()
 
 
 def test_root_and_other_systems_are_refused(site):
@@ -460,3 +581,42 @@ def test_interrupted_download_of_the_script_runs_nothing(site):
 def test_unsafe_trust_is_not_rendered(site, change):
     with pytest.raises(ValueError):
         installer.render(site.trust | change)
+
+
+def test_a_bluetooth_block_is_lifted(site):
+    wifi, soft = site.radio("wlan"), site.radio()
+    site.tool("rfkill", "exit 1")
+    site.tool("sudo", 'echo "$*" >>"$HOME/sudo"\n[ "$1" != -n ] || shift\nexec "$@"')
+    result = site.run()
+    assert result.returncode == 0, result.stderr
+    assert "Turning it on" in result.stdout and "still off" not in result.stderr
+    assert soft.read_text() == "0\n" and wifi.read_text() == "1\n"
+    assert site.sudo() == [f"-n tee {soft}"]
+    assert "Turning it on" not in site.run().stdout and len(site.sudo()) == 1
+
+
+def test_a_bluetooth_block_needs_no_sudo_if_the_account_may_lift_it(site):
+    soft = site.radio()
+    site.tool("rfkill", f"[ \"$*\" = 'unblock bluetooth' ] && echo 0 >'{soft}'")
+    site.tool("sudo", 'echo "$*" >>"$HOME/sudo"')
+    assert site.run().returncode == 0
+    assert soft.read_text() == "0\n" and site.sudo() == []
+
+
+def test_a_remaining_bluetooth_block_does_not_stop_the_install(site):
+    site.radio()
+    site.tool("rfkill", "exit 1")
+    site.tool("sudo", "exit 1")
+    result = site.run()
+    assert result.returncode == 0 and len(site.calls()) == 1
+    assert "sudo rfkill unblock bluetooth" in result.stderr
+
+
+def test_a_hardware_switch_and_removal_leave_bluetooth_alone(site):
+    soft = site.radio(hard=1)
+    site.tool("sudo", 'echo "$*" >>"$HOME/sudo"')
+    result = site.run()
+    assert result.returncode == 0 and "switch on this device" in result.stderr
+    (soft.parent / "hard").write_text("0\n")
+    site.run("uninstall")
+    assert soft.read_text() == "1\n" and site.sudo() == []

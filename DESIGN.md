@@ -84,7 +84,7 @@ HA가 device_key마다 발급한 speaker_id(UUID)는 모든 경로에서 같다.
 |---|---|
 | DELETE /v1/session | 해당 토큰의 신규 요청과 갱신을 차단하고 소유 작업을 정리한 뒤 토큰 폐기 |
 | GET /v1/state | bridge_id, api_major, service_version, deployment, capabilities, epoch, seq, adapters, speakers, discovery_enabled, candidates, leases, maintenance를 포함한 전체 상태 |
-| POST /v1/scans | adapter_id 선택 가능, 생략 시 사용 가능한 전체 검색. scan_id 반환 |
+| POST /v1/scans | adapter_id 선택 가능, 생략 시 사용 가능한 전체 검색. 쓸 어댑터가 없으면 꺼진 어댑터를 최대 5초 동안 켠 뒤 검색하고 8초 안에 응답한다. scan_id 반환. 쓸 어댑터가 없으면 409 adapter_unavailable, 모두 사용 중이면 409 busy |
 | GET /v1/scans/{scan_id} | 진행 상태와 discovery.updated 형식의 후보 목록 |
 | DELETE /v1/scans/{scan_id} | 검색 취소 |
 | POST /v1/pairings | scan_id, candidate_id, device_key, speaker_id, lease_id, generation, request_id, name_revision과 선택 항목 display_name을 받아 202와 job_id 반환 |
@@ -144,7 +144,8 @@ Raspberry Pi OS Lite와 Debian 계열 ARM64 SBC를 우선 대상으로 한다. W
 
 ## 내장 Bluetooth와 USB 동글
 
-- adapters는 adapter_id, name, transport(onboard/usb/unknown), available, capacity, active_speaker_ids를 제공한다. 컨트롤러 주소에 영속 ID를 매핑한다. hci 번호는 식별자로 쓰지 않는다. 변경 시 adapter.updated를 발행한다. BLE 전용은 제외 사유를 표시한다.
+- adapters는 adapter_id, name, transport(onboard/usb/unknown), available, capacity, active_speaker_ids를 제공한다. 컨트롤러 주소에 영속 ID를 매핑한다. hci 번호는 식별자로 쓰지 않는다. 변경 시 adapter.updated를 발행한다. BLE 전용은 제외 사유를 표시한다. error_code는 꺼진 어댑터면 powered_off, Classic 지원을 확인하지 못했으면 classic_unconfirmed다.
+- 쓸 수 있는 어댑터가 하나도 없으면 서비스가 시작 후 꺼진 어댑터를 켠다. 실패하면 약 1분 동안 최대 6번 시도한다. 한 번 켜진 어댑터를 사용자가 끄면 그대로 두고, 요청받은 검색에 쓸 어댑터가 없을 때만 다시 켠다. 서비스가 어댑터를 끄지는 않는다. rfkill 소프트웨어 차단은 권한이 필요해 한 줄 설치 스크립트가 푼다(2026-12-30 소유자 요청).
 - 여러 어댑터에서 발견한 동일 기기는 검색 방식과 무관하게 device_key로 묶고 경로별 candidate_id를 제공한다. 모든 프록시가 동일한 원격 주소에 HA가 부여한 동일 speaker_id를 사용한다. 경로 변경은 확인 후 재페어링하며 ID를 유지한다. 동글 제거 시 해당 출력만 중지하고 재삽입 시 등록을 복구한다.
 - 기본 capacity는 어댑터당 1이다. 내장에 A, 동글에 B를 연결하면 독립 MPV와 출력 노드에서 동시 재생하는 것이 목표다. 같은 음원도 시간 동기화는 보장하지 않는다.
 - 용량이 부족하면 A를 정지한 뒤 B를 선택한다. 기존 소유자의 임대로 보낸 switch_to 명령은 args.expected_active_id가 현재 점유자와 일치할 때만 기존 출력을 정지·해제한다. 새 대상 연결은 기존 임대 종료 확인 후 새 대상의 임대로만 허용한다. 경합 시 409를 반환한다. 이후 play_url로 재생한다.
@@ -177,7 +178,9 @@ Docker 없이 사용자 권한으로 운영한다. 아래는 설치기 인터페
 | doctor | 변경 없이 권한·세션·오디오·네트워크·자동 시작 조건을 확인한다. |
 
 - 기본 쓰기 범위는 사용자 XDG 데이터·설정·상태·캐시·런타임 경로의 bluadio 하위, 사용자 systemd의 bluadio.service와 활성화 링크, 사용자 bin의 전용 실행 링크다. 기존 파일과 충돌하면 덮어쓰지 않는다. 설치 내역으로 소유권을 확인하고 무관한 파일과 사용자가 수정한 파일은 보존한다.
-- 전역 pip, apt 변경, Docker 설치, 방화벽·그룹·기본 오디오 출력·BlueZ 설정 수정과 공유 데몬 재시작을 하지 않는다. BlueZ, PipeWire, WirePlumber, Bluetooth 오디오 플러그인 또는 권한이 없으면 필요한 항목을 안내하고 중단한다. 최소 OS용 의존성 설치는 별도 선택 절차로 분리한다.
+- 필수 패키지는 한 줄 설치 스크립트가 사용자의 동의를 받아 설치한다(2026-12-30 소유자 결정). 제거할 때는 남긴다. 번들의 install은 패키지를 설치하지 않는다.
+- 동의 없는 apt 변경, 전역 pip, Docker 설치, 방화벽·그룹·기본 오디오 출력·BlueZ 설정 수정과 공유 데몬 재시작을 하지 않는다. BlueZ, PipeWire, WirePlumber, Bluetooth 오디오 플러그인 또는 권한이 없으면 필요한 항목을 안내하고 중단한다. 최소 OS용 의존성 설치는 별도 선택 절차로 분리한다.
+- 설치 경로의 폴더는 사용자 본인만 바꿀 수 있어야 한다. 사용자와 이름이 같고 구성원이 본인뿐인 기본 그룹의 쓰기 권한은 안전한 것으로 본다. 접근 제어 목록(ACL)이 있으면 제외한다. 그 밖의 그룹·전체 쓰기 권한은 동의를 받아 거두고, 소유자가 다르면 명령만 안내한다.
 - 사용자 서비스의 무인 부팅에 linger가 필요하면 기존 값을 확인하고 별도 동의가 있을 때만 변경한다. 다른 사용자 서비스에도 영향을 주므로 제거 시 원복 가능 여부를 확인하고 공유 중이면 유지 사유를 알린다.
 - 실제 페어링은 OS에 기록된다. 명시적 해제를 선택한 경우에만 서비스가 새로 만든 bond를 해제한다. 제거 결과에 남은 기록과 수동 설치한 패키지를 구분해 표시한다.
 - 검증 시 설치 전후와 제거 후의 패키지, 활성 서비스, 기본 출력, 기존 페어링 및 사용자 파일 목록을 비교한다. 중간 실패와 두 번째 제거도 시험한다.
@@ -228,7 +231,7 @@ release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 �
 
 사용자에게 안내하는 주소는 main의 install.sh 하나로 고정한다. 이 스크립트는 releases/latest의 정식판, 없으면 가장 최근 베타를 찾아 그 릴리스의 install.sh를 실행하는 일만 한다. main 변경이 새 설치에 바로 적용되므로 검증과 설치 규칙을 넣지 않는다.
 
-릴리스에 첨부하는 install.sh는 tools/install.sh를 원본으로 하고 tools/installer.py가 그 버전의 배포 주소와 trust.json의 공개키를 넣는다. 서명 없는 베타에는 공개키 대신 그 버전의 파일 하나에 대한 크기와 SHA-256을 넣는다. 이 방식은 베타에만 허용한다. prerelease는 releases/latest로 열리지 않아 GitHub API 목록에서 찾는다. 스크립트는 jq 없이 읽으므로 release.json은 json.dumps가 만드는 형태로 쓰고 문자열에 이스케이프나 중괄호를 넣지 않는다. 값을 넣지 않은 원본은 공개 릴리스가 없다고 알리고 끝난다. 스크립트는 서명 또는 고정 해시를 확인하고 번들의 install이나 uninstall을 호출하는 역할만 한다. 설치 규칙은 번들에 둔다. 질문은 /dev/tty에서 읽는다. 전체를 받기 전에는 아무 명령도 실행하지 않는다. sudo와 apt는 실행하지 않고 필요한 명령만 표시한다. 첫 설치의 신뢰는 GitHub HTTPS로 받은 스크립트에서 시작하고, 이후 업데이트는 번들에 든 키로 확인한다.
+릴리스에 첨부하는 install.sh는 tools/install.sh를 원본으로 하고 tools/installer.py가 그 버전의 배포 주소와 trust.json의 공개키를 넣는다. 서명 없는 베타에는 공개키 대신 그 버전의 파일 하나에 대한 크기와 SHA-256을 넣는다. 이 방식은 베타에만 허용한다. prerelease는 releases/latest로 열리지 않아 GitHub API 목록에서 찾는다. 스크립트는 jq 없이 읽으므로 release.json은 json.dumps가 만드는 형태로 쓰고 문자열에 이스케이프나 중괄호를 넣지 않는다. 값을 넣지 않은 원본은 공개 릴리스가 없다고 알리고 끝난다. 스크립트는 서명 또는 고정 해시를 확인하고 번들의 install이나 uninstall을 호출하는 역할만 한다. 설치 규칙은 번들에 둔다. 질문은 /dev/tty에서 읽는다. 전체를 받기 전에는 아무 명령도 실행하지 않는다. 필수 패키지가 없으면 목록을 보여 주고 터미널에서 동의를 받은 경우에만 sudo apt-get으로 설치한다. 다른 패키지를 제거해야 하면 멈춘다(--no-remove). 추천 패키지는 설치하지 않는다. 터미널이 없으면 명령만 표시한다. 블루투스가 rfkill로 차단돼 있으면 번들을 설치하기 직전에 묻지 않고 풀고, 권한이 없을 때만 sudo로 해당 soft 파일 하나를 쓴다. 풀지 못해도 설치는 계속한다. 그 밖의 작업에는 sudo를 쓰지 않는다. 지원하지 않는 시스템에 패키지를 설치하지 않도록 CPU, 서명과 glibc를 먼저 확인한다. 서명 확인에 필요한 openssl만 예외로 먼저 물어본다. 첫 설치의 신뢰는 GitHub HTTPS로 받은 스크립트에서 시작하고, 이후 업데이트는 번들에 든 키로 확인한다.
 
 ### README와 운영 자료
 

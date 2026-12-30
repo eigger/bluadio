@@ -1,9 +1,12 @@
 """Install a local single-file build. Only fixed paths can be removed."""
 
 import fcntl
+import grp
 import hashlib
 import json
 import os
+import pwd
+import shlex
 import shutil
 import sqlite3
 from collections.abc import Iterator
@@ -17,6 +20,53 @@ from .host import UNIT, UPDATE_UNIT, Host
 def digest(path: Path) -> str:
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def private(gid: int) -> bool:
+    """Debian gives each user a group of the same name and may make it writable.
+
+    Directory services may hide members, so a group with another name never counts.
+    """
+    me = pwd.getpwuid(os.getuid())
+    groups = [grp.getgrgid(gid), *(g for g in grp.getgrall() if g.gr_gid == gid)]
+    return (
+        gid == me.pw_gid
+        and all(g.gr_name == me.pw_name for g in groups)
+        and all(set(g.gr_mem) <= {me.pw_name} for g in groups)
+        and all(u.pw_uid == me.pw_uid for u in pwd.getpwall() if u.pw_gid == gid)
+    )
+
+
+def writable(folder: Path) -> bool:
+    """Whether another account may change this folder. Errors count as yes.
+
+    With an access list the group bits are its upper limit, so clearing them
+    also stops the accounts it names.
+    """
+    info = folder.lstat()
+    if not info.st_mode & 0o020:
+        return bool(info.st_mode & 0o002)
+    try:
+        return (
+            bool(info.st_mode & 0o002)
+            or "system.posix_acl_access" in os.listxattr(folder, follow_symlinks=False)
+            or not private(info.st_gid)
+        )
+    except (KeyError, OSError):
+        return True
+
+
+def repair(folders: list[Path]) -> str:
+    """Name every folder at once, with the commands that fix them."""
+    found = {folder: folder.lstat() for folder in folders}
+    owned = [str(f) for f, info in found.items() if info.st_uid != os.getuid()]
+    opened = [str(f) for f, info in found.items() if writable(f)]
+    lines = ["Other accounts can change these folders. Run, then try again:"]
+    if owned:
+        lines.append(f"  sudo chown {os.getuid()}:{os.getgid()} {shlex.join(owned)}")
+    if opened:
+        lines.append(f"  chmod go-w {shlex.join(opened)}")
+    return "\n".join(lines)
 
 
 def exists(path: Path) -> bool:
@@ -141,33 +191,52 @@ class Installer:
         self.helper_boot = self.boot.with_name(UPDATE_UNIT)
         self.content = unit_text(self.exe, self.state).encode()
 
+    def unsafe(self) -> list[Path]:
+        """Folders that another account owns or may change."""
+        found = set()
+        for folder in (
+            self.root,
+            self.state,
+            self.unit.parent,
+            self.boot.parent,
+            self.link.parent,
+        ):
+            if folder.resolve() != folder:
+                raise RuntimeError(
+                    "Linked installation directory. Check paths before retrying."
+                )
+            while True:
+                if exists(folder):
+                    info = folder.lstat()
+                    if info.st_uid != os.getuid() or writable(folder):
+                        found.add(folder)
+                if folder == self.home:
+                    break
+                folder = folder.parent
+        return sorted(found)
+
+    def close(self) -> None:
+        """Offer to take write access from others. Ownership needs sudo, so not here."""
+        folders = self.unsafe()
+        if any(folder.lstat().st_uid != os.getuid() for folder in folders):
+            return
+        if folders and self.host.repair(folders):
+            for folder in folders:
+                fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fchmod(fd, os.fstat(fd).st_mode & 0o7755)
+                finally:
+                    os.close(fd)
+
     @contextmanager
     def locked(self) -> Iterator[None]:
         # The home directory remains available across install and removal.
         fd = os.open(self.home, os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for folder in (
-                self.root,
-                self.state,
-                self.unit.parent,
-                self.boot.parent,
-                self.link.parent,
-            ):
-                if folder.resolve() != folder:
-                    raise RuntimeError(
-                        "Linked installation directory. Check paths before retrying."
-                    )
-                while True:
-                    if exists(folder):
-                        info = folder.lstat()
-                        if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                            raise RuntimeError(
-                                f"Unsafe path {folder}. Check ownership and remove group or public write access."
-                            )
-                    if folder == self.home:
-                        break
-                    folder = folder.parent
+            unsafe = self.unsafe()
+            if unsafe:
+                raise RuntimeError(repair(unsafe))
             yield
         finally:
             os.close(fd)
@@ -294,6 +363,7 @@ class Installer:
         folder.rename(self.state)
 
     def install(self, source: Path, approved: bool = False) -> bool:
+        self.close()
         with self.locked():
             retained = False
             owner = str(uuid4())

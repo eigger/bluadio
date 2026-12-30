@@ -1,10 +1,11 @@
+import os
 import subprocess
 from unittest.mock import Mock
 
 import pytest
 
 from bluadio.host import Host
-from bluadio.install import Installer
+from bluadio.install import Installer, repair
 from bluadio.runtime import Database, Session
 
 
@@ -158,14 +159,83 @@ def test_foreign_unit(setup):
     assert app.exe.exists() and app.unit.exists()
 
 
-def test_unsafe_parent(setup):
+def test_folders_open_to_others_are_closed_after_consent(setup):
     app, source, host = setup
-    folder = app.home / ".local"
+    folders = [app.home / ".config", app.home / ".local"]
+    for folder in folders:
+        folder.mkdir()
+        folder.chmod(0o777)
+    host.repair.return_value = False
+    with pytest.raises(RuntimeError) as error:
+        app.install(source)
+    assert str(error.value).endswith(f"\n  chmod go-w '{folders[0]}' '{folders[1]}'")
+    assert all(f.stat().st_mode & 0o777 == 0o777 for f in folders)
+    host.start.assert_not_called()
+
+    host.repair.return_value = True
+    app.install(source)
+    host.repair.assert_called_with(folders)
+    assert all(f.stat().st_mode & 0o777 == 0o755 for f in folders)
+
+
+def test_own_private_group_may_write(setup, monkeypatch):
+    app, source, host = setup
+    folder = app.home / ".config"
     folder.mkdir()
     folder.chmod(0o775)
-    with pytest.raises(RuntimeError, match="Unsafe path"):
+    gid = folder.stat().st_gid
+    me = Mock(pw_uid=os.getuid(), pw_gid=gid, pw_name="me")
+    group, users = Mock(gr_mem=[], gr_gid=gid, gr_name="me"), [me]
+    groups = [group]
+    lists = []
+    monkeypatch.setattr("bluadio.install.grp.getgrall", lambda: groups)
+    monkeypatch.setattr(
+        "bluadio.install.os.listxattr", lambda path, follow_symlinks: lists
+    )
+    monkeypatch.setattr("bluadio.install.pwd.getpwuid", lambda uid: me)
+    monkeypatch.setattr("bluadio.install.pwd.getpwall", lambda: users)
+    monkeypatch.setattr("bluadio.install.grp.getgrgid", lambda gid: group)
+    assert app.unsafe() == []
+    group.gr_mem = ["me"]
+    assert app.unsafe() == []
+    group.gr_mem = ["me", "guest"]
+    assert app.unsafe() == [folder]
+    group.gr_mem = []
+    users.append(Mock(pw_uid=me.pw_uid + 1, pw_gid=gid))
+    assert app.unsafe() == [folder]
+    users.pop()
+    me.pw_gid = gid + 1
+    assert app.unsafe() == [folder]
+    me.pw_gid = gid
+    group.gr_name = "domain users"  # Members may exist that are not listed.
+    assert app.unsafe() == [folder]
+    group.gr_name = "me"
+    groups.append(Mock(gr_mem=["guest"], gr_gid=gid, gr_name="me"))
+    assert app.unsafe() == [folder]
+    groups.pop()
+    lists.append("system.posix_acl_access")
+    assert app.unsafe() == [folder]
+    lists.pop()
+    monkeypatch.setattr("bluadio.install.grp.getgrgid", Mock(side_effect=KeyError))
+    assert app.unsafe() == [folder]
+    monkeypatch.setattr("bluadio.install.grp.getgrgid", lambda gid: group)
+    app.install(source)
+    host.repair.assert_not_called()
+    assert folder.stat().st_mode & 0o777 == 0o775
+
+
+def test_folder_of_another_account(setup, monkeypatch):
+    app, source, host = setup
+    folder = app.home / "with space"
+    folder.mkdir(mode=0o755)
+    monkeypatch.setattr("bluadio.install.os.getuid", lambda: folder.stat().st_uid + 1)
+    text = repair([folder])
+    assert f"sudo chown {folder.stat().st_uid + 1}:" in text
+    assert text.endswith(f"'{folder}'") and "chmod" not in text
+    with pytest.raises(RuntimeError, match="sudo chown"):
         app.install(source)
     host.start.assert_not_called()
+    host.repair.assert_not_called()
 
 
 def test_replaced_state_preserved(setup):

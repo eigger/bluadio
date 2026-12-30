@@ -16,7 +16,7 @@ Home Assistant → HTTPS와 WebSocket → Bluadio → MPV → PipeWire → 블�
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
-시스템 패키지가 없으면 아무것도 바꾸지 않고 실행할 `sudo apt install` 명령을 보여 줍니다. 패키지를 설치하고 다시 로그인해 같은 줄을 붙여 넣습니다. 로그인 전 시작은 한 번 물어봅니다. 설치가 끝나면 HA 등록에 쓸 주소, 지문, 코드가 나옵니다.
+`openssl`, `bluez`, `pipewire`, `pipewire-bin`, `wireplumber`, `libspa-0.2-bluetooth`, `mpv`가 필요합니다. 빠진 패키지가 있으면 목록을 보여 주고, 동의하면 sudo로 설치합니다. 오디오 패키지를 새로 설치했다면 안내에 따라 다시 로그인해 같은 줄을 붙여 넣습니다. 터미널 없이 실행하면 설치할 명령만 보여 줍니다. 이 패키지는 Bluadio를 제거해도 남습니다. 블루투스가 차단돼 있으면 스크립트가 묻지 않고 풀며, 필요하면 sudo를 사용합니다. 서비스는 시작할 때와 스피커를 검색할 때 어댑터를 켭니다. 다른 어댑터가 켜져 있으면 꺼 둔 어댑터는 그대로 둡니다. 로그인 전 시작은 한 번 물어봅니다. 설치가 끝나면 HA 등록에 쓸 주소, 지문, 코드가 나옵니다.
 
 제거하려면 HA에서 항목을 먼저 지우고 붙여 넣습니다.
 
@@ -42,7 +42,7 @@ sh tools/build-linux.sh
 
 ## Home Assistant 연결
 
-개발판은 [통합 설치 안내](https://github.com/eigger/hass-bluadio/tree/main)를 따릅니다. [HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration)는 정식 출시 후 사용합니다. HA 내부 URL을 설정하고 설정 → 기기 및 서비스에서 Bluadio를 추가합니다. 호스트 주소, 로컬 터미널에 표시된 SHA-256 지문과 등록 코드를 입력합니다. 사용할 스피커만 승인합니다.
+[HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration)로 통합을 설치하고 HA를 다시 시작합니다. HA 2026.7.0 이상이 필요합니다. 자세한 방법은 [통합 설치 안내](https://github.com/eigger/hass-bluadio#installation)에 있습니다. HA 내부 URL을 설정하고 설정 → 기기 및 서비스에서 Bluadio를 추가합니다. 호스트 주소, 로컬 터미널에 표시된 SHA-256 지문과 등록 코드를 입력합니다. 사용할 스피커만 승인합니다.
 
 코드는 10분 후 만료됩니다. `~/.local/bin/bluadio enroll`로 재발급합니다. 지문이 바뀌면 등록을 멈추고 호스트에서 직접 확인합니다. 기존 접근 권한을 폐기하려면 `~/.local/bin/bluadio revoke`를 실행하고 다시 등록합니다.
 

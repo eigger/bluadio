@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.1.0 · Unreleased · API v1
+## 0.1.1 · 2026-12-30 · API v1
+
+- The one-line installer offers to install missing system packages with sudo. It changes nothing unless you agree, and still only prints the command without a terminal.
+- Accept folders such as `~/.config` that only your own private group may write to, as on Raspberry Pi OS. If other accounts can write to them, offer to fix it.
+- Lift a Bluetooth software block during installation and turn the adapter on when the service starts or a search is requested. An adapter you turn off later stays off until you search, and while another adapter is on.
+- Report a switched-off adapter as `powered_off` in the API and `bluadio doctor`. A search without a usable adapter returns `adapter_unavailable` instead of `busy`.
+- Check the system and the release signature before asking about packages.
+
+## 0.1.0 · 2026-12-30 · API v1
 
 - First signed release. The installer checks the signature before it unpacks anything.
 - Update and roll back with `bluadio update` and `bluadio rollback`, or from Home Assistant after enrolling with `--allow-update`.

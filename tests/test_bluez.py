@@ -127,13 +127,12 @@ async def test_private_dbus(monkeypatch):
             "Paired": Variant("b", False),
             "Connected": Variant("b", False),
         }
+        local = {
+            "Address": Variant("s", "02:00:00:00:00:02"),
+            "Powered": Variant("b", False),
+        }
         objects = {
-            a: {
-                ADAPTER: {
-                    "Address": Variant("s", "02:00:00:00:00:02"),
-                    "Powered": Variant("b", True),
-                }
-            },
+            a: {ADAPTER: local},
             path: {DEVICE: attrs},
         }
         calls = []
@@ -144,6 +143,11 @@ async def test_private_dbus(monkeypatch):
             calls.append(msg.member)
             if msg.member == "GetManagedObjects":
                 return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "Set":
+                assert msg.signature == "ssv" and msg.body[:2] == [ADAPTER, "Powered"]
+                if calls.count("Set") == 1:
+                    return Message.new_error(msg, "org.bluez.Error.Busy", "")
+                local["Powered"] = msg.body[2]
             if msg.member == "SetDiscoveryFilter":
                 assert msg.body[0]["Transport"].value == "bredr"
             if msg.member == "StartDiscovery":
@@ -166,6 +170,8 @@ async def test_private_dbus(monkeypatch):
         server.add_message_handler(handle)
         async with asyncio.timeout(5):
             adapter = (await radio.adapters())[0]["adapter_id"]
+            await radio.power(adapter)
+            assert (await radio.adapters())[0]["available"]
             found = asyncio.Queue()
             scan = asyncio.create_task(radio.scan(adapter, found.put_nowait))
             assert (await found.get())["address"] == remote
@@ -192,3 +198,35 @@ async def test_private_dbus(monkeypatch):
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+async def test_power_waits_until_the_adapter_is_on(monkeypatch):
+    monkeypatch.setattr("bluadio.bluez.asyncio.sleep", AsyncMock())
+    radio = BlueZ()
+    radio.open = AsyncMock()
+    adapter = {
+        "Address": Variant("s", "02:00:00:00:00:01"),
+        "Powered": Variant("b", False),
+    }
+    radio.objects = AsyncMock(return_value={"/a": {ADAPTER: adapter}})
+    (entry,) = await radio.adapters()
+    assert not entry["available"] and entry["error_code"] == "powered_off"
+    calls = []
+
+    async def call(path, interface, member, sig, body):
+        calls.append((path, member, *body[:2], body[2].value))
+        if len(calls) == 1:
+            raise Fault("disconnected")  # org.bluez.Error.Busy
+        adapter["Powered"] = Variant("b", True)
+
+    radio.call = call
+    await radio.power(entry["adapter_id"])
+    assert calls == [("/a", "Set", ADAPTER, "Powered", True)] * 2
+    await radio.power(entry["adapter_id"])
+    assert len(calls) == 2
+    assert (await radio.adapters())[0]["error_code"] is None
+    adapter["Address"] = Variant("s", "02:00:00:00:00:09")
+    adapter["Powered"] = Variant("b", False)
+    with pytest.raises(Fault, match="adapter_unavailable"):
+        await radio.power(entry["adapter_id"])
+    assert len(calls) == 2

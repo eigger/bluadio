@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -44,6 +44,7 @@ class Proxy:
         self.playing: dict[str, str] = {}
         self.announced: dict[str, str] = {}
         self.endings: set[asyncio.Task] = set()
+        self.wakes: dict[str, int] = {}
 
     @contextmanager
     def pending(self, lid: str) -> Iterator[None]:
@@ -93,7 +94,43 @@ class Proxy:
     async def monitor(self) -> None:
         while True:
             await self.refresh()
+            await self.rouse()
             await asyncio.sleep(5)
+
+    def off(self) -> set[str]:
+        return {
+            a
+            for a, v in self.scans.adapters.items()
+            if v.get("error_code") == "powered_off"
+        }
+
+    async def wake(self, adapters: set[str]) -> None:
+        """Finish before Home Assistant stops waiting for the reply after 10 seconds."""
+        with suppress(TimeoutError):
+            async with asyncio.timeout(8):
+                await asyncio.gather(
+                    *(self.radio.power(a) for a in adapters), return_exceptions=True
+                )
+                await self.refresh()
+        self.settle()
+
+    def settle(self) -> None:
+        """Leave alone what has been on, and everything once one adapter is usable."""
+        known = self.scans.adapters.keys()
+        for a in known if self.scans.available() else known - self.off():
+            self.wakes[a] = 0
+
+    async def rouse(self) -> None:
+        """Turn adapters on once after the service starts, if none is usable.
+
+        Later only a requested scan turns one on again.
+        """
+        self.settle()
+        due = {a for a in self.off() if self.wakes.setdefault(a, 6)}
+        if due and not self.scans.available() and not self.maintenance:
+            for a in due:
+                self.wakes[a] -= 1
+            await self.wake(due)
 
     def busy(self) -> set[str]:
         if self.maintenance:

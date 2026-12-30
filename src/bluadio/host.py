@@ -88,8 +88,15 @@ class Host:
             "Enable boot without login for ALL this user's services? [y/N] "
         ).strip().lower() not in ("y", "yes"):
             raise RuntimeError(
-                "No changes made. Rerun install and approve shared user startup for unattended boot."
+                "Bluadio was not installed. Rerun install and approve shared user startup for unattended boot."
             )
+
+    def repair(self, folders: list[Path]) -> bool:
+        if not sys.stdin.isatty():
+            return False
+        print("Other accounts can change these folders:", *folders, sep="\n  ")
+        answer = input("Allow only this account to change them? [y/N] ")
+        return answer.strip().lower() in ("y", "yes")
 
     def enable_linger(self) -> None:
         """Works without sudo when polkit is present. Minimal systems lack it."""

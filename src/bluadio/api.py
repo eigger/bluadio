@@ -319,11 +319,17 @@ class Control:
                 return web.json_response(self.updates.request(b), status=202)
             if resource == "scans":
                 if method == "POST":
-                    available = p.scans.available() - p.busy()
+                    wanted = set(p.scans.adapters)
                     if "adapter_id" in b:
-                        available &= {b["adapter_id"]}
+                        wanted &= {b["adapter_id"]}
+                    if not p.scans.available() & wanted and not p.maintenance:
+                        await p.wake(p.off() & wanted)
+                        if not self.authorized(r) or not self.session:
+                            return error(401, "unauthorized")
+                    available = p.scans.available() & wanted
+                    require(available, "adapter_unavailable", 409)
                     return web.json_response(
-                        {"scan_id": p.scans.start(available)}, status=202
+                        {"scan_id": p.scans.start(available - p.busy())}, status=202
                     )
                 if method == "GET":
                     return web.json_response(p.scans.result(ident))

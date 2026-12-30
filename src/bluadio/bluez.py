@@ -1,8 +1,9 @@
-"""BlueZ system bus client. No default agent or adapter power changes."""
+"""BlueZ system bus client. No default agent. Turns adapters on, never off."""
 
 import asyncio
 import hashlib
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
 from dbus_fast import BusType, Message, MessageType, Variant
@@ -220,10 +221,38 @@ class BlueZ:
                     "available": bool(d.get("Powered") and classic),
                     "capacity": 1,
                     "active_speaker_ids": [],
-                    "error_code": None if classic else "classic_unconfirmed",
+                    "error_code": "powered_off"
+                    if not d.get("Powered")
+                    else None
+                    if classic
+                    else "classic_unconfirmed",
                 }
             )
         return result
+
+    def verify(self, adapter: str, obj: dict) -> dict:
+        """The path may belong to another adapter after one was unplugged."""
+        d = props(obj.get(ADAPTER, {}))
+        digest = hashlib.sha256(d.get("Address", "").upper().encode()).hexdigest()
+        require(adapter == "bt-" + digest[:24], "adapter_unavailable", 409)
+        return d
+
+    async def power(self, adapter: str) -> None:
+        """Turn on one adapter. BlueZ answers Busy while it is still starting."""
+        path = self.paths[adapter]
+        async with asyncio.timeout(5):
+            while not self.verify(adapter, (await self.objects()).get(path, {})).get(
+                "Powered"
+            ):
+                with suppress(Fault):
+                    await self.call(
+                        path,
+                        "org.freedesktop.DBus.Properties",
+                        "Set",
+                        "ssv",
+                        [ADAPTER, "Powered", Variant("b", True)],
+                    )
+                await asyncio.sleep(0.5)
 
     async def scan(self, adapter: str, observe: Callable[[dict], None]) -> None:
         path = self.paths[adapter]
@@ -245,16 +274,7 @@ class BlueZ:
     async def device(self, a: str, address: str) -> tuple[str, dict]:
         path = self.paths[a]
         objects = await self.objects()
-        local = props(objects.get(path, {}).get(ADAPTER, {}))
-        require(
-            a
-            == "bt-"
-            + hashlib.sha256(local.get("Address", "").upper().encode()).hexdigest()[
-                :24
-            ],
-            "adapter_unavailable",
-            409,
-        )
+        self.verify(a, objects.get(path, {}))
         for remote, obj in objects.items():
             if DEVICE in obj:
                 d = props(obj[DEVICE])

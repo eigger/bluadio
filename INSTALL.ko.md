@@ -17,7 +17,12 @@ curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 - 주소는 모든 버전에서 같다. main의 작은 스크립트가 최신 정식판을, 정식판이 없으면 최신 베타를 찾아 그 릴리스에 첨부된 설치 스크립트를 실행한다.
 - GitHub에 연결할 수 없으면 제거는 `~/.local/bin/bluadio uninstall`로 한다.
 - `curl: command not found`가 나오면 `sudo apt install curl`을 먼저 실행한다.
-- 빠진 시스템 패키지가 있으면 아무것도 바꾸지 않고 설치할 명령을 보여 준다. 스크립트는 sudo나 apt를 직접 실행하지 않는다. 패키지를 설치한 뒤 다시 로그인하고 같은 줄을 실행한다.
+- 필요한 패키지는 openssl, bluez, pipewire, pipewire-bin, wireplumber, libspa-0.2-bluetooth, mpv다. 빠진 것이 있으면 목록을 보여 주고 물어본 뒤 sudo로 설치한다. 거절하면 아무것도 바꾸지 않는다. 다른 패키지를 지워야 설치할 수 있는 경우에는 멈춘다.
+- 오디오 패키지를 새로 설치했다면 다시 로그인하고 같은 줄을 실행한다. mpv나 openssl만 설치했다면 그대로 이어서 설치한다.
+- 다른 계정이 `~/.config` 같은 폴더를 바꿀 수 있으면 물어본 뒤 그 권한만 거둔다. 폴더 소유자가 다르면 실행할 `sudo chown` 명령을 보여 준다. 0.1.0에서 `Unsafe path`가 나오면 그 폴더에 `chmod go-w`를 실행한다.
+- 터미널 없이 실행하면 패키지를 설치하지 않고 명령만 보여 준다. 설치한 패키지는 Bluadio를 제거해도 남는다.
+- 블루투스가 소프트웨어로 차단돼 있으면 설치할 때 묻지 않고 푼다. 권한이 필요하면 sudo를 쓰며, 암호가 필요한 계정이면 암호를 묻는다. 풀지 못해도 설치는 계속하고 `sudo rfkill unblock bluetooth`를 안내한다. 기기의 물리 스위치는 직접 켜야 한다. 제거해도 다시 차단하지 않는다.
+- 쓸 수 있는 어댑터가 없으면 서비스가 시작 후 한 번 켠다. 다른 어댑터를 쓰고 있으면 꺼 둔 어댑터는 건드리지 않는다. 그 뒤 직접 끄면 그대로 두고, HA에서 검색을 누르면 다시 켠다. `~/.local/bin/bluadio doctor`의 adapters에 `powered_off`가 나오면 꺼진 상태다.
 - `sudo loginctl enable-linger`를 안내하면 그 명령을 한 번 실행하고 같은 줄을 다시 붙여 넣는다. polkit이 없는 최소 설치에서 나온다.
 - 다운로드나 확인에 실패하면 받은 임시 파일을 지우고 끝난다. 연결을 확인하고 다시 실행한다. 파일이 다르다는 오류가 반복되면 설치하지 말고 [보안 안내](SECURITY.md)를 따른다.
 - 같은 버전을 다시 설치하면 등록과 설정을 유지한다. 다른 버전이 설치돼 있으면 바꾸지 않고 멈춘다. [README의 복구와 제거](README.ko.md#복구와-제거)에 있는 버전 변경 절차를 따른다.
