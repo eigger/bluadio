@@ -544,3 +544,90 @@ async def test_seek_failure_preserves_lease(lab, code):  # noqa: F811
     assert x.p.speaker(sid)["command_seq"] == 2
     x.p.command(sid, body)
     x.radio.command.assert_awaited_once()
+
+
+async def test_hold_only_on_clean_end(lab):  # noqa: F811
+    x = await lab()
+    grant, _, reports = await playing(x)
+    sid, lid = grant["speaker_id"], grant["lease_id"]
+    body = command(grant, 2)
+    body["args"]["hold_at_end"] = True
+    x.p.command(sid, body)
+    await x.p.work[lid]
+    reports[-1][1]({"ended": True, "error_code": None})
+    await asyncio.gather(*x.p.endings)
+    assert x.p.speaker(sid)["completed_request_id"] == body["request_id"]
+    assert x.p.book.valid(lid)
+    next_track = command(grant, 3)
+    next_track["args"]["hold_at_end"] = True
+    x.p.command(sid, next_track)
+    await x.p.work[lid]
+    assert "completed_request_id" not in x.p.speaker(sid)
+    reports[-1][1]({"ended": True, "error_code": "sink_missing"})
+    await wait_released(x.p, lid)
+
+
+@pytest.mark.parametrize("paused", [True, False])
+async def test_announce_preserves_decoder(monkeypatch, paused):
+    async def play(self):
+        self.values["pause"] = paused
+        self.start()
+        if self.args["url"] == "music":
+            await asyncio.Event().wait()
+
+    player, _, send = backend(monkeypatch, play)
+    await send("play_url", volume=0.25, muted=False, url="music")
+    original = player.active["s"]
+    original.call = AsyncMock()
+    await send("announce", url="speech")
+    assert player.active["s"] is original and not player.overlays
+    assert original.call.await_count == (0 if paused else 2)
+    await send("sound_mode", sound_mode="Voice")
+    original.call.assert_awaited_with("af", "set", players.FILTERS["Voice"])
+    await player.stop("s")
+
+
+async def test_announcement_failure_restores_music(monkeypatch):
+    async def play(self):
+        if self.args["url"] == "broken":
+            raise Fault("unsupported_media")
+        self.values["pause"] = False
+        self.start()
+        await asyncio.Event().wait()
+
+    player, _, send = backend(monkeypatch, play)
+    await send("play_url", volume=0.25, muted=False, url="music")
+    original = player.active["s"]
+    original.call = AsyncMock()
+    with pytest.raises(Fault, match="unsupported_media"):
+        await send("announce", url="broken")
+    original.call.assert_awaited_with("set_property", "pause", False)
+    assert player.active["s"] is original and not player.overlays
+    await player.stop("s")
+
+
+async def test_mute_interrupts_speech(lab):  # noqa: F811
+    x = await lab()
+    grant, _, _ = await playing(x)
+    sid, lid = grant["speaker_id"], grant["lease_id"]
+    started = asyncio.Event()
+
+    async def backend(sid, a, address, cmd, args, valid, report):
+        if cmd == "announce":
+            started.set()
+            await asyncio.Event().wait()
+        return {"muted": True}
+
+    x.radio.command = backend
+    speech = command(grant, 2, "announce")
+    speech["args"] = {"url": "https://ha.example/speech"}
+    x.p.command(sid, speech)
+    await asyncio.wait_for(started.wait(), 1)
+    mute = command(grant, 3, "mute_set")
+    mute["args"] = {"muted": True}
+    x.p.command(sid, mute)
+    await asyncio.wait_for(x.p.work[lid], 1)
+    assert x.p.speaker(sid)["muted"] and x.p.book.valid(lid)
+    assert x.p.book.request(speech["request_id"])["status"] == "cancelled"
+    x.p.release(grant)
+    await wait_released(x.p, lid)

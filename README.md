@@ -80,3 +80,7 @@ Playback ends when the terminal closes. While Home Assistant uses the adapter th
 - Remove the HA entry, then paste the removal line above or run `~/.local/bin/bluadio uninstall`. Add `--keep-data` to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
 
 [Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md) · [MIT License](LICENSE)
+
+## HA playback extensions
+
+Update both components for automatic advance on the same output. HA owns the queue, repeat and shuffle. The proxy waits up to 15 seconds after normal completion for the next command. Announcements pause music for up to 120 seconds on the same output. Volume, mute, pause or resume interrupts speech. Stop and track replacement cancel restoration. Sound modes are Flat (default), Voice and Bass. If playback fails, select Flat, stop and check access to the HA file.

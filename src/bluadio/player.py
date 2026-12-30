@@ -11,6 +11,13 @@ from .host import environment
 from .ledger import Fault, require
 from .media import fetch
 
+# Cut competing frequencies instead of boosting output beyond the chosen level.
+FILTERS = {
+    "Flat": "",
+    "Voice": "lavfi=[highpass=f=180,lowpass=f=5000]",
+    "Bass": "lavfi=[treble=g=-5:f=350]",
+}
+
 FORMATS = "mp3,wav,w64,aiff,ogg,flac,aac,mov,mp4,m4a,matroska,webm"
 OBSERVED = (
     "pause",
@@ -297,6 +304,9 @@ class Playback:
     async def conduct(self) -> None:
         for name in OBSERVED:
             await self.call("observe_property", 1, name, limit=START)
+        mode = self.args.get("sound_mode", "Flat")
+        if mode != "Flat":
+            await self.call("af", "set", FILTERS[mode])
         self.stage = "opening the audio"
         await self.call("loadfile", "fd://0")
         async with asyncio.timeout(25):
@@ -448,6 +458,49 @@ class Player:
         self.locate = locate
         self.origins = origins
         self.active: dict[str, Playback] = {}
+        self.interrupted: set[str] = set()
+        self.overlays: dict[str, Playback] = {}
+
+    async def announce(
+        self, sid: str, original: Playback, url: str, valid: Callable[[], bool]
+    ) -> dict:
+        """Keep the original decoder, pause state and stream position intact."""
+        before = original.snapshot()
+        resume = not original.values["pause"]
+        require(not original.ended and valid(), "playback_failed")
+        if resume:
+            self.interrupted.add(sid)
+            await original.call("set_property", "pause", True)
+        require(not original.ended and valid(), "playback_failed")
+        result: dict = {}
+        overlay = self.overlays[sid] = Playback(
+            original.adapter,
+            original.address,
+            {"url": url, "volume": before["volume"], "muted": before["muted"]},
+            self.origins,
+            valid,
+            result.update,
+        )
+        failure = None
+        try:
+            async with asyncio.timeout(120):
+                await overlay.ready
+                await asyncio.shield(overlay.task)
+        except (Fault, TimeoutError) as exc:
+            failure = exc
+        finally:
+            await overlay.close()
+            self.overlays.pop(sid, None)
+        require(valid() and not original.ended, "playback_failed")
+        if resume:
+            await original.call("set_property", "pause", False)
+            original.values["pause"] = False
+        self.interrupted.discard(sid)
+        if failure:
+            raise failure
+        if result.get("error_code"):
+            raise Fault(result["error_code"])
+        return original.snapshot()
 
     async def command(
         self,
@@ -474,7 +527,19 @@ class Player:
                 await self.stop(sid)
                 raise
         playback = self.active.get(sid)
+        if cmd in ("announce", "sound_mode"):
+            if not playback or playback.ended:
+                raise Fault("playback_failed")
+            if cmd == "announce":
+                return await self.announce(sid, playback, args["url"], valid)
+            mode = args["sound_mode"]
+            if mode == "Flat":
+                await playback.call("af", "clr", "")
+            else:
+                await playback.call("af", "set", FILTERS[mode])
+            return playback.snapshot()
         if cmd in ("pause", "resume"):
+            self.interrupted.discard(sid)
             if not playback:
                 raise Fault("playback_failed")
             await playback.call("set_property", "pause", cmd == "pause")
@@ -488,12 +553,18 @@ class Player:
             await playback.seek(args["position"])
             return {} if playback.ended else playback.snapshot()
         if cmd == "volume_set":
-            if playback:
-                await playback.call("set_property", "volume", args["volume"] * 100)
-            return {"volume": args["volume"]}
+            name, value = "volume", args["volume"] * 100
+            changes = {"volume": args["volume"]}
+        else:
+            name, value = "mute", args["muted"]
+            changes = {"muted": args["muted"]}
         if playback:
-            await playback.call("set_property", "mute", args["muted"])
-        return {"muted": args["muted"]}
+            await playback.call("set_property", name, value)
+            if sid in self.interrupted and valid() and not playback.ended:
+                self.interrupted.discard(sid)
+                await playback.call("set_property", "pause", False)
+                changes["playback"] = "playing"
+        return changes
 
     def progress(self, speaker_id: str) -> dict:
         playback = self.active.get(speaker_id)
@@ -501,6 +572,11 @@ class Player:
 
     async def stop(self, speaker_id: str) -> None:
         """Returns only after the process has gone. Otherwise the lease stays."""
+        self.interrupted.discard(speaker_id)
+        overlay = self.overlays.get(speaker_id)
+        if overlay:
+            await overlay.close()
+            self.overlays.pop(speaker_id, None)
         playback = self.active.get(speaker_id)
         if playback:
             await playback.close()
