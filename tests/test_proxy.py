@@ -76,6 +76,9 @@ class Fake:
             return {"playback": "playing"}
         return {}
 
+    def progress(self, sid):
+        return {}
+
     async def stop(self, sid):
         pass
 

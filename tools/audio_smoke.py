@@ -339,6 +339,15 @@ async def scenarios(lab):
             check=True,
         ).stdout
 
+    for kind, codec in (("mp3", "libmp3lame"), ("ogg", "libopus"), ("flac", "flac")):
+        file = lab.home / f"long.{kind}"
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-i", "-", "-c:a", codec, str(file)],
+            input=media["/long"],
+            check=True,
+        )
+        media["/" + file.name] = file.read_bytes()
+
     async def serve(r):
         lab.hits.append(r.path)
         if r.path in ("/401", "/403", "/404"):
@@ -418,9 +427,14 @@ async def scenarios(lab):
     await player.command("B", "", "", "mute_set", {"muted": True}, None, None)
     assert await lab.level("B") == 0
     await player.command("B", "", "", "mute_set", {"muted": False}, None, None)
+    await lab.until(lambda: player.progress("B")["duration"])
+    early = player.progress("B")
+    assert abs(early["duration"] - 60) < 0.1 and early["position"] > 0.5, early
     r = await player.command("B", "", "", "pause", {}, None, None)
     assert r["playback"] == "paused" and await lab.level("B") == 0
+    held = player.progress("B")["position"]
     await asyncio.sleep(1.2)
+    assert early["position"] <= held == player.progress("B")["position"]
     assert not lab.ended("B")
     await player.command("B", "", "", "resume", {}, None, None)
     assert await lab.level("B") > 100
@@ -429,6 +443,21 @@ async def scenarios(lab):
     assert len(lab.ended("B")) == 1
     await finish()
     print("ok volume, mute, pause and replacement measured at the speaker")
+
+    for path in ("/long.mp3", "/long.ogg", "/long.flac"):
+        await lab.play(player, "B", base + path)
+        seen = set()
+
+        def length(seen=seen):
+            seen.add(player.progress("B")["duration"])
+            return seen - {None}
+
+        await lab.until(length)
+        await asyncio.sleep(1)
+        length()
+        assert all(abs(d - 60) < 0.2 for d in seen - {None}), (path, seen)
+    await finish()
+    print("ok position and duration")
 
     await lab.play(player, "B", base + "/cut")
     await lab.until(lambda: lab.ended("B"))

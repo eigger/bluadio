@@ -1,4 +1,5 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -407,3 +408,53 @@ async def test_overdue_connect_settling_after_release(lab):  # noqa: F811
     await x.p.wait_release(lid)
     assert x.p.book.request(body["request_id"])["error_code"] == "timeout"
     assert x.p.speaker(grant["speaker_id"])["error_code"] == "timeout"
+
+
+async def test_progress_is_read_when_asked(lab):  # noqa: F811
+    x = await lab()
+    x.radio.progress = lambda sid: {"position": 12.5, "duration": 180.0}
+    grant, _, reports = await playing(x)
+    sid = grant["speaker_id"]
+    s = x.p.state()["speakers"][0]
+    assert (s["position"], s["duration"]) == (12.5, 180.0)
+    reports[0][1]({"playback": "idle", "ended": True, "error_code": None})
+    await wait_released(x.p, grant["lease_id"])
+    s = x.p.speaker(sid)
+    assert (s["position"], s["duration"]) == (None, None)
+
+
+async def test_player_progress(monkeypatch):
+    async def play(self):
+        self.start()
+        await asyncio.Event().wait()
+
+    player, reports, send = backend(monkeypatch, play)
+    assert player.progress("s") == {}
+    await send("play_url", url="", volume=1, muted=False)
+    playback = player.active["s"]
+    assert player.progress("s") == {"position": None, "duration": None}
+    reader = asyncio.StreamReader()
+    events = asyncio.create_task(playback.events(reader))
+
+    async def change(name, data):
+        event = {"event": "property-change", "name": name, "data": data}
+        reader.feed_data(json.dumps(event).encode() + b"\n")
+        await asyncio.sleep(0.01)
+        return player.progress("s")
+
+    # A moving position is no event. A stated duration is, once.
+    assert await change("time-pos", -0.01) == {"position": 0, "duration": None}
+    assert not reports
+    assert (await change("duration", 8.0457))["duration"] == 8.046
+    assert len(reports) == 1
+    # A growing one only tells how much has been read, until the end is reached.
+    assert (await change("duration", 20.5))["duration"] is None
+    await change("demuxer-cache-state", {"eof": False})
+    assert (await change("duration", 180.0))["duration"] is None
+    assert len(reports) == 2
+    assert (await change("demuxer-cache-state", {"eof": True}))["duration"] == 180
+    assert len(reports) == 3
+    events.cancel()
+    playback.finish()
+    assert player.progress("s") == {}
+    await player.stop("s")

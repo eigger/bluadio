@@ -97,7 +97,7 @@ HA가 device_key마다 발급한 speaker_id(UUID)는 모든 경로에서 같다.
 
 명령은 switch_to(expected_active_id), connect, disconnect, play_url(url), pause, resume, stop, volume_set(volume 0~1), mute_set(muted)이다. play_url은 기존 트랙을 교체한다. 명령은 위 영속 중복 방지 규칙을 따른다. 202는 접수만 뜻한다.
 
-스피커 상태 필드는 bond_state(paired/missing/unknown), device_key, speaker_id, route_id, adapter_id, name_revision, name, display_name, device_name, connection(disconnected/connecting/connected), playback(idle/buffering/playing/paused), volume, muted, error_code와 활성 작업의 lease_id, generation, command_seq(없으면 null)다. 이벤트는 epoch, seq, type, data를 담는다. speaker.added와 speaker.updated는 전체 스피커 상태, speaker.removed는 speaker_id와 route_id, command.finished는 request_id, speaker_id, lease_id, generation, command_seq, error_code(성공 시 null)를 전달한다. 재시작마다 epoch를 바꾸고 이벤트별 seq를 증가시킨다. 간격이 생기면 재구독하여 snapshot으로 교체한다.
+스피커 상태 필드는 bond_state(paired/missing/unknown), device_key, speaker_id, route_id, adapter_id, name_revision, name, display_name, device_name, connection(disconnected/connecting/connected), playback(idle/buffering/playing/paused), volume, muted, error_code, position과 duration(초, 모르면 null, 0.3.0에서 추가)과 활성 작업의 lease_id, generation, command_seq(없으면 null)다. 이벤트는 epoch, seq, type, data를 담는다. speaker.added와 speaker.updated는 전체 스피커 상태, speaker.removed는 speaker_id와 route_id, command.finished는 request_id, speaker_id, lease_id, generation, command_seq, error_code(성공 시 null)를 전달한다. 재시작마다 epoch를 바꾸고 이벤트별 seq를 증가시킨다. 간격이 생기면 재구독하여 snapshot으로 교체한다.
 
 401은 인증 실패, 404는 대상 없음, 409는 busy 또는 만료된 후보, 422는 잘못된 인자다. 비동기 오류는 pairing_rejected, unsupported_profile, timeout, sink_missing, playback_failed, disconnected 등으로 구분한다.
 
@@ -300,6 +300,7 @@ CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비�
 - 대상은 BlueZ 어댑터 경로, 스피커 주소, a2dp-sink 프로필이 모두 일치하는 PipeWire 노드 하나다. MPV는 일시정지 상태로 시작한다. 실제 링크가 대상에만 연결된 것을 확인하고 임대를 다시 검사한 뒤에만 소리를 낸다. 재생 중에도 그래프 변경을 구독해 대상 소멸이나 다른 출력으로의 링크를 발견하면 프로세스를 즉시 종료하고 sink_missing을 보고한다.
 - 핸즈프리를 함께 지원하는 스피커에는 WirePlumber가 장치별 중간 출력을 둘 수 있다. 같은 장치에 속하고 그 끝이 대상 노드에만 연결된 경우에만 허용한다.
 - MPV 스트림에 node.linger=true와 볼륨·대상 복원 금지 속성을 추가한다. linger는 대상이 잠시 준비되지 않았을 때 세션 관리자가 스트림을 없애지 않게 한다. 기다리는 시간은 서비스가 제한한다.
+- position과 duration은 조회할 때 MPV의 현재 값을 넣는다. 위치 변화만으로는 이벤트를 보내지 않는다. 파이프로 읽는 MP3, WAV, OGG, AAC의 duration은 그때까지 받은 분량이라 계속 바뀐다. 한 번만 정해진 값이거나 끝까지 받은 뒤의 값만 보낸다. 확정되거나 취소되면 speaker.updated를 보낸다. 빨리 확정되도록 버퍼를 32MiB로 둔다.
 - 자연 종료와 실패는 임대를 정리한다. lease.updated는 상태가 바뀔 때 한 번 보낸다. 마지막 error_code는 해제 후에도 상태에 남고 다음 재생을 시작할 때 지운다. volume과 muted를 생략하면 현재 값을 쓴다.
 - 처음부터 끝까지 받아야 열 수 있는 MP4(moov가 뒤에 있는 파일)는 unsupported_media로 끝난다. 실시간 속도로만 전송되는 음원은 형식 판별 때문에 시작이 몇 초 늦을 수 있다.
 

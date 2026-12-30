@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 · 2026-12-30 · API v1
+
+- Report the playback position and duration, so Home Assistant can show progress. This needs integration 0.1.4. MP3, WAV, OGG and AAC do not state a reliable length, so their duration appears once the whole file has been received, usually within seconds. For very long files that is later. A live source has none.
+- Buffer up to 32 MiB of a track instead of 8 MiB.
+- `bluadio enroll` says how to let Home Assistant install updates.
+
 ## 0.2.1 · 2026-12-30 · API v1
 
 - Allow 20 seconds instead of 3 for the player to start. A slow first start ended playback with `timeout` although the speaker was connected.
