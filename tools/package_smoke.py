@@ -10,6 +10,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+import installer
 from package import pack
 
 from bluadio import release
@@ -30,6 +31,7 @@ def check_package(folder, archive):
         folder / "SHA256SUMS",
         folder / "release.json",
         folder / "release.json.sig",
+        folder / "install.sh",
     ):
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing package asset: {path.name}")
@@ -106,6 +108,8 @@ def smoke(folder):
     )
     (folder / "release.json.sig").write_bytes(sig)
     release.verify((public,), body, sig)
+    trust = {"feed": "https://example.invalid/test", "keys": [public]}
+    (folder / "install.sh").write_text(installer.render(trust))
     try:
         release.verify((public,), body, sig[:-1])
     except Fault as exc:

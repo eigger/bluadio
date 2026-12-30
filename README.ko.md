@@ -10,16 +10,25 @@ Home Assistant → HTTPS와 WebSocket → Bluadio → MPV → PipeWire → 블�
 
 ## 첫 실행
 
-64비트 ARM Debian 계열 Linux가 필요합니다. 오디오 사용자로 로그인해 사용자 systemd, BlueZ, PipeWire, WirePlumber, libspa-0.2-bluetooth, OpenSSL, MPV를 준비합니다. [릴리스](https://github.com/eigger/bluadio/releases)에 베타가 올라오면 압축 파일과 `SHA256SUMS`를 빈 폴더에 내려받아 그 폴더에서 sudo 없이 실행합니다.
+**아래 명령은 [릴리스](https://github.com/eigger/bluadio/releases)에 베타가 올라온 뒤 사용할 수 있습니다. 그전에는 주소가 404로 응답합니다.** 64비트 ARM Debian 계열 Linux가 필요합니다. root가 아닌 오디오 사용자로 SSH 접속해 한 줄을 붙여 넣습니다.
 
 ```sh
-sha256sum -c SHA256SUMS
-tar -xzf bluadio-0.1.0b1-linux-arm64.tar.gz
-./bluadio preflight
-./bluadio install
+curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh
 ```
 
-베타는 서명하지 않습니다. 체크섬은 다운로드 손상만 확인하며 배포자를 증명하지 않습니다. 신뢰하는 소스에서 직접 빌드하려면 uv와 binutils를 준비하고 저장소 루트에서 실행합니다.
+시스템 패키지가 없으면 아무것도 바꾸지 않고 실행할 `sudo apt install` 명령을 보여 줍니다. 패키지를 설치하고 다시 로그인해 같은 줄을 붙여 넣습니다. 로그인 전 시작은 한 번 물어봅니다. 설치가 끝나면 HA 등록에 쓸 주소, 지문, 코드가 나옵니다.
+
+제거하려면 HA에서 항목을 먼저 지우고 붙여 넣습니다.
+
+```sh
+curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh -s -- uninstall
+```
+
+기기 ID와 검색 설정을 유지하려면 `--keep-data`를 붙입니다. 터미널 없이 설치할 때는 `| sh -s -- install --enable-linger`를 사용합니다. 이 옵션은 같은 계정의 모든 사용자 서비스가 로그인 전에 시작하도록 승인합니다.
+
+베타는 서명하지 않습니다. 스크립트에는 해당 버전의 체크섬이 들어 있어 다른 파일은 거절합니다. 그래도 배포자를 증명하지는 않으므로 신뢰의 근거는 GitHub 주소입니다. 스크립트를 먼저 읽으려면 주소를 브라우저에서 엽니다.
+
+신뢰하는 소스에서 직접 빌드하려면 uv와 binutils, 스크립트가 안내하는 패키지를 준비하고 저장소 루트에서 실행합니다.
 
 ```sh
 sh tools/build-linux.sh
@@ -27,7 +36,7 @@ sh tools/build-linux.sh
 ./dist/bluadio preflight
 ```
 
-`preflight`가 알린 문제를 해결한 뒤 설치합니다. 직접 빌드했다면 `./dist/bluadio install`을 사용합니다. 사용자 서비스와 자동 시작 링크, CLI를 만들고 모든 IPv4 인터페이스의 TCP 8787 포트에서 수신합니다. 신뢰하는 LAN에서만 사용하고 인터넷에 개방하지 마세요. 로그인 전 시작에 동의하면 같은 계정의 다른 사용자 서비스에도 적용됩니다. 방화벽, 기본 출력, 기존 페어링은 유지됩니다.
+`preflight`가 알린 문제를 해결한 뒤 `./dist/bluadio install`을 실행합니다. 사용자 서비스와 자동 시작 링크, CLI를 만들고 모든 IPv4 인터페이스의 TCP 8787 포트에서 수신합니다. 신뢰하는 LAN에서만 사용하고 인터넷에 개방하지 마세요. 로그인 전 시작에 동의하면 같은 계정의 다른 사용자 서비스에도 적용됩니다. 방화벽, 기본 출력, 기존 페어링은 유지됩니다.
 
 ## Home Assistant 연결
 
@@ -40,6 +49,6 @@ sh tools/build-linux.sh
 - `~/.local/bin/bluadio status`와 `~/.local/bin/bluadio doctor`로 진단합니다. 시작 실패 시 `journalctl --user -u bluadio.service`를 로컬에서 확인합니다. 설치가 중단됐다면 같은 실행 파일로 다시 설치합니다.
 - 재생이 끊기면 스피커 전원과 선택 경로, PipeWire 상태를 확인합니다. 기본 출력으로 자동 전환하지 않습니다.
 - 베타는 자동 업데이트를 지원하지 않습니다. 버전을 바꾸는 방법: HA에서 `media_player.media_stop` 액션으로 재생을 멈추고 스피커가 대기 상태가 될 때까지 기다립니다. `~/.local/bin/bluadio uninstall --keep-data`를 실행하고 새 파일을 설치합니다. HA의 Bluadio → 구성 → 프록시 재인증 또는 제거에서 제거를 선택하지 않고 해당 프록시를 고른 뒤, 기기 및 서비스의 재인증 카드에 새 지문과 코드를 입력합니다. 통합을 새로 추가하지 마세요. 서명 배포가 시작되면 재생을 멈추고 `~/.local/bin/bluadio update --check`로 확인한 뒤 `~/.local/bin/bluadio update`를 실행합니다. 직전 설치 버전으로 돌아가려면 `~/.local/bin/bluadio rollback`을 사용합니다. 복구 실패 시 데이터와 상태 폴더를 보존합니다.
-- HA 항목을 제거한 뒤 `~/.local/bin/bluadio uninstall`을 실행합니다. 기기 ID와 검색 설정을 유지하려면 `--keep-data`를 추가합니다. 인증 정보는 삭제되고 공유 패키지, 페어링, 로그인 전 시작 설정은 남습니다.
+- HA 항목을 제거한 뒤 위의 한 줄 제거 명령이나 `~/.local/bin/bluadio uninstall`을 실행합니다. 기기 ID와 검색 설정을 유지하려면 `--keep-data`를 추가합니다. 인증 정보는 삭제되고 공유 패키지, 페어링, 로그인 전 시작 설정은 남습니다.
 
 [상세 설치 안내](INSTALL.ko.md) · [개발과 테스트](CONTRIBUTING.md) · [보안](SECURITY.md) · [변경 내역](CHANGELOG.md) · [제3자 소프트웨어](THIRD_PARTY.md) · [MIT 라이선스](LICENSE)

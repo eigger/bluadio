@@ -170,8 +170,17 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 
 - 기준 5425076 + .github/workflows, .github/dependabot.yml, tools/package_smoke.py. Codex 구현, 배포 경로 관련 별도 Codex 검토자 review의 읽기 전용 독립 리뷰. 태그 실행 시 실제 ref 대조, 누락 자산 거절, 사용자 systemd 세션 사전 확인을 반영하고 변경분 재검토 완료.
 - actionlint 1.7.12 통과. Debian ARM64에서 sh tools/build-linux.sh 및 .venv/bin/python tools/package_smoke.py 통과. 개발판은 파서 시험용 안정 버전 메타데이터를 사용한다. 임시 키, 잘린 서명, 아카이브 누락, 압축 해제 및 바이너리 일치 확인. CANDIDATE_TAG=v0.1.0은 개발판에서 거절됐다.
-- release.yml은 읽기 전용 수동 패키징 시험이다. 배포 키·업로드·공개 권한 없음. release.yml의 실제 실행, 사용자 systemd 설치 시험, install.sh, 배포용 trust.json, 보호된 서명과 draft는 미완료다.
+- release.yml은 수동으로만 실행한다. 압축 파일을 artifact로 올리고, main에서 베타 태그를 지정했을 때만 draft prerelease를 만든다. 공개는 수동이다. 배포용 trust.json, 보호된 서명, draft 실행은 미완료다.
 - ci.yml과 audio.yml은 PR과 main에서 실제로 통과했다. e73c106의 [CI](https://github.com/eigger/bluadio/actions/runs/52689265313) · [Virtual audio](https://github.com/eigger/bluadio/actions/runs/52689265319). 다음 단계는 release.yml의 수동 실행이다.
+
+#### 한 줄 설치와 제거
+
+- 대상은 492cec1 위의 변경분이다. tools/install.sh, tools/installer.py, tests/test_install_script.py를 추가하고 host.py, package.py, package_smoke.py, ci.yml을 고쳤다. 소유자가 정한 서명 없는 베타에서도 쓸 수 있게 그 버전의 해시를 고정하는 방식을 함께 둔다. Claude 구현.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 217 passed, Ruff 검사·포맷, mypy src, ShellCheck, build-linux.sh와 package_smoke.py 통과. 스크립트 시험은 변조된 목록과 압축 파일, 다른 키, 맞지 않는 CPU·glibc, 잘린 스크립트, 패키지 누락, root 실행, 반복 제거를 포함한다.
+- systemd를 켠 일회용 Debian에서 임시 키로 서명한 번들과 package.py가 만든 0.1.0b1 베타를 각각 로컬 HTTPS로 받아 한 줄 명령을 실행했다. 동의 거절, 설치, 재실행, --keep-data 제거, 남은 기록 제거, 반복 제거가 동작했다. 제거 후 홈 폴더 파일, 활성화된 사용자 유닛, 실행 중인 사용자 서비스, 패키지 목록이 설치 전과 같았다. 새 계정이라 없던 ~/.config/systemd/user, ~/.local/bin, ~/.local/share는 빈 폴더로 남는다. 로그인 전 시작 설정은 설계대로 남는다. bluetooth.service는 대역이다.
+- 이 시험에서 polkit이 없는 시스템의 로그인 전 시작 오류가 엉뚱한 점검을 안내하는 문제를 찾아 실행할 명령을 표시하게 고쳤다. 실패한 설치는 되돌려졌고 빈 공용 폴더만 남았다.
+- 미검증 범위는 GitHub Releases에서의 다운로드, Raspberry Pi, x86_64, 실제 Bluetooth 어댑터다. 베타를 공개하기 전이라 문서의 주소는 아직 404다.
+- 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 0b98553을 읽기 전용으로 검토했다. 차단 문제 없음, 수정 권고 3건(같은 CPU용 파일이 여럿일 때의 선택, 정식이 아닌 서명 버전 허용, SIGPIPE 뒤 임시 폴더 잔류)과 안내 문구를 고치고 시험을 추가했다. 베타 방식을 더한 5c70475를 같은 검토자가 다시 확인해 병합 가능으로 판정했다. 이후 스크립트의 베타 버전 확인과 안내 문구 수정은 자체 검토다. package.py가 install.sh를 쓰는 부분은 자동 시험 없이 실제 패키징으로 확인했다.
 
 ## S7. README와 지원 체계
 
@@ -180,8 +189,9 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 
 ### S7 진행 기록
 
-- 5425076 기준 작업 폴더에 한·영 README, CONTRIBUTING, CHANGELOG, SECURITY, 제3자 의존성 목록과 버그·PR 양식 추가. Codex 자체 검토. HA 558abf5는 지문 직접 입력 방식이다. 원격 브랜치 확인 완료. 공개 릴리스와 라이선스가 없어 해당 배지를 보류했다. 서비스 저장소의 비공개 신고는 비활성 상태다.
-- 남은 작업은 소유자의 LICENSE 결정, 번들별 고지와 재배포 검토, 저장소 설정, 실제 CI 배지와 일반 사용자 설치·제거 전 과정 확인이다.
+- 5425076 기준 작업 폴더에 한·영 README, CONTRIBUTING, CHANGELOG, SECURITY, 제3자 의존성 목록과 버그·PR 양식 추가. Codex 자체 검토. HA 558abf5는 지문 직접 입력 방식이다. 원격 브랜치 확인 완료. 공개 릴리스가 없어 해당 배지를 보류했다. 서비스 저장소의 비공개 신고는 비활성 상태다.
+- 라이선스는 MIT로 정하고 LICENSE와 번들 고지를 추가했다(2ba27b5, 492cec1).
+- 남은 작업은 저장소 설정, 실제 CI 배지와 일반 사용자 설치·제거 전 과정 확인이다.
 
 ## S8. 출시 후보 확정
 

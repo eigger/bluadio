@@ -92,10 +92,16 @@ class Host:
             )
 
     def enable_linger(self) -> None:
-        command("loginctl", "enable-linger", str(os.getuid()))
-        if not self.linger():
+        """Works without sudo when polkit is present. Minimal systems lack it."""
+        try:
+            command("loginctl", "--no-ask-password", "enable-linger", str(os.getuid()))
+            enabled = self.linger()
+        except (OSError, subprocess.SubprocessError):
+            enabled = False
+        if not enabled:
             raise RuntimeError(
-                "Boot without login is unavailable. Check loginctl policy and retry."
+                "This account may not enable startup without login. "
+                f"Run sudo loginctl enable-linger {os.getuid()} once, then install again."
             )
 
     def reload(self) -> None:

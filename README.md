@@ -10,16 +10,25 @@ Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Blue
 
 ## First run
 
-Use a 64-bit ARM Debian-based Linux host. Sign in as the audio user. Prepare user systemd, BlueZ, PipeWire, WirePlumber, libspa-0.2-bluetooth, OpenSSL and MPV. Once the beta appears under [Releases](https://github.com/eigger/bluadio/releases), download the archive and `SHA256SUMS` to an empty folder and run there without sudo:
+**The commands below work once the beta appears under [Releases](https://github.com/eigger/bluadio/releases). Until then the address returns 404.** Use a 64-bit ARM Debian-based Linux host. Sign in over SSH as the audio user, not root, and paste one line:
 
 ```sh
-sha256sum -c SHA256SUMS
-tar -xzf bluadio-0.1.0b1-linux-arm64.tar.gz
-./bluadio preflight
-./bluadio install
+curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh
 ```
 
-The beta is unsigned. The checksum detects a damaged download but does not prove who made the file. To build from a trusted checkout instead, install uv and binutils and run from the project root:
+If system packages are missing, the script changes nothing and prints the `sudo apt install` line to run. Install them, sign in again and paste the same line. It asks once before allowing startup without login. When it finishes it shows the address, fingerprint and code for Home Assistant.
+
+To remove Bluadio, delete its Home Assistant entry and paste:
+
+```sh
+curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh -s -- uninstall
+```
+
+Add `--keep-data` to retain device identity and discovery settings. For installation without a terminal use `| sh -s -- install --enable-linger`. This approves startup without login for all this account’s services.
+
+The beta is unsigned. The script contains the checksum of its own version and refuses any other file. That does not prove who made the release, so trust rests on the GitHub address. To read the script first, open the address in a browser.
+
+To build from a trusted checkout instead, install uv and binutils, prepare the packages the script names and run from the project root:
 
 ```sh
 sh tools/build-linux.sh
@@ -27,7 +36,7 @@ sh tools/build-linux.sh
 ./dist/bluadio preflight
 ```
 
-Resolve anything `preflight` reports before installing. For your own build use `./dist/bluadio install`. Installation creates a user service, startup link and CLI. It listens on all IPv4 interfaces on TCP 8787. Use only on a trusted LAN and keep the port off the internet. Enabling linger allows all this account’s user services to run before login. The installer leaves the firewall, default output and existing Bluetooth bonds unchanged.
+Resolve anything `preflight` reports, then run `./dist/bluadio install`. Installation creates a user service, startup link and CLI. It listens on all IPv4 interfaces on TCP 8787. Use only on a trusted LAN and keep the port off the internet. Enabling linger allows all this account’s user services to run before login. The installer leaves the firewall, default output and existing Bluetooth bonds unchanged.
 
 ## Connect Home Assistant
 
@@ -40,6 +49,6 @@ Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one.
 - Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures inspect `journalctl --user -u bluadio.service` locally. Retry an interrupted install with the same binary.
 - If playback stops, check speaker power, the selected route and PipeWire before retrying. The default output is never a fallback.
 - The beta cannot update itself. To change versions: Stop playback in HA with the `media_player.media_stop` action and wait until the speaker is idle. Run `~/.local/bin/bluadio uninstall --keep-data` and install the new file. In HA open Bluadio → Configure → Reauthenticate or remove proxy, choose the proxy without selecting removal, then enter the new fingerprint and code on the reauthentication card in Devices & services. Do not add the integration again. Once signed releases are available, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
-- Remove the HA entry, then run `~/.local/bin/bluadio uninstall`. Add `--keep-data` to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
+- Remove the HA entry, then paste the removal line above or run `~/.local/bin/bluadio uninstall`. Add `--keep-data` to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
 
 [Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md) · [MIT License](LICENSE)
