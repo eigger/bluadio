@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 · API v1
+## 0.1.0 · Unreleased · API v1
 
 - First signed release. The installer checks the signature before it unpacks anything.
 - Update and roll back with `bluadio update` and `bluadio rollback`, or from Home Assistant after enrolling with `--allow-update`.

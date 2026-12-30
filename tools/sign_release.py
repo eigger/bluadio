@@ -9,7 +9,9 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
+import zlib
 from pathlib import Path
 
 import installer
@@ -31,15 +33,34 @@ def check(folder: Path, tag: str, trust: dict) -> None:
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     if (folder / "SHA256SUMS").read_text() != f"{checksum}  {name}\n":
         raise ValueError("SHA256SUMS does not match the archive")
-    manifest = json.loads((folder / "release.json").read_text())
-    [asset] = manifest["assets"]
-    size = archive.stat().st_size
-    if (manifest["version"], asset["name"], asset["size"], asset["sha256"]) != (
-        version,
-        name,
-        size,
-        checksum,
-    ):
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            members = tar.getmembers()
+    except (tarfile.TarError, EOFError, zlib.error):
+        raise ValueError("The archive is damaged") from None
+    [program] = [member for member in members if member.name == "bluadio"]
+    text = (folder / "release.json").read_text()
+    glibc = json.loads(text)["assets"][0]["glibc"]
+    if not program.isreg() or not re.fullmatch(r"2\.[0-9]{2}", glibc):
+        raise ValueError("The archive or its glibc version is not valid")
+    # Only glibc comes from the build. Everything else must be exactly this.
+    asset = {
+        "name": name,
+        "os": "linux",
+        "arch": "arm64",
+        "glibc": glibc,
+        "size": archive.stat().st_size,
+        "unpacked": program.size,
+        "sha256": checksum,
+    }
+    manifest = {
+        "format": 1,
+        "version": version,
+        "supported_api_majors": [1],
+        "release_url": f"https://github.com/eigger/bluadio/releases/tag/{tag}",
+        "assets": [asset],
+    }
+    if text != json.dumps(manifest):
         raise ValueError("release.json does not match the archive and tag")
     if (folder / "install.sh").read_text() != installer.stable(trust, version):
         raise ValueError("install.sh differs from the source in this commit")
@@ -85,5 +106,5 @@ def main(action: str, folder: str, tag: str) -> None:
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, LookupError, TypeError) as exc:
         sys.exit(f"Not signed for release: {exc}")

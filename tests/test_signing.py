@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,9 @@ case "$*" in
     'api user --jq .id') [ ! -e "$HOME/signed-out" ] && echo 7 ;;
     *deployment-branch-policies' --jq '*) cat "$HOME/branches" 2>/dev/null || : ;;
     *'-f name=main') echo main >"$HOME/branches" ;;
-    *'--input -') cat >"$HOME/environment" ;;
+    *'--input -') cat >"$HOME/environment"; echo release >"$HOME/names" ;;
+    *'/environments --jq '*) [ -e "$HOME/offline" ] && exit 1; cat "$HOME/names" 2>/dev/null || : ;;
+    'secret list '*) [ ! -e "$HOME/secret" ] || echo RELEASE_KEY ;;
     'secret set '*) cat >"$HOME/secret" ;;
 esac
 """
@@ -58,12 +61,29 @@ class Owner:
         shutil.rmtree(self.out, ignore_errors=True)
         self.out.mkdir()
         name = f"bluadio-{version}-linux-arm64.tar.gz"
-        (self.out / name).write_bytes(b"program")
-        checksum = hashlib.sha256(b"program").hexdigest()
+        archive = self.out / name
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(self.home / "bin/gh", "bluadio")
+        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         (self.out / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
-        asset = {"name": name, "size": 7, "sha256": checksum}
-        body = json.dumps({"version": version, "assets": [asset]})
-        (self.out / "release.json").write_text(body)
+        asset = {
+            "name": name,
+            "os": "linux",
+            "arch": "arm64",
+            "glibc": "2.39",
+            "size": archive.stat().st_size,
+            "unpacked": len(GH),
+            "sha256": checksum,
+        }
+        site = "https://github.com/eigger/bluadio/releases/tag"
+        self.manifest = {
+            "format": 1,
+            "version": version,
+            "supported_api_majors": [1],
+            "release_url": f"{site}/v{version}",
+            "assets": [asset],
+        }
+        (self.out / "release.json").write_text(json.dumps(self.manifest))
         code = f"import installer, json; t = json.load(open({str(self.trust)!r}))"
         code += f"; print(installer.stable(t, {version!r}), end='')"
         made = self.run(sys.executable, "-c", code, PYTHONPATH=str(self.tools))
@@ -109,6 +129,20 @@ def test_lost_or_different_key_is_not_replaced(owner):
     result = owner.new_key()
     assert result.returncode == 1 and "Restore the matching key" in result.stderr
     assert not (owner.home / "secret").exists()
+
+
+def test_key_on_github_is_not_replaced_from_another_computer(owner):
+    owner.new_key()
+    first = (owner.home / "secret").read_bytes()
+    owner.key.unlink()
+    owner.trust.unlink()
+    result = owner.new_key()
+    assert result.returncode == 1 and "already holds a signing key" in result.stderr
+    (owner.home / "offline").touch()
+    result = owner.new_key()
+    assert result.returncode == 1 and "Could not check" in result.stderr
+    assert (owner.home / "secret").read_bytes() == first
+    assert not owner.key.exists() and not owner.trust.exists()
 
 
 def test_key_is_not_uploaded_when_other_branches_could_use_it(owner):
@@ -159,12 +193,6 @@ def test_missing_or_wrong_key_is_refused(owner):
             "SHA256SUMS does not match",
         ),
         (lambda o: (o / "install.sh").write_text("exit 0\n"), "install.sh differs"),
-        (
-            lambda o: (o / "release.json").write_text(
-                (o / "release.json").read_text().replace('"size": 7', '"size": 8')
-            ),
-            "release.json does not match",
-        ),
     ],
 )
 def test_unexpected_build_output_is_not_signed(owner, change, message):
@@ -174,6 +202,49 @@ def test_unexpected_build_output_is_not_signed(owner, change, message):
     result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
     assert result.returncode == 1 and message in result.stderr
     assert not (owner.out / "release.json.sig").exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"format": 2},
+        {"supported_api_majors": []},
+        {"release_url": "https://example.invalid/"},
+        {"extra": 1},
+        {"arch": "x86_64"},
+        {"os": "other"},
+        {"glibc": "9.9"},
+        {"size": 1},
+        {"unpacked": 1},
+        {"sha256": "0" * 64},
+    ],
+)
+def test_wrong_release_list_is_not_signed(owner, change):
+    owner.new_key()
+    owner.pack()
+    [asset] = owner.manifest["assets"]
+    (asset if change.keys() <= asset.keys() else owner.manifest).update(change)
+    (owner.out / "release.json").write_text(json.dumps(owner.manifest))
+    result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
+    assert result.returncode == 1 and "Not signed" in result.stderr
+    assert not (owner.out / "release.json.sig").exists()
+
+
+def test_archive_without_the_program_is_not_signed(owner):
+    owner.new_key()
+    for damage in (True, False):
+        owner.pack()
+        [archive] = owner.out.glob("*.tar.gz")
+        if damage:
+            archive.write_bytes(b"not an archive")
+        else:
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(owner.home / "bin/gh", "other")
+        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (owner.out / "SHA256SUMS").write_text(f"{checksum}  {archive.name}\n")
+        result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
+        assert result.returncode == 1 and "Not signed" in result.stderr
+        assert not (owner.out / "release.json.sig").exists()
 
 
 def test_only_the_tagged_stable_version_is_signed(owner):

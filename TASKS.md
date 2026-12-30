@@ -192,8 +192,9 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 #### 서명 배포 준비
 
 - 대상은 5de1fc5 위의 변경분이다. tools/new-key.sh, tools/sign_release.py, tests/test_signing.py를 추가하고 package.py, installer.py, release.yml을 고쳐 정식 태그의 서명과 draft를 지원한다. 버전은 0.1.0이다. Claude 구현.
-- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 243 passed, Ruff, mypy src, ShellCheck, actionlint 1.7.12 통과. 임시 키로 0.1.0과 0.1.1을 빌드하고 package_smoke.py, package.py, sign_release.py의 서명과 확인을 실행했다. GitHub CLI는 대역이다.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 254 passed, Ruff, mypy src, ShellCheck, actionlint 1.7.12 통과. 임시 키로 0.1.0과 0.1.1을 빌드하고 package_smoke.py, package.py, sign_release.py의 서명과 확인을 실행했다. GitHub CLI는 대역이다.
 - systemd를 켠 같은 컨테이너에서 github.com을 로컬 HTTPS 서버로 바꾸고 고정 주소 한 줄로 변조된 파일 거절, 0.1.0 설치, 0.1.1 자동 업데이트, 0.1.0 되돌리기, 제거를 확인했다. bluetooth.service는 대역이다.
+- 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 87ded24를 읽기 전용으로 검토했다. 다른 컴퓨터에서 실행하면 GitHub의 기존 키를 덮어쓰던 문제와 release.json의 일부 값만 확인하고 서명하던 문제를 고치고 시험을 추가했다.
 - 0.1.0b1은 5de1fc5에서 2026-12-30 공개했고 실제 GitHub 주소로 설치, 재설치, 제거를 확인했다. 공개 직후 약 1분은 API 목록에 나오지 않았다.
 - 배포 환경의 libstdc++가 glibc 2.38을 요구한다. release.json에는 빌드 시스템의 2.39를 적어 Debian 12를 거절한다.
 - 소유자가 실기기 시험 전에 정식판을 내기로 결정했다. S8의 B01~B08 실기기 근거는 없으며 릴리스 노트와 README에 적는다. 실제 키, release 환경과 서명 작업 실행은 아직 확인하지 않았다.

@@ -18,11 +18,23 @@ fail() {
 for tool in openssl gh; do
     command -v "$tool" >/dev/null 2>&1 || fail "Install $tool and run this again. Nothing changed."
 done
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' HUP INT TERM
 user=$(gh api user --jq .id) || fail 'Sign in with: gh auth login. Nothing changed.'
 
 if [ ! -e "$key" ]; then
     # Installed programs trust the published key. A second one would lock them out.
     [ ! -e "$trust" ] || fail "$trust exists but $key does not. Restore the key from your backup."
+    if gh api "repos/$repo/environments" --jq '.environments[].name' >"$work/names" &&
+        { ! grep -qx release "$work/names" || gh secret list --repo "$repo" --env release \
+            --json name --jq '.[].name' >"$work/secrets"; }; then
+        if grep -qsx RELEASE_KEY "$work/secrets"; then
+            fail "GitHub already holds a signing key. Restore $key from your backup. Nothing changed."
+        fi
+    else
+        fail 'Could not check GitHub for an existing key. Nothing changed. Run this again.'
+    fi
     mkdir -p "$folder"
     openssl ecparam -name prime256v1 -genkey -noout -out "$key.new"
     mv "$key.new" "$key"
@@ -47,8 +59,11 @@ case $allowed in
     *) fail "The release environment allows other branches: $allowed. Remove them in the repository settings and run this again." ;;
 esac
 gh secret set RELEASE_KEY --repo "$repo" --env release <"$key"
-[ -e "$trust" ] || printf '%s\n' "$made" >"$trust"
-chmod 644 "$trust"
+if [ ! -e "$trust" ]; then
+    printf '%s\n' "$made" >"$trust.new"
+    chmod 644 "$trust.new"
+    mv "$trust.new" "$trust"
+fi
 
 printf '\nDone. The public key is in %s. Commit that file.\n' "$trust"
 printf 'Back up %s offline now, for example in a password manager.\n' "$key"
