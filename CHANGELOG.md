@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reorganize the README and record that pairing and playback were checked on a Raspberry Pi with a physical speaker.
+
 ## 0.6.0 · 2026-12-30 · API v1
 
 - Check for updates every 6 hours instead of every 24, and within 30 seconds of starting. Home Assistant no longer shows **Unknown** for up to 10 minutes after an update.

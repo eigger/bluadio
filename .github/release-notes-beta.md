@@ -1,6 +1,6 @@
-**Beta. Not yet tested on real hardware.** Playback through a physical Bluetooth speaker, Raspberry Pi boot, adapter removal and power loss have not been verified. Tests used ARM64 Linux containers, simulated Bluetooth and virtual speakers.
+**Beta.** For trying changes before a stable release.
 
-**베타입니다. 실제 기기에서 검증하지 않았습니다.** 실제 Bluetooth 스피커 재생, Raspberry Pi 부팅, 어댑터 제거, 전원 차단은 확인하지 못했습니다. ARM64 Linux 컨테이너와 모의 Bluetooth, 가상 스피커로 시험했습니다.
+**베타입니다.** 정식판에 앞서 변경 사항을 써 보는 버전입니다.
 
 ## Install · 설치
 

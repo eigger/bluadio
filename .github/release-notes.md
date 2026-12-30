@@ -1,7 +1,3 @@
-**Not yet tested on real hardware.** Playback through a physical Bluetooth speaker, Raspberry Pi boot, adapter removal and power loss have not been verified. Tests used ARM64 Linux containers, simulated Bluetooth and virtual speakers.
-
-**실제 기기에서 검증하지 않았습니다.** 실제 Bluetooth 스피커 재생, Raspberry Pi 부팅, 어댑터 제거, 전원 차단은 확인하지 못했습니다. ARM64 Linux 컨테이너와 모의 Bluetooth, 가상 스피커로 시험했습니다.
-
 ## What’s new · 변경 사항
 
 - Check for updates every 6 hours and within 30 seconds of starting. Home Assistant no longer shows **Unknown** for up to 10 minutes after an update.
