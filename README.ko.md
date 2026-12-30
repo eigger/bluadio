@@ -46,7 +46,7 @@ sh tools/build-linux.sh
 
 코드는 10분 후 만료됩니다. `~/.local/bin/bluadio enroll`로 재발급합니다. 지문이 바뀌면 등록을 멈추고 호스트에서 직접 확인합니다. 기존 접근 권한을 폐기하려면 `~/.local/bin/bluadio revoke`를 실행하고 다시 등록합니다.
 
-HA에서 서비스를 업데이트하려면 `~/.local/bin/bluadio enroll --allow-update`로 코드를 만듭니다. 이미 등록한 프록시라면 재생을 멈추고 통합의 **재구성**에서 지문과 새 코드를 입력합니다. 스피커는 유지됩니다. 옵션 없이 다시 등록하면 이 권한은 사라집니다.
+서비스 업데이트는 HA의 업데이트 엔티티에서 설치할 수 있습니다. 먼저 재생을 멈추세요.
 
 ## Home Assistant 없이 스피커 확인
 

@@ -46,11 +46,6 @@ async def local_request(socket: Path, action: str) -> None:
                 print("Fingerprint", setup["fingerprint"], sep="  ")
                 print("One-time code", setup["code"], sep="  ")
                 print("Valid for 10 minutes. Run bluadio enroll to replace this code.")
-                if action == "enroll":
-                    print(
-                        "To let Home Assistant install updates too, use a code from "
-                        "bluadio enroll --allow-update."
-                    )
             else:
                 print(line.decode().strip())
         finally:
@@ -84,14 +79,14 @@ async def serve(
             if action.startswith(b"{") and terminal:
                 await terminal.serve(json.loads(action), reader, writer)
                 return
-            if action in (b"enroll\n", b"enroll-update\n"):
+            if action == b"enroll\n":
                 ips = addresses(host) if host == "0.0.0.0" else [host]
                 data = {
                     "addresses": [
                         f"https://{ip}:{runner.addresses[0][1]}" for ip in ips
                     ],
                     "fingerprint": pin,
-                    "code": api.issue(action == b"enroll-update\n"),
+                    "code": api.issue(),
                     "expires_in_s": 600,
                 }
             elif action == b"revoke\n":
@@ -379,7 +374,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-update",
         action="store_true",
-        help="Let the controller enrolled with this code install updates",
+        help=argparse.SUPPRESS,  # No longer needed. Accepted for older guides.
     )
     parser.add_argument(
         "--check", action="store_true", help="Only look for a signed update"
@@ -483,8 +478,6 @@ def main() -> None:
             parser.exit(maintain(updater, args.action, args.check))
         if args.action in (*LOCAL, "logs", "debug"):
             parser.exit(operate(args))
-        if args.action == "enroll" and args.allow_update:
-            args.action = "enroll-update"
         asyncio.run(run(args.data_dir, args.action, args.host, args.port))
     except BlockingIOError:
         parser.exit(1, "Already running. Use bluadio status.\n")

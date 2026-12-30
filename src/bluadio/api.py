@@ -18,6 +18,10 @@ from .proxy import Proxy
 from .runtime import Database, Runtime, Session
 from .update import failure
 
+# Enrolling already takes the fingerprint and a code from the device, and only newer
+# releases signed by the project can be installed. Updates need no further grant.
+SCOPES = ["control", "update"]
+
 
 def origins(values: object) -> list[str]:
     if not isinstance(values, list) or len(values) > 32:
@@ -53,7 +57,6 @@ class Control:
         self.code_hash = ""
         self.deadline = 0.0
         self.attempts = 0
-        self.grant = False
         self.session = runtime.store.session()
         self.clients: set[web.WebSocketResponse] = set()
         self.enabled = runtime.store.discovery()
@@ -78,9 +81,7 @@ class Control:
                 print(exc, flush=True)
                 self.updates_error = failure(exc)
 
-    def issue(self, updates: bool = False) -> str:
-        """The person at the device decides whether this code grants updates."""
-        self.grant = updates
+    def issue(self) -> str:
         code = secrets.token_urlsafe(12)
         self.code_hash = digest(code)
         self.deadline = self.runtime.clock() + 600
@@ -120,7 +121,7 @@ class Control:
         self.attempts = 0
         token = secrets.token_urlsafe(32)
         self.persist(
-            Session(controller, secret, digest("Bearer " + token), allowed, self.grant)
+            Session(controller, secret, digest("Bearer " + token), allowed, True)
         )
         await self.close(r.app)
         return web.json_response(
@@ -128,7 +129,7 @@ class Control:
                 "bridge_id": self.runtime.store.identity(),
                 "api_major": 1,
                 "token": token,
-                "scopes": ["control", *(["update"] if self.grant else [])],
+                "scopes": SCOPES,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -162,6 +163,7 @@ class Control:
             "api_major": 1,
             "service_version": version("bluadio"),
             "deployment": "standalone",
+            "scopes": SCOPES,
             "capabilities": ["self_update"]
             if self.updates and self.updates.updater.source
             else [],
@@ -319,7 +321,6 @@ class Control:
                     raise Fault("update_unavailable", 404)
                 if method == "GET":
                     return web.json_response(self.updates.public())
-                require(self.session.updates, "forbidden", 403)
                 return web.json_response(self.updates.request(b), status=202)
             if resource == "scans":
                 if method == "POST":

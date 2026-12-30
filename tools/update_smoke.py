@@ -224,7 +224,7 @@ class Lab:
             connection.close()
 
     def enroll(self):
-        code = json.loads(self.cli("enroll", "--allow-update"))["code"]
+        code = json.loads(self.cli("enroll"))["code"]
         status, reply = self.call(
             "POST",
             "enroll",
