@@ -64,7 +64,9 @@
 
 ### GitHub 정책 확인
 
-사용자 승인 범위에서 eigger/chirp의 master 보호 및 eigger/blesession의 main 보호·릴리스 규칙을 비교했다. eigger/bluadio에 Protect release tags 규칙 30848122를 추가했다. refs/tags/v* 수정·삭제 금지, 우회 주체 없음, active 확인. Actions 기본 권한 read 유지, can_approve_pull_request_reviews=false 적용 후 재조회했다. 태그·릴리스는 수행하지 않았다. 기본 브랜치 main의 보호는 아직 없다. 필수 CI 검사 이름을 S6 실행 후 확인해 보호 설정을 마친다.
+사용자 승인 범위에서 eigger/chirp의 master 보호 및 eigger/blesession의 main 보호·릴리스 규칙을 비교했다. eigger/bluadio에 Protect release tags 규칙 30848122를 추가했다. refs/tags/v* 수정·삭제 금지, 우회 주체 없음, active 확인. Actions 기본 권한 read 유지, can_approve_pull_request_reviews=false 적용 후 재조회했다. 태그·릴리스는 수행하지 않았다. 당시 main 보호는 없었다.
+
+이후 S6의 실제 검사 이름을 확인해 Protect main 규칙을 적용했다. PR 필수, 강제 push와 삭제 금지, 최신 main 기준 GitHub Actions 검사 4개(test 3개와 audio)를 요구하며 우회 주체는 없다. 2026-12-30 사용자 승인으로 자동 병합과 병합 후 브랜치 삭제를 켰다. 작업 브랜치 development는 먼저 추가한 Keep development 규칙 30867193으로 삭제만 막는다. [Dependabot 자동 병합](.github/workflows/dependabot-auto-merge.yml)은 chirp와 같은 조건으로 patch·minor만 필수 검사 통과 후 스쿼시한다. major는 직접 검토한다.
 
 ## S1. 실행 뼈대와 계약
 
@@ -168,7 +170,8 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 
 - 기준 5425076 + .github/workflows, .github/dependabot.yml, tools/package_smoke.py. Codex 구현, 배포 경로 관련 별도 Codex 검토자 review의 읽기 전용 독립 리뷰. 태그 실행 시 실제 ref 대조, 누락 자산 거절, 사용자 systemd 세션 사전 확인을 반영하고 변경분 재검토 완료.
 - actionlint 1.7.12 통과. Debian ARM64에서 sh tools/build-linux.sh 및 .venv/bin/python tools/package_smoke.py 통과. 개발판은 파서 시험용 안정 버전 메타데이터를 사용한다. 임시 키, 잘린 서명, 아카이브 누락, 압축 해제 및 바이너리 일치 확인. CANDIDATE_TAG=v0.1.0은 개발판에서 거절됐다.
-- release.yml은 읽기 전용 수동 패키징 시험이다. 배포 키·업로드·공개 권한 없음. 실제 Actions 실행, 사용자 systemd 설치 시험, main 보호, install.sh, 배포용 trust.json, 보호된 서명과 draft는 미완료. 다음 단계는 PR에서 CI와 가상 오디오 검사 이름 및 결과 확인이다.
+- release.yml은 읽기 전용 수동 패키징 시험이다. 배포 키·업로드·공개 권한 없음. release.yml의 실제 실행, 사용자 systemd 설치 시험, install.sh, 배포용 trust.json, 보호된 서명과 draft는 미완료다.
+- ci.yml과 audio.yml은 PR과 main에서 실제로 통과했다. e73c106의 [CI](https://github.com/eigger/bluadio/actions/runs/52689265313) · [Virtual audio](https://github.com/eigger/bluadio/actions/runs/52689265319). 다음 단계는 release.yml의 수동 실행이다.
 
 ## S7. README와 지원 체계
 
