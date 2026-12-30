@@ -1,15 +1,15 @@
 ## What’s new · 변경 사항
 
-- Verify A2DP connection during pairing, include already-paired speakers in manual scans, and fall back to `Device1.Disconnect()` for multi-profile speakers that stay connected after `DisconnectProfile`.
-- Treat `AlreadyConnected` from BlueZ on `ConnectProfile` as success so speakers that auto-reconnect after disconnect start playback cleanly.
-- Report live update progress (`0–95%`) to Home Assistant while preparing and staging updates (needs integration 0.4.1 or newer to display it; older integrations continue to work).
-- 페어링 시 A2DP 연결을 확인하고 수동 검색에 이미 페어링된 스피커를 표시하며, `DisconnectProfile` 이후에도 연결이 유지되는 다중 프로필 스피커는 `Device1.Disconnect()`로 해제합니다.
-- 연결 해제 후 자동 재연결되는 스피커에서 `ConnectProfile`이 `AlreadyConnected`를 반환해도 재생을 정상 시작하도록 처리합니다.
-- 업데이트 준비·전환 단계 진행률(`0–95%`)을 Home Assistant에 실시간 보고합니다(표시하려면 통합 0.4.1 이상 필요, 구버전 통합에서도 그대로 동작).
+- Add per-speaker `keep_connected` support so speakers that power off or sleep on disconnect stay connected across pairing, playback end, and `stop`, while still disconnecting on explicit disconnect, speaker switch, disabling `keep_connected`, or cancelled pairing (needs integration 0.5.0 or newer for the per-speaker switch and settings; older integrations continue to work).
+- On single-connection adapters, automatically disconnect idle connected peer speakers on the same adapter and retry once when connecting another speaker fails with `disconnected`.
+- Remove periodic background auto-scanning; `PUT /v1/discovery` stays for API v1 compatibility and always returns `{"enabled": false}`.
+- 스피커별 `keep_connected` 옵션을 추가해 페어링·재생 종료·정지 시에도 연결을 유지합니다. 명시적 해제·스피커 전환·옵션 해제·페어링 취소 시에는 연결을 끊습니다(스피커별 스위치·설정은 통합 0.5.0 이상 필요, 구버전 통합에서도 그대로 동작).
+- 단일 연결 어댑터에서 다른 스피커 연결이 `disconnected`로 실패하면 같은 어댑터의 유휴 연결 스피커를 해제한 뒤 1회 재시도합니다.
+- 백그라운드 자동 검색을 제거했습니다. `PUT /v1/discovery`는 API v1 호환을 위해 유지하며 항상 `{"enabled": false}`를 반환합니다.
 
-Stop playback before updating. If 0.6.1 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
+Stop playback before updating. If 0.7.0 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
 
-업데이트 전에 재생을 정지하세요. 0.6.1이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
+업데이트 전에 재생을 정지하세요. 0.7.0이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
 
 ## Install · 설치
 
