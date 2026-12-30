@@ -42,7 +42,7 @@ Resolve anything `preflight` reports, then run `./dist/bluadio install`. Install
 
 ## Connect Home Assistant
 
-Install the integration through [HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration) and restart Home Assistant. It needs Home Assistant 2026.7.0 or newer. The [integration guide](https://github.com/eigger/hass-bluadio#installation) has the details. Set HA’s internal URL. Add Bluadio under Settings → Devices & services. Enter the host address, SHA-256 fingerprint from the local terminal and enrollment code. Approve only the intended speaker.
+Install the integration through [HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration) and restart Home Assistant. It needs Home Assistant 2026.8.0 or newer. The [integration guide](https://github.com/eigger/hass-bluadio#installation) has the details. Set HA’s internal URL. Add Bluadio under Settings → Devices & services. Enter the host address, SHA-256 fingerprint from the local terminal and enrollment code. Approve only the intended speaker.
 
 Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one. If the fingerprint changes, stop and verify it on the host. Use `~/.local/bin/bluadio revoke` to revoke access, then enroll again.
 

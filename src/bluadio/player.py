@@ -4,6 +4,7 @@ import asyncio
 import json
 import socket
 from collections.abc import Callable
+from contextlib import suppress
 from uuid import uuid4
 
 from .graph import Graph, Sink
@@ -20,6 +21,7 @@ OBSERVED = (
     "mute",
     "time-pos",
     "duration",
+    "demuxer-cache-state",
 )
 Report = Callable[[dict], None]
 EXIT = 5.0
@@ -51,7 +53,8 @@ def arguments(fd: int, sink: str, volume: float, muted: bool) -> list[str]:
         "--cache=yes",
         # Most tracks fit, so their duration is soon known. See Playback.known.
         "--demuxer-max-bytes=32MiB",
-        "--demuxer-max-back-bytes=0",
+        # Played parts are kept, because a pipe cannot be read again to seek back.
+        "--demuxer-max-back-bytes=32MiB",
         "--ao=pipewire",
         f"--audio-device=pipewire/{sink}",
         "--audio-fallback-to-null=no",
@@ -111,11 +114,13 @@ class Playback:
         self.lengths = 0
         self.complete = False
         self.announced = False
+        self.seekable: list[float] | None = None
         self.found = asyncio.Event()
         self.linked = asyncio.Event()
         self.unlinked = asyncio.Event()
         self.loaded = asyncio.Event()
         self.moving = asyncio.Event()
+        self.restarted = asyncio.Event()
         self.ended = False
         self.closed = False
         self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -151,7 +156,23 @@ class Playback:
             "duration": round(duration, 3)
             if self.known and duration and duration > 0
             else None,
+            "seekable": self.seekable,
         }
+
+    async def seek(self, position: float) -> None:
+        """Move within the received part. MPV ignores other positions silently.
+
+        A refused seek must not end the playback, so nothing is raised.
+        """
+        start, end = self.seekable or (0, -1)
+        if not start <= position <= end:
+            return
+        self.restarted.clear()
+        with suppress(Fault, TimeoutError):
+            await self.call("seek", position, "absolute+exact")
+            async with asyncio.timeout(3):
+                await self.restarted.wait()
+            self.values["time-pos"] = position
 
     def inspect(self) -> None:
         """Called for every graph change, before any later change is read."""
@@ -172,6 +193,7 @@ class Playback:
     def finish(self) -> None:
         """The track is over. Its own report follows, so late commands are moot."""
         self.ended = True
+        self.restarted.set()
         for reply in self.replies.values():
             if not reply.done():
                 reply.set_result("success")
@@ -206,10 +228,13 @@ class Playback:
             event = message.get("event")
             if event == "file-loaded":
                 self.loaded.set()
+            elif event == "playback-restart":
+                self.restarted.set()
             elif event == "property-change" and message.get("data") is not None:
                 name, data = message["name"], message["data"]
                 if name == "demuxer-cache-state":
                     self.complete = self.complete or bool(data.get("eof"))
+                    self.received(data.get("seekable-ranges") or [])
                 else:
                     self.values[name] = data
                 if name == "duration":
@@ -225,6 +250,18 @@ class Playback:
                     "playback_failed" if self.loaded.is_set() else "unsupported_media"
                 )
         raise Fault("playback_failed")
+
+    def received(self, ranges: list[dict]) -> None:
+        """Keep the part around the current position."""
+        now = self.values.get("time-pos") or 0
+        self.seekable = next(
+            (
+                [round(max(r["start"], 0), 3), round(r["end"], 3)]
+                for r in ranges
+                if r["start"] - 1 <= now <= r["end"] + 1
+            ),
+            None,
+        )
 
     def publish(self) -> None:
         current = self.snapshot()
@@ -252,7 +289,6 @@ class Playback:
         else:
             await fetch(self.args["url"], self.origins, write)
         pipe.close()
-        await self.call("observe_property", 2, "demuxer-cache-state", limit=START)
 
     async def conduct(self) -> None:
         for name in OBSERVED:
@@ -441,6 +477,11 @@ class Player:
                 return {}
             playback.values["pause"] = cmd == "pause"
             return playback.snapshot()
+        if cmd == "seek":
+            if not playback:
+                raise Fault("playback_failed")
+            await playback.seek(args["position"])
+            return {} if playback.ended else playback.snapshot()
         if cmd == "volume_set":
             if playback:
                 await playback.call("set_property", "volume", args["volume"] * 100)

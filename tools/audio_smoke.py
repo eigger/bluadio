@@ -456,8 +456,25 @@ async def scenarios(lab):
         await asyncio.sleep(1)
         length()
         assert all(abs(d - 60) < 0.2 for d in seen - {None}), (path, seen)
+        for target in (40, 5):
+            await player.command("B", "", "", "seek", {"position": target}, None, None)
+            assert await lab.level("B") > 100, (path, target)
+            at = player.progress("B")["position"]
+            assert target < at < target + 3, (path, target, at)
+    await player.command("B", "", "", "pause", {}, None, None)
+    await player.command("B", "", "", "seek", {"position": 30}, None, None)
+    assert await lab.level("B") == 0
+    assert abs(player.progress("B")["position"] - 30) < 0.1
+    await player.command("B", "", "", "seek", {"position": 500}, None, None)
+    await player.command("B", "", "", "resume", {}, None, None)
+    assert await lab.level("B") > 100 and not lab.ended("B")
+    assert 30 < player.progress("B")["position"] < 33
+    await player.command("B", "", "", "seek", {"position": 58}, None, None)
+    await lab.until(lambda: lab.ended("B"))
+    assert lab.ended("B")[-1]["error_code"] is None
+    assert await lab.level("A", 0.2) == 0
     await finish()
-    print("ok position and duration")
+    print("ok position, duration and seeking")
 
     await lab.play(player, "B", base + "/cut")
     await lab.until(lambda: lab.ended("B"))

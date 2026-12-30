@@ -42,7 +42,7 @@ sh tools/build-linux.sh
 
 ## Home Assistant 연결
 
-[HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration)로 통합을 설치하고 HA를 다시 시작합니다. HA 2026.7.0 이상이 필요합니다. 자세한 방법은 [통합 설치 안내](https://github.com/eigger/hass-bluadio#installation)에 있습니다. HA 내부 URL을 설정하고 설정 → 기기 및 서비스에서 Bluadio를 추가합니다. 호스트 주소, 로컬 터미널에 표시된 SHA-256 지문과 등록 코드를 입력합니다. 사용할 스피커만 승인합니다.
+[HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=eigger&repository=hass-bluadio&category=integration)로 통합을 설치하고 HA를 다시 시작합니다. HA 2026.8.0 이상이 필요합니다. 자세한 방법은 [통합 설치 안내](https://github.com/eigger/hass-bluadio#installation)에 있습니다. HA 내부 URL을 설정하고 설정 → 기기 및 서비스에서 Bluadio를 추가합니다. 호스트 주소, 로컬 터미널에 표시된 SHA-256 지문과 등록 코드를 입력합니다. 사용할 스피커만 승인합니다.
 
 코드는 10분 후 만료됩니다. `~/.local/bin/bluadio enroll`로 재발급합니다. 지문이 바뀌면 등록을 멈추고 호스트에서 직접 확인합니다. 기존 접근 권한을 폐기하려면 `~/.local/bin/bluadio revoke`를 실행하고 다시 등록합니다.
 
