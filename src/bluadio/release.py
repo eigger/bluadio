@@ -133,7 +133,13 @@ def parse(body: bytes) -> Offer:
 
 
 async def get(
-    http: ClientSession, feed: str, name: str, limit: int, write: Callable
+    http: ClientSession,
+    feed: str,
+    name: str,
+    limit: int,
+    write: Callable,
+    *,
+    on_progress: Callable[[int], None] | None = None,
 ) -> None:
     """Redirects may leave the feed only over HTTPS. Content is checked later."""
     url = URL(feed + name)
@@ -152,6 +158,8 @@ async def get(
                 received += len(chunk)
                 require(received <= limit, "download_failed")
                 await asyncio.to_thread(write, chunk)
+                if on_progress:
+                    on_progress(received)
             return
     raise Fault("download_failed")
 
@@ -176,7 +184,13 @@ async def latest(source: Trust) -> Offer:
     return parse(bytes(body))
 
 
-async def download(source: Trust, asset: dict, path: Path) -> None:
+async def download(
+    source: Trust,
+    asset: dict,
+    path: Path,
+    *,
+    on_progress: Callable[[int], None] | None = None,
+) -> None:
     checksum = hashlib.sha256()
     size = 0
     try:
@@ -189,7 +203,14 @@ async def download(source: Trust, asset: dict, path: Path) -> None:
                 out.write(chunk)
 
             async with session() as http:
-                await get(http, source.feed, asset["name"], asset["size"], write)
+                await get(
+                    http,
+                    source.feed,
+                    asset["name"],
+                    asset["size"],
+                    write,
+                    on_progress=on_progress,
+                )
     except OSError as exc:
         # aiohttp connection errors are OSErrors too, but never ENOSPC.
         full = exc.errno in (errno.ENOSPC, errno.EDQUOT)

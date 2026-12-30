@@ -34,6 +34,7 @@ class Maintenance:
         self.task: asyncio.Task | None = None
         self.job: dict | None = None
         self.status = ""
+        self.progress: int | None = None
         self.next_check = proxy.runtime.clock() + random.uniform(5, 30)
         self.next_launch = proxy.runtime.clock() + 120
         updater.interrupted()
@@ -76,6 +77,12 @@ class Maintenance:
             elif offer.asset:
                 latest = offer.version
         shown = job and self.updater.recent(job, SHOWN)
+        status = job["status"] if job and shown else "idle"
+        progress = (
+            self.progress
+            if self.progress is not None
+            else (95 if status == "installing" else 0)
+        )
         return {
             "installed_version": self.updater.version,
             "deployment": "standalone",
@@ -83,7 +90,8 @@ class Maintenance:
             "supported_api_majors": list(offer.apis) if offer else [1],
             "release_url": offer.url if offer else None,
             "request_id": job["request_id"] if job else None,
-            "status": job["status"] if job and shown else "idle",
+            "status": status,
+            "progress": progress if status in ("pending", "installing") else None,
             "error_code": job["error_code"] if job else None,
             "checked_at": self.checked_at,
             "check_error": self.check_error,
@@ -173,12 +181,35 @@ class Maintenance:
         proxy.maintenance = True
         self.job = job
         self.status = "pending"
+        self.progress = 0
+        last_emitted = 0
         self.next_launch = proxy.runtime.clock() + 120
         for adapter in proxy.scans.available():
             proxy.scans.pause(adapter)
         self.emit("update.updated", self.public())
+
+        def report(percent: int) -> None:
+            nonlocal last_emitted
+            value = max(0, min(100, percent))
+            if self.progress is not None and value <= self.progress:
+                return
+            self.progress = value
+            try:
+                latest = self.latest()
+                status = latest["status"] if latest else self.status
+                status_changed = status != self.status
+                self.status = status
+                if value - last_emitted >= 5 or value >= 95 or status_changed:
+                    last_emitted = value
+                    self.emit("update.updated", self.public())
+            except (OSError, RuntimeError):
+                # Progress telemetry must never abort a download or committed switch.
+                return
+
         self.task = asyncio.create_task(
-            self.updater.install(job, offer) if offer else self.updater.rollback(job)
+            self.updater.install(job, offer, report)
+            if offer
+            else self.updater.rollback(job, report)
         )
 
     async def poll(self) -> None:
@@ -211,6 +242,7 @@ class Maintenance:
                     pass
             return
         self.proxy.maintenance = False
+        self.progress = None
         if job:
             try:
                 self.record(job)
