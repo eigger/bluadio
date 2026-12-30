@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 · 2026-12-30 · API v1
+
+- Add per-speaker `keep_connected` option (default `false` in the service API for backwards compatibility). When enabled, pairing, natural playback end, `stop`, and `DELETE /v1/leases/{lease_id}` stop MPV and release the lease while keeping Bluetooth connected. Explicit `disconnect=true`, `cmd="disconnect"`, `cmd="switch_to"`, disabling `keep_connected` while idle, and cancelled pairings still disconnect.
+- On single-connection adapters where `connect()` fails with `disconnected`, disconnect idle connected peer speakers on the same adapter within the remaining connect deadline and retry once.
+- Remove periodic background auto-scanning from `Scans.tick()`. Keep `PUT /v1/discovery` for API v1 compatibility (validating the boolean and always storing/returning `{"enabled": false}`), and report `"discovery_enabled": false`.
+
 ## 0.6.1 · 2026-12-30 · API v1
 
 - Verify A2DP connection before saving a pairing and include already-paired speakers in manual scans (labeled `paired: true`).
