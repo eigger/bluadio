@@ -185,8 +185,9 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 #### 고정 설치 주소
 
 - 대상은 c0b7789 위의 변경분이다. 루트 install.sh와 tests/test_find_release.py를 추가하고 안내 주소에서 버전을 뺐다. 정식판이 있으면 정식판을, 없으면 가장 최근 베타를 사용한다. Claude 구현.
-- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 228 passed, Ruff, mypy src, ShellCheck 통과. 릴리스 선택 시험의 GitHub 응답은 대역이다.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 231 passed, Ruff, mypy src, ShellCheck 통과. 릴리스 선택 시험의 GitHub 응답은 대역이다.
 - 실제 GitHub에서는 공개 릴리스가 없다는 안내와 임시 파일 정리를 확인했다. 정식판 다운로드 경로는 저장소와 파일 이름만 바꿔 eigger/chirp 릴리스로 확인했다. 실제 베타를 찾아 설치하는 과정은 공개 후에 확인한다.
+- 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 2ac9383을 읽기 전용으로 검토했다. 설치 파일이 빠진 정식판이 있으면 서명 없는 베타로 넘어가던 문제와 안내 문구를 고치고 시험을 추가했다. 정식판을 처음 낼 때는 install.sh를 반드시 첨부한다.
 
 ## S7. README와 지원 체계
 

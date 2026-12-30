@@ -28,7 +28,7 @@ Add `--keep-data` to retain device identity and discovery settings. For installa
 
 The address stays the same for every version. It uses the newest stable release, or the newest beta while there is no stable one. To install a specific version, use the address of `install.sh` under that release.
 
-The beta is unsigned. Its installer contains the checksum of its own version and refuses any other file. That does not prove who made the release, so trust rests on the GitHub address. To read the script first, open the address in a browser.
+The beta is unsigned. Its installer contains the checksum of its own version and refuses any other file. That does not prove who made the release, so trust rests on the GitHub address. To read the code first, open the address in a browser. It runs the `install.sh` attached to the release.
 
 To build from a trusted checkout instead, install uv and binutils, prepare the packages the script names and run from the project root:
 

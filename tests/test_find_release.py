@@ -54,7 +54,8 @@ class Web:
         body = [
             {
                 "tag_name": tag,
-                "body": f'"browser_download_url": "{SITE}/download/v9.9.9b9/install.sh"',
+                "prerelease": tag != "v1.0.0",
+                "body": f'"prerelease": false, "browser_download_url": "{SITE}/download/v9.9.9b9/install.sh"',
                 "assets": [
                     {"browser_download_url": f"{SITE}/download/{tag}/{name}"}
                     for name in names
@@ -144,6 +145,26 @@ def test_interrupted_download_is_not_run(web):
     result = web.run()
     assert result.returncode == 1 and "bluadio uninstall" in result.stderr
     assert web.lines("ran") == [] and web.lines("seen") == [LATEST]
+
+
+def test_incomplete_stable_release_does_not_fall_back_to_a_beta(web):
+    web.listing(("v1.0.0", "SHA256SUMS"), ("v0.1.0b1", "install.sh"))
+    web.installer(f"{SITE}/download/v0.1.0b1/install.sh", "beta")
+    result = web.run()
+    assert result.returncode == 1 and "has no installer yet" in result.stderr
+    assert web.lines("ran") == []
+
+
+def test_empty_reply_is_an_error(web):
+    web.path(LATEST).write_text("")
+    result = web.run()
+    assert result.returncode == 1 and "empty reply" in result.stderr
+
+
+def test_full_disk_is_not_blamed_on_the_network(web):
+    Path(f"{web.path(LATEST)}.exit").write_text("23")
+    result = web.run()
+    assert "Free some space" in result.stderr and "connection" not in result.stderr
 
 
 def test_listed_installer_missing(web):
