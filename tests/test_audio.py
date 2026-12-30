@@ -462,6 +462,13 @@ async def test_player_progress(monkeypatch):
     assert len(reports) == 2
     assert (await change("demuxer-cache-state", {"eof": True}))["duration"] == 180
     assert len(reports) == 3
+    for end in (10, 20):
+        await change(
+            "demuxer-cache-state", {"seekable-ranges": [{"start": 0, "end": end}]}
+        )
+        assert len(reports) == 4
+    await change("demuxer-cache-state", {})
+    assert len(reports) == 5
     events.cancel()
     playback.finish()
     assert player.progress("s") == {}
@@ -482,7 +489,8 @@ async def test_seek_stays_in_the_received_part(monkeypatch):
     assert player.progress("s")["seekable"] == [40, 90]
     # MPV would report success and stay where it is.
     for position in (39, 91):
-        await send("seek", position=position)
+        with pytest.raises(Fault, match="seek_range"):
+            await send("seek", position=position)
     assert not playback.writer.write.called
 
     def answer(error):
@@ -501,7 +509,11 @@ async def test_seek_stays_in_the_received_part(monkeypatch):
     task = asyncio.create_task(send("seek", position=70))
     await asyncio.sleep(0)
     answer("error running command")
-    await task
+    with pytest.raises(Fault, match="seek_failed"):
+        await task
+    playback.call = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(Fault, match="seek_failed"):
+        await send("seek", position=70)
     assert player.progress("s")["position"] == 60 and not playback.ended
     await player.stop("s")
 
@@ -514,3 +526,21 @@ async def test_invalid_seek(lab, position):  # noqa: F811
     with pytest.raises(Fault, match="invalid_argument"):
         x.p.command(grant["speaker_id"], body)
     assert x.p.book.get(grant["lease_id"])["status"] == "active"
+
+
+@pytest.mark.parametrize("code", ["seek_failed", "seek_range"])
+async def test_seek_failure_preserves_lease(lab, code):  # noqa: F811
+    x = await lab()
+    grant, _, _ = await playing(x)
+    lid, sid = grant["lease_id"], grant["speaker_id"]
+    x.radio.command = AsyncMock(side_effect=Fault(code))
+    body = dict(command(grant, 2, "seek"), args={"position": 5})
+    x.p.command(sid, body)
+    await x.p.work[lid]
+    result = x.p.book.request(body["request_id"])
+    assert result["status"] == "failed" and result["error_code"] == code
+    assert x.p.book.get(lid)["status"] == "active"
+    assert x.p.speaker(sid)["playback"] == "playing"
+    assert x.p.speaker(sid)["command_seq"] == 2
+    x.p.command(sid, body)
+    x.radio.command.assert_awaited_once()

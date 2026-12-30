@@ -48,6 +48,8 @@ Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one.
 
 Service updates can be installed from the update entity in Home Assistant. Stop playback first.
 
+In Home Assistant, you can seek within the part of a track held by the proxy. A refused seek leaves playback running. For long tracks, each MPV process can cache up to 32 MiB ahead and 32 MiB behind the playhead, in addition to its own memory use.
+
 ## Check a speaker without Home Assistant
 
 Put the speaker in pairing mode and run these on the device. Use the name or the five characters shown before it.

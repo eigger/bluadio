@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Report failed seeks without releasing the playback lease. Notify clients when seeking becomes available or unavailable.
+
 ## 0.4.0 · 2026-12-30 · API v1
 
 - Add the `seek` command, so Home Assistant can move within a track. This needs integration 0.2.0. Any position works once the whole file has been received, usually within seconds. Of a very long file only the part around the current position is kept. A position outside it is refused and playback continues.

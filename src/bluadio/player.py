@@ -4,7 +4,6 @@ import asyncio
 import json
 import socket
 from collections.abc import Callable
-from contextlib import suppress
 from uuid import uuid4
 
 from .graph import Graph, Sink
@@ -114,6 +113,7 @@ class Playback:
         self.lengths = 0
         self.complete = False
         self.announced = False
+        self.reported_seekable = False
         self.seekable: list[float] | None = None
         self.found = asyncio.Event()
         self.linked = asyncio.Event()
@@ -160,19 +160,18 @@ class Playback:
         }
 
     async def seek(self, position: float) -> None:
-        """Move within the received part. MPV ignores other positions silently.
-
-        A refused seek must not end the playback, so nothing is raised.
-        """
+        """Only acknowledge a move after MPV restarts the current track."""
         start, end = self.seekable or (0, -1)
-        if not start <= position <= end:
-            return
+        require(start <= position <= end, "seek_range")
         self.restarted.clear()
-        with suppress(Fault, TimeoutError):
+        try:
             await self.call("seek", position, "absolute+exact")
             async with asyncio.timeout(3):
                 await self.restarted.wait()
-            self.values["time-pos"] = position
+        except (Fault, TimeoutError) as exc:
+            raise Fault("seek_failed") from exc
+        require(not self.ended, "seek_failed")
+        self.values["time-pos"] = position
 
     def inspect(self) -> None:
         """Called for every graph change, before any later change is read."""
@@ -265,10 +264,15 @@ class Playback:
 
     def publish(self) -> None:
         current = self.snapshot()
-        changed = current != self.sent or self.known != self.announced
+        changed = (
+            current != self.sent
+            or self.known != self.announced
+            or bool(self.seekable) != self.reported_seekable
+        )
         if self.ready.done() and not self.closed and changed:
             self.sent = current
             self.announced = self.known
+            self.reported_seekable = bool(self.seekable)
             self.report(current)
 
     async def feed(self) -> None:
@@ -318,6 +322,7 @@ class Playback:
         if not self.ready.done():
             self.sent = self.snapshot()
             self.announced = self.known
+            self.reported_seekable = bool(self.seekable)
             self.ready.set_result(self.sent)
 
     async def play(self) -> None:

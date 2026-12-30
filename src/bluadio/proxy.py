@@ -743,6 +743,12 @@ class Proxy:
                 if isinstance(exc, TimeoutError)
                 else "playback_failed"
             )
+            if cmd == "seek" and code in ("seek_range", "seek_failed") and valid():
+                # A rejected move completes this sequence without ending the track.
+                self.speakers[sid].update(current())
+                self.emit("speaker.updated", self.speaker(sid))
+                self.finish_command(b, sid, code)
+                return
             # The watcher may release an overdue connect before it settles here.
             overdue = self.runtime.clock() >= self.connect_deadline.get(
                 lid, float("inf")

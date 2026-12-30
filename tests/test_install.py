@@ -17,7 +17,7 @@ def setup(tmp_path):
     host.linger.return_value = True
     host.ready.return_value = False
     home = tmp_path / "test home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     return Installer(home, host), source, host
 
 
