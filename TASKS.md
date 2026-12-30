@@ -216,7 +216,8 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 #### 0.1.2 첫 실기기 페어링 실패 수정
 
 - 소유자의 Raspberry Pi에서 통합 0.1.1로 스피커를 승인했으나 두 번 모두 bond_missing으로 실패했다. 후보는 600초 유효하지만 BlueZ는 미등록 기기를 약 30초 뒤 잊는다. 승인할 때 다시 찾도록 고쳤다. Claude 구현.
-- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 283 passed, Ruff, mypy src 통과. 기기가 사라진 뒤 승인하는 경우를 가짜 BlueZ를 둔 실제 D-Bus로 시험했다. 실제 스피커에서는 아직 확인하지 않았다.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 288 passed, Ruff, mypy src 통과. 기기가 사라진 뒤 승인하는 경우를 가짜 BlueZ를 둔 실제 D-Bus로 시험했다. 실제 스피커에서는 아직 확인하지 않았다.
+- 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 ec3d0a8을 읽기 전용으로 검토했다. 재검색 뒤 페어링이 늦으면 결과를 모르는 상태가 되어 재부팅까지 어댑터가 잠기던 문제와 검색 실패를 스피커 문제로 알리던 점을 고쳤다.
 
 ## S7. README와 지원 체계
 

@@ -3,6 +3,7 @@
 ## 0.1.2 · Unreleased · API v1
 
 - Pairing no longer fails with `bond_missing` when you approve a speaker more than about 30 seconds after a search. The service searches for that speaker again for up to 12 seconds. Keep it in pairing mode.
+- Stop a pairing that takes longer than 32 seconds and check that it ended, so the adapter stays usable.
 - Wait up to 5 seconds for a speaker that names its audio service only after pairing.
 - Write the Bluetooth reason for a failed pairing or connection to the journal, without the address.
 

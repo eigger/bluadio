@@ -71,7 +71,7 @@ async def test_failed_pair_does_not_cancel_another_agent():
     radio.call = AsyncMock(side_effect=Fault("pairing_rejected"))
     with pytest.raises(Fault):
         await radio.pair("a", "address", lambda: True)
-    assert [c.args for c in radio.call.await_args_list] == [("/d", DEVICE, "Pair")]
+    radio.call.assert_awaited_once_with("/d", DEVICE, "Pair", limit=40)
     assert not radio.allowed
 
 
@@ -308,3 +308,70 @@ async def test_services_named_after_pairing(monkeypatch, late):
         with pytest.raises(Fault, match="unsupported_profile"):
             await radio.pair("a", "address", lambda: True)
         radio.remove.assert_awaited_once()
+
+
+class Slow(BlueZ):
+    """Pair never ends by itself. The settings choose what ends it."""
+
+    def __init__(self, cancel=False, remove=False, wins=False):
+        super().__init__()
+        self.agent = True
+        self.does = {"CancelPairing": cancel, "RemoveDevice": remove}
+        self.wins = wins
+        self.present = True
+        self.paths = {"a": "/a"}
+        self.calls = []
+        self.reply = asyncio.Event()
+
+    async def device(self, adapter, address):
+        if not self.present:
+            raise Fault("bond_missing")
+        paired = self.reply.is_set() and self.wins
+        return "/d", {"Paired": paired, "UUIDs": [SINK] if paired else []}
+
+    async def call(self, path, interface, member, *args, limit=None):
+        self.calls.append(member)
+        if member == "Pair":
+            await self.reply.wait()
+            if not self.wins:
+                raise Fault("pairing_rejected")
+        elif not self.does[member]:
+            raise Fault("disconnected")
+        elif member == "CancelPairing":
+            self.reply.set()
+        else:
+            self.present = False
+
+
+@pytest.mark.parametrize(
+    "radio, error, calls",
+    [
+        ({"cancel": True}, Fault, ["Pair", "CancelPairing"]),
+        ({"remove": True}, Fault, ["Pair", "CancelPairing", "RemoveDevice"]),
+        ({}, TimeoutError, ["Pair", "CancelPairing", "RemoveDevice"]),
+        ({"cancel": True, "wins": True}, None, ["Pair", "CancelPairing"]),
+    ],
+)
+async def test_slow_pairing_ends_with_a_known_result(monkeypatch, radio, error, calls):
+    monkeypatch.setattr("bluadio.bluez.LIMIT", 0.05)
+    real = asyncio.wait
+    monkeypatch.setattr(
+        "bluadio.bluez.asyncio.wait",
+        lambda tasks, timeout, **k: real(tasks, timeout=min(timeout, 0.05), **k),
+    )
+    radio = Slow(**radio)
+    if error:
+        with pytest.raises(error) as caught:
+            await radio.pair("a", "address", lambda: True)
+        assert error is TimeoutError or caught.value.code == "timeout"
+    else:
+        assert await radio.pair("a", "address", lambda: True)
+    assert radio.calls == calls and radio.allowed == {}
+
+
+async def test_failed_search_is_not_reported_as_a_missing_speaker():
+    radio = BlueZ()
+    radio.device = AsyncMock(side_effect=Fault("bond_missing"))
+    radio.scan = AsyncMock(side_effect=Fault("disconnected"))
+    with pytest.raises(Fault, match="adapter_unavailable"):
+        await radio.pair("a", "address", lambda: True)

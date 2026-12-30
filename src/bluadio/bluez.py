@@ -18,6 +18,7 @@ DEVICE = BLUEZ + ".Device1"
 SINK = "0000110b-0000-1000-8000-00805f9b34fb"
 AGENT = "/org/bluadio/agent"
 SEARCH = 12
+LIMIT = 32  # For the search and Pair. Ending them must fit in the 40 s job.
 
 
 def props(values: dict) -> dict:
@@ -302,11 +303,48 @@ class BlueZ:
         finally:
             wait.cancel()
             scan.cancel()
+            ended = scan.done()
             await asyncio.gather(scan, wait, return_exceptions=True)
+        if ended:  # The search itself failed. Do not blame the speaker.
+            raise Fault("adapter_unavailable")
+
+    async def request(self, adapter: str, address: str, path: str, end: float) -> None:
+        """Pair, or stop it at the limit and prove that BlueZ gave up.
+
+        An unknown result would keep the adapter blocked until the next boot.
+        """
+        left = end - asyncio.get_running_loop().time()
+        pair = asyncio.create_task(self.call(path, DEVICE, "Pair", limit=40))
+        try:
+            await asyncio.wait((pair,), timeout=left)
+            if pair.done():
+                await pair
+                return
+            with suppress(Fault, TimeoutError):
+                await self.call(path, DEVICE, "CancelPairing", limit=1)
+            await asyncio.wait((pair,), timeout=1)
+            if pair.done():
+                try:
+                    await pair
+                    return
+                except Fault:
+                    raise Fault("timeout") from None
+            with suppress(Fault):
+                await self.remove(adapter, address)
+            try:
+                await self.device(adapter, address)
+            except Fault as exc:
+                if exc.code == "bond_missing":
+                    raise Fault("timeout") from None
+                raise TimeoutError from exc
+            raise TimeoutError
+        finally:
+            pair.cancel()
+            await asyncio.gather(pair, return_exceptions=True)
 
     async def pair(self, adapter: str, address: str, valid: Callable[[], bool]) -> bool:
         clock = asyncio.get_running_loop().time
-        end = clock() + 38
+        end = clock() + LIMIT
         try:
             path, d = await self.device(adapter, address)
         except Fault as exc:
@@ -333,7 +371,7 @@ class BlueZ:
 
         async def start_pair() -> None:
             require(valid(), "lease_expired", 409)
-            await self.call(path, DEVICE, "Pair", limit=end - clock())
+            await self.request(adapter, address, path, end)
 
         operation = asyncio.create_task(start_pair())
         try:
