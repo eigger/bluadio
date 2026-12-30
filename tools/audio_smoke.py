@@ -320,6 +320,45 @@ async def terminal(lab):
     print("ok terminal test sound and file")
 
 
+async def memory_check(lab, player, url):
+    """Measure aggregate MPV RSS and check each virtual output under load."""
+    for n, name in enumerate("CD", 2):
+        SPEAKERS[name] = f"00:00:00:00:00:0{name}"
+        await lab.sink(name, n)
+    try:
+        for count in (1, 2, 4):
+            names = "ABCD"[:count]
+            for name in names:
+                if name not in player.active:
+                    await lab.play(player, name, url)
+            await lab.until(
+                lambda: all(
+                    (player.progress(n).get("seekable") or [0, 0])[1] > 160
+                    for n in names
+                ),
+                seconds=20,
+            )
+            for name in names:
+                await player.command(
+                    name, "", "", "seek", {"position": 145}, None, None
+                )
+            await asyncio.sleep(2)
+            levels = await asyncio.gather(*(lab.level(n) for n in names))
+            assert min(levels) > 100 and not any(lab.ended(n) for n in names)
+            rss = 0
+            for name in names:
+                pid = player.active[name].process.pid
+                status = Path(f"/proc/{pid}/status").read_text()
+                rss += int(re.search(r"VmRSS:\s+(\d+)", status)[1])
+            print(
+                f"{count} virtual outputs, total MPV RSS {rss / 1024:.1f} MiB",
+                flush=True,
+            )
+    finally:
+        for name in tuple(player.active):
+            await player.stop(name)
+
+
 async def scenarios(lab):
     media = {
         "/blip": tone(0.01),
@@ -368,6 +407,30 @@ async def scenarios(lab):
         return web.Response(body=body, content_type="audio/mpeg")
 
     app = web.Application()
+    if "--memory" in sys.argv:
+        file = lab.home / "memory.wav"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-ac",
+                "2",
+                "-t",
+                "400",
+                str(file),
+            ],
+            check=True,
+        )
+
+        async def large(request):
+            return web.FileResponse(file)
+
+        app.router.add_get("/memory", large)
     app.router.add_get("/{x}", serve)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -376,6 +439,10 @@ async def scenarios(lab):
     port = runner.addresses[0][1]
     base = f"http://127.0.0.1:{port}"
     player = Player(lambda a: ADAPTER, lambda: [base])
+
+    if "--memory" in sys.argv:
+        await memory_check(lab, player, base + "/memory")
+        return
 
     async def finish():
         for s in tuple(player.active):
@@ -465,7 +532,9 @@ async def scenarios(lab):
     await player.command("B", "", "", "seek", {"position": 30}, None, None)
     assert await lab.level("B") == 0
     assert abs(player.progress("B")["position"] - 30) < 0.1
-    await player.command("B", "", "", "seek", {"position": 500}, None, None)
+    await refuses(
+        "seek_range", player.command("B", "", "", "seek", {"position": 500}, None, None)
+    )
     await player.command("B", "", "", "resume", {}, None, None)
     assert await lab.level("B") > 100 and not lab.ended("B")
     assert 30 < player.progress("B")["position"] < 33
@@ -592,5 +661,5 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--orphan"]:
         asyncio.run(orphan(None, sys.argv[2]))
     else:
-        path = Path(sys.argv[1] if len(sys.argv) > 1 else "/").resolve()
-        asyncio.run(asyncio.wait_for(main(path), 60))
+        path = Path(next((a for a in sys.argv[1:] if a != "--memory"), "/")).resolve()
+        asyncio.run(asyncio.wait_for(main(path), 120))

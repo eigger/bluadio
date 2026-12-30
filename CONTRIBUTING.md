@@ -16,6 +16,8 @@ Repeat with Python 3.12. See [CI](.github/workflows/ci.yml) for the minimum depe
 
 On Debian trixie install pipewire, pipewire-bin, wireplumber, mpv and ffmpeg. In Docker use `--init` so orphaned children are reaped. Run `uv run --locked python tools/audio_smoke.py`. The script starts a private D-Bus and PipeWire session. It measures virtual outputs and simulates Bluetooth devices.
 
+Run `uv run --locked python tools/audio_smoke.py --memory` separately on the target host to sample total MPV RSS with 1, 2 and 4 virtual speakers. It generates a 400-second stereo WAV, seeks each player to 145 seconds and checks a short output sample from every sink. Allow space for the 77 MB WAV and memory for four players. RSS counts shared pages more than once. This is a snapshot, not a peak or continuous dropout measurement.
+
 ## ARM64 rehearsal
 
 On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass the candidate tag check. Never distribute these files.
