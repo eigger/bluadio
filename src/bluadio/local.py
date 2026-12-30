@@ -464,9 +464,14 @@ class Local:
             raise Fault("sink_missing")
         ended: asyncio.Future = asyncio.get_running_loop().create_future()
 
+        last: dict = {}
+
         def report(changes: dict) -> None:
             if not changes.get("ended"):
-                say(event="playback", **changes)
+                # Home Assistant also wants to know when a duration is confirmed.
+                if changes != last:
+                    say(event="playback", **changes)
+                last.update(changes)
             elif not ended.done():
                 ended.set_result(changes["error_code"])
 

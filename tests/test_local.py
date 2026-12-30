@@ -58,6 +58,9 @@ class Audio:
         self.report = report
         return {"playback": "playing"} if cmd == "play_url" else {}
 
+    def progress(self, sid):
+        return {}
+
     async def stop(self, sid):
         self.stopped.append(sid)
 

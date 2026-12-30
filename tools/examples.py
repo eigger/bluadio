@@ -59,6 +59,8 @@ sp = dict(
     lease_id=None,
     generation=None,
     command_seq=None,
+    position=None,
+    duration=None,
 )
 base = {"bridge_id": bridge, "api_major": 1}
 state = dict(

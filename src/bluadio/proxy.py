@@ -188,7 +188,15 @@ class Proxy:
         route = lookup(self.db, "SELECT body FROM routes WHERE sid=?", uuid(sid))
         if not route:
             raise Fault("not_found", 404)
-        return dict(route, **self.speakers.get(sid, {}))
+        state = {
+            **route,
+            **self.speakers.get(sid, {}),
+            "position": None,
+            "duration": None,
+        }
+        if self.runtime.audio and state["playback"] != "idle":
+            state.update(self.runtime.audio.progress(sid))
+        return state
 
     def acquire(self, b: dict, controller: str) -> dict:
         # A repeated request still gets its recorded result from the ledger.

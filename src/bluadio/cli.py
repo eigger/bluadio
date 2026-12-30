@@ -46,6 +46,11 @@ async def local_request(socket: Path, action: str) -> None:
                 print("Fingerprint", setup["fingerprint"], sep="  ")
                 print("One-time code", setup["code"], sep="  ")
                 print("Valid for 10 minutes. Run bluadio enroll to replace this code.")
+                if action == "enroll":
+                    print(
+                        "To let Home Assistant install updates too, use a code from "
+                        "bluadio enroll --allow-update."
+                    )
             else:
                 print(line.decode().strip())
         finally:

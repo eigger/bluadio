@@ -12,7 +12,15 @@ from .ledger import Fault, require
 from .media import fetch
 
 FORMATS = "mp3,wav,w64,aiff,ogg,flac,aac,mov,mp4,m4a,matroska,webm"
-OBSERVED = ("pause", "core-idle", "paused-for-cache", "volume", "mute")
+OBSERVED = (
+    "pause",
+    "core-idle",
+    "paused-for-cache",
+    "volume",
+    "mute",
+    "time-pos",
+    "duration",
+)
 Report = Callable[[dict], None]
 EXIT = 5.0
 START = 20.0  # A first start from an SD card can take several seconds.
@@ -41,7 +49,8 @@ def arguments(fd: int, sink: str, volume: float, muted: bool) -> list[str]:
         "--demuxer=lavf",
         f"--demuxer-lavf-o=format_whitelist=[{FORMATS}]",
         "--cache=yes",
-        "--demuxer-max-bytes=8MiB",
+        # Most tracks fit, so their duration is soon known. See Playback.known.
+        "--demuxer-max-bytes=32MiB",
         "--demuxer-max-back-bytes=0",
         "--ao=pipewire",
         f"--audio-device=pipewire/{sink}",
@@ -99,6 +108,9 @@ class Playback:
             "mute": args["muted"],
         }
         self.sent: dict = {}
+        self.lengths = 0
+        self.complete = False
+        self.announced = False
         self.found = asyncio.Event()
         self.linked = asyncio.Event()
         self.unlinked = asyncio.Event()
@@ -119,6 +131,26 @@ class Playback:
             else "playing",
             "volume": round(v["volume"] / 100, 4),
             "muted": v["mute"],
+        }
+
+    @property
+    def known(self) -> bool:
+        """MP3, WAV and others are only as long as what MPV has read so far.
+
+        That length keeps changing. A stated one is set once.
+        """
+        return self.complete or self.lengths == 1
+
+    def progress(self) -> dict:
+        """Seconds. The position moves without reports, so read it when needed."""
+        if self.ended:
+            return {}
+        position, duration = (self.values.get(k) for k in ("time-pos", "duration"))
+        return {
+            "position": None if position is None else round(max(position, 0), 3),
+            "duration": round(duration, 3)
+            if self.known and duration and duration > 0
+            else None,
         }
 
     def inspect(self) -> None:
@@ -175,8 +207,14 @@ class Playback:
             if event == "file-loaded":
                 self.loaded.set()
             elif event == "property-change" and message.get("data") is not None:
-                self.values[message["name"]] = message["data"]
-                if message["name"] == "core-idle" and not message["data"]:
+                name, data = message["name"], message["data"]
+                if name == "demuxer-cache-state":
+                    self.complete = self.complete or bool(data.get("eof"))
+                else:
+                    self.values[name] = data
+                if name == "duration":
+                    self.lengths += 1
+                if name == "core-idle" and not data:
                     self.moving.set()
                 self.publish()
             elif event == "end-file":
@@ -190,8 +228,10 @@ class Playback:
 
     def publish(self) -> None:
         current = self.snapshot()
-        if self.ready.done() and not self.closed and current != self.sent:
+        changed = current != self.sent or self.known != self.announced
+        if self.ready.done() and not self.closed and changed:
             self.sent = current
+            self.announced = self.known
             self.report(current)
 
     async def feed(self) -> None:
@@ -212,6 +252,7 @@ class Playback:
         else:
             await fetch(self.args["url"], self.origins, write)
         pipe.close()
+        await self.call("observe_property", 2, "demuxer-cache-state", limit=START)
 
     async def conduct(self) -> None:
         for name in OBSERVED:
@@ -240,6 +281,7 @@ class Playback:
     def start(self) -> None:
         if not self.ready.done():
             self.sent = self.snapshot()
+            self.announced = self.known
             self.ready.set_result(self.sent)
 
     async def play(self) -> None:
@@ -406,6 +448,10 @@ class Player:
         if playback:
             await playback.call("set_property", "mute", args["muted"])
         return {"muted": args["muted"]}
+
+    def progress(self, speaker_id: str) -> dict:
+        playback = self.active.get(speaker_id)
+        return playback.progress() if playback else {}
 
     async def stop(self, speaker_id: str) -> None:
         """Returns only after the process has gone. Otherwise the lease stays."""
