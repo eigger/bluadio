@@ -37,7 +37,7 @@ class Proxy:
         self.runtime = runtime
         self.db = runtime.store.db
         self.radio = runtime.bluetooth
-        self.emit = emit
+        self.publish = emit
         self.book = Ledger(self.db, runtime.clock, runtime.store.identity())
         self.scans = Scans(self.radio, runtime.clock, runtime.store.session, emit)
         self.work: dict[str, asyncio.Task] = {}
@@ -59,6 +59,18 @@ class Proxy:
         self.wakes: dict[str, int] = {}
         self.local: set[str] = set()  # Adapters used from the terminal.
         self.disconnecting: set[str] = set()
+        self.told: dict[str, str] = {}  # Each speaker's connection last announced.
+        self.missed = 0  # Refreshes in a row that BlueZ did not answer.
+
+    def emit(self, kind: str, data: dict) -> None:
+        if kind in ("speaker.added", "speaker.updated") and "connection" in data:
+            self.told[data["speaker_id"]] = data["connection"]
+        self.publish(kind, data)
+
+    def linked(self, adapter: str, address: str) -> bool | None:
+        """The cached answer outlives one missed refresh, but not a lasting outage."""
+        linked = self.radio.linked(adapter, address)
+        return False if linked and self.missed >= 3 else linked
 
     @contextmanager
     def pending(self, lid: str) -> Iterator[None]:
@@ -94,8 +106,10 @@ class Proxy:
         try:
             async with asyncio.timeout(6):
                 adapters = {v["adapter_id"]: v for v in await self.radio.adapters()}
+            self.missed = 0
         except Exception:
             adapters = {}
+            self.missed += 1
         old = self.scans.adapters
         self.scans.adapters = adapters
         self.ready = True
@@ -104,6 +118,24 @@ class Proxy:
                 self.emit(
                     "adapter.updated", adapters.get(a) or dict(old[a], available=False)
                 )
+        try:
+            self.notice_links()
+        except Exception as err:  # Reporting must not end the adapter checks.
+            print(f"Connection report failed: {type(err).__name__}", flush=True)
+
+    def notice_links(self) -> None:
+        """Announce idle speakers that connected or disconnected by themselves."""
+        live = {x["speaker_id"] for x in self.book.live()}
+        rows = self.db.execute("SELECT sid, body, address FROM routes").fetchall()
+        self.told = {sid: self.told[sid] for sid, *_ in rows if sid in self.told}
+        for sid, body, address in rows:
+            route = json.loads(body)
+            if sid in live or self.linked(route["adapter_id"], address) is None:
+                continue
+            speaker = self.speaker(sid)
+            known = {**route, **self.speakers.get(sid, {})}["connection"]
+            if speaker["connection"] != self.told.get(sid, known):
+                self.emit("speaker.updated", speaker)
 
     async def monitor(self) -> None:
         while True:
@@ -210,6 +242,16 @@ class Proxy:
             "duration": None,
             "seekable": None,
         }
+        if "connection" not in self.speakers.get(sid, {}) or not any(
+            x["speaker_id"] == sid for x in self.book.live()
+        ):
+            # Only reported. Playback decides from what it connected itself.
+            (address,) = self.db.execute(
+                "SELECT address FROM routes WHERE sid=?", (sid,)
+            ).fetchone()
+            linked = self.linked(route["adapter_id"], address)
+            if linked is not None:
+                state["connection"] = "connected" if linked else "disconnected"
         if self.runtime.audio and state["playback"] != "idle":
             state.update(self.runtime.audio.progress(sid))
         return state
@@ -804,7 +846,7 @@ class Proxy:
                 raise Fault("sink_missing")
             if cmd in ("connect", "play_url") and (
                 self.speaker(sid).get("lease_id") != lid
-                or self.speaker(sid)["connection"] != "connected"
+                or self.speakers.get(sid, {}).get("connection") != "connected"
             ):
                 self.speakers.get(sid, {}).pop("connection", None)
                 deadline = self.runtime.clock() + 20

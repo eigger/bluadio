@@ -422,6 +422,19 @@ async def test_bonded_filters_random_and_missing_addresses():
     assert len(bonded) == 1
     assert bonded[0][1:] == ("02:00:00:00:00:02", "Living Room", True)
 
+    # The signal cache answers without asking BlueZ again.
+    adapter = bonded[0][0]
+    assert radio.linked(adapter, "02:00:00:00:00:02") is True
+    assert radio.linked("bt-unplugged", "02:00:00:00:00:02") is False
+    radio.update("/good", {"Connected": False})
+    assert radio.linked(adapter, "02:00:00:00:00:02") is False
+    assert BlueZ().linked(adapter, "02:00:00:00:00:02") is None
+    # The only adapter was unplugged. That is an answer, not a missing one.
+    radio.update("/good", {"Connected": True})
+    radio.objects = AsyncMock(return_value={})
+    assert await radio.adapters() == []
+    assert radio.linked(adapter, "02:00:00:00:00:02") is False
+
 
 async def test_disconnect_falls_back_to_device_disconnect():
     radio = BlueZ()

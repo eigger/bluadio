@@ -1,13 +1,17 @@
 import asyncio
+import hashlib
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
+from dbus_fast import Variant
 
 from bluadio.api import Control
+from bluadio.bluez import ADAPTER, DEVICE, BlueZ
 from bluadio.ledger import Fault
 from bluadio.proxy import Proxy
 from bluadio.runtime import Database, Runtime, Session
@@ -28,6 +32,7 @@ class Fake:
         self.disconnected = []
         self.removed = []
         self.bonds = []
+        self.link = None
         self.confirm = True
         self.new = True
         self.plays = []
@@ -51,6 +56,9 @@ class Fake:
 
     async def bonded(self):
         return list(self.bonds)
+
+    def linked(self, a, address):
+        return self.link
 
     async def scan(self, a, observe):
         self.started.append(a)
@@ -1038,6 +1046,144 @@ async def test_disabling_keep_connected_disconnects_idle_speaker(lab):
     assert updated["keep_connected"] is False
     assert updated["connection"] == "disconnected"
     assert x.radio.disconnected == [("onboard", "12:34:56:78:90:AB")]
+
+
+async def kept(x):
+    """Register a speaker that stays connected. Returns its speaker and route IDs."""
+    grant = lease(x)
+    c = await candidate(x)
+    x.p.acquire(grant, x.controller)
+    b = {k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")}
+    b.update(
+        request_id=uid(),
+        scan_id=c["scan_id"],
+        candidate_id=c["candidate_id"],
+        name_revision=1,
+        display_name="방",
+        keep_connected=True,
+    )
+    x.radio.link = True
+    job = x.p.pair(b, None)["job_id"]
+    await x.p.work[grant["lease_id"]]
+    await x.p.wait_release(grant["lease_id"])
+    await x.p.refresh()
+    x.events.clear()
+    return grant["speaker_id"], x.p.job(job)["route_id"]
+
+
+def heard(x):
+    return [d["connection"] for k, d in x.events if k == "speaker.updated"]
+
+
+async def test_idle_connection_follows_bluetooth(lab):
+    x = await lab()
+    sid, route = await kept(x)
+    connections = len(x.radio.connections)
+    # Switched off, then on again: one event each, and no command to the speaker.
+    for link, state in ((False, "disconnected"), (True, "connected")):
+        x.events.clear()
+        x.radio.link = link
+        await x.p.refresh()
+        await x.p.refresh()
+        assert heard(x) == [state]
+        assert x.p.speaker(sid)["connection"] == state
+    assert len(x.radio.connections) == connections and not x.radio.disconnected
+
+    # Once playback connected it, the service's own record decides.
+    play = lease(x, 2, speaker_id=sid, purpose="playback", route_id=route)
+    x.p.acquire(play, x.controller)
+    x.p.command(sid, command(play))
+    await x.p.work[play["lease_id"]]
+    x.radio.link = False
+    x.events.clear()
+    await x.p.refresh()
+    assert x.p.speaker(sid)["connection"] == "connected" and not heard(x)
+
+
+async def test_lease_start_keeps_the_reported_connection(lab):
+    """After a service restart the speaker may still be connected."""
+    x = await lab()
+    sid, route = await kept(x)
+    x.p.speakers.clear()
+    play = lease(x, 2, speaker_id=sid, purpose="playback", route_id=route)
+    x.p.acquire(play, x.controller)
+    assert x.p.speaker(sid)["connection"] == "connected"
+    before = len(x.radio.connections)
+    x.p.command(sid, command(play))
+    await x.p.work[play["lease_id"]]
+    assert len(x.radio.connections) == before + 1  # It still connects itself.
+
+
+async def test_drop_during_a_lease_is_announced_afterwards(lab):
+    x = await lab()
+    sid, route = await kept(x)
+    play = lease(x, 2, speaker_id=sid, purpose="playback", route_id=route)
+    x.p.acquire(play, x.controller)
+    x.radio.link = False
+    await x.p.refresh()
+    x.p.release(x.p.book.get(play["lease_id"]))
+    await x.p.wait_release(play["lease_id"])
+    await x.p.refresh()
+    assert heard(x)[-1] == x.p.speaker(sid)["connection"] == "disconnected"
+    # An edit during a short drop is the last event. The return must follow it.
+    await x.p.edit(sid, route, {"name_revision": 2, "display_name": "거실"})
+    x.radio.link = True
+    x.events.clear()
+    await x.p.refresh()
+    assert heard(x) == ["connected"]
+
+
+async def test_lasting_bluetooth_outage_ends_the_connection(lab, monkeypatch, capsys):
+    x = await lab()
+    sid, _ = await kept(x)
+
+    async def down():
+        raise OSError
+
+    monkeypatch.setattr(x.radio, "adapters", down)
+    await x.p.refresh()
+    await x.p.refresh()
+    assert x.p.speaker(sid)["connection"] == "connected" and not heard(x)
+    await x.p.refresh()
+    assert heard(x) == ["disconnected"]
+
+    def broken():
+        raise RuntimeError
+
+    monkeypatch.setattr(x.p, "notice_links", broken)
+    await x.p.refresh()  # monitor() must survive it.
+    assert "Connection report failed: RuntimeError" in capsys.readouterr().out
+
+
+async def test_unplugged_adapter_disconnects_its_idle_speaker(lab):
+    """The real BlueZ cache together with the refresh."""
+    x = await lab()
+    sid, _ = await kept(x)
+    radio = BlueZ()
+    host, address = "02:00:00:00:00:01", "12:34:56:78:90:AB"
+    aid = "bt-" + hashlib.sha256(host.encode()).hexdigest()[:24]
+    with x.p.db:
+        body = json.loads(x.p.db.execute("SELECT body FROM routes").fetchone()[0])
+        body["adapter_id"] = aid
+        x.p.db.execute("UPDATE routes SET body=?", (json.dumps(body),))
+    device = {"Address": address, "Adapter": "/a", "Connected": True}
+    present = {
+        "/a": {ADAPTER: {"Address": Variant("s", host)}},
+        "/d": {
+            DEVICE: {
+                k: Variant("b" if v is True else "s", v) for k, v in device.items()
+            }
+        },
+    }
+    radio.open = AsyncMock()
+    radio.objects = AsyncMock(return_value=present)
+    x.p.radio = radio
+    await x.p.refresh()
+    assert x.p.speaker(sid)["connection"] == "connected" and not heard(x)
+    radio.objects.return_value = {}
+    await x.p.refresh()
+    await x.p.refresh()
+    assert heard(x) == ["disconnected"]
 
 
 async def test_single_connection_adapter_fallback_disconnects_idle_peer(lab):

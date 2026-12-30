@@ -363,3 +363,10 @@ M1–M5 검증 기록
 - [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus-daemon`, `openssl`, `curl`)에서 `ruff check .`, `ruff format --check .`, `mypy src`, `pip check`, `pytest -q` **353개 통과**. `shellcheck install.sh tools/*.sh` 통과.
 - [x] 별도 검토자의 독립 리뷰 1차 차단 지적 4건(재연결 실패/취소/어댑터 불가 시 `connection` 정리, `Proxy.edit()` 어댑터 점유 보호, `disconnect` 쿼리 선검증 및 `disconnecting` 해제 누수 제거, 유휴 피어 해제 시간 제한·삭제 경합 방어)을 모두 반영했고 재검토에서 `APPROVE`를 받았다.
 - [ ] 실기기에서 유휴 시 절전되는 스피커의 연결 유지, 다른 스피커로 전환 시 단일 연결 어댑터 폴백, `keep_connected` 해제 시 즉시 연결 해제를 확인한다.
+
+## 유휴 스피커의 실제 연결 상태 보고
+
+- [x] `keep_connected`로 연결을 유지하던 스피커의 전원을 꺼도 `connection`이 `connected`로 남던 문제를 고쳤다. 서비스가 임대 중 직접 연결한 결과가 없으면 `BlueZ.linked()`의 신호 캐시로 보고하고, 임대가 없을 때 바뀌면 `speaker.updated`를 발행한다. 연결·해제·재생 판단에 쓰는 내부 기록과 API v1 형식은 바꾸지 않았다.
+- [x] Linux Docker(`python:3.14-slim-trixie`, 비루트)에서 `pytest -q` **358개 통과**(네 묶음 병렬), `ruff check`/`format`, `mypy src` 통과.
+- [x] 별도 검토자의 독립 리뷰 1차 차단 지적(하나뿐인 어댑터를 뽑으면 `connected`가 남음)과 비차단 4건을 반영했고 재검토에서 `APPROVE`를 받았다. 유지하던 스피커를 끈 뒤 임대를 시작하면 연결을 시도하기 전까지 잠시 `connected`로 보고할 수 있는 점은 비차단 메모로 유지한다.
+- [ ] 실기기에서 대기 중 스피커 전원을 끄고 켤 때 상태가 바뀌는지 확인한다.
