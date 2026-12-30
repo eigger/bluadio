@@ -210,7 +210,7 @@ bluadio status는 버전·주소·연결 상태, bluadio enroll은 지문과 새
 |---|---|
 | .github/workflows/ci.yml | PR, 실제 기본 브랜치 push, 수동, 주간 실행. Ruff 검사·포맷, mypy, pytest, 지원 Python 하한과 최신 지원 조합, 최소 의존성, pip check와 wheel 설치 시험 |
 | .github/workflows/audio.yml | PR·기본 브랜치·수동. 격리된 D-Bus, PipeWire와 가짜 출력에서 B05·B06 검증. 전용 장치 작업은 신뢰한 커밋만 수동 실행하며 공개 PR 코드를 직접 실행하지 않는다. |
-| .github/workflows/release.yml | 승인된 후보 SHA로 수동 실행. 태그와 패키지 버전 검증, 지원 아키텍처별 번들 생성·설치 시험, 보호된 서명 작업과 draft 첨부를 분리한다. 공개는 후보 검수 후 별도 단계다. |
+| .github/workflows/release.yml | 승인된 후보 SHA로 수동 실행. 태그와 패키지 버전 검증, 지원 아키텍처별 번들 생성·설치 시험, 보호된 서명 작업과 draft 첨부를 분리한다. 서명 작업은 main에서만, 소유자가 승인한 뒤 실행한다. 공개는 후보 검수 후 별도 단계다. |
 | .github/dependabot.yml | GitHub Actions와 Python 의존성을 주 단위로 확인한다. 런타임 변경은 실제 설치와 오디오 회귀 검사를 거친다. |
 | .github/workflows/dependabot-auto-merge.yml | main 대상 Dependabot PR의 patch·minor 갱신만 필수 검사 통과 후 스쿼시 병합을 예약한다. PR 코드를 내려받거나 실행하지 않는다. |
 
@@ -220,9 +220,15 @@ bluadio status는 버전·주소·연결 상태, bluadio enroll은 지문과 새
 
 release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 크기·SHA-256을 기록한다. 설치기는 사전 신뢰된 공개키로 서명과 자산 해시를 검증한 후에만 압축을 푼다. 첫 설치기의 출처와 서명 검증 경로, 키 교체와 폐기 절차를 별도로 문서화한다. 같은 다운로드 위치의 체크섬만으로 출처를 신뢰하지 않는다. 서명 키는 빌드 job과 번들에 포함하지 않는다.
 
+- 키는 소유자가 자기 컴퓨터에서 tools/new-key.sh로 한 번 만든다. 개인키는 ~/.config/bluadio-release/signing.key와 GitHub의 release 환경 비밀(RELEASE_KEY)에만 둔다. 소유자는 별도 오프라인 사본을 보관한다. 공개키와 업데이트 주소는 tools/trust.json으로 커밋한다.
+- release 환경은 main만 허용하고 실행마다 소유자 승인을 받는다. 서명 작업은 tools/sign_release.py로 파일 목록, 태그, 체크섬과 install.sh가 커밋의 원본과 같은지 확인한 뒤 서명한다. 외부 패키지를 설치하거나 빌드한 프로그램을 실행하지 않는다. draft 작업은 키 없이 공개키로 다시 확인한다. 서명은 소유자가 이 커밋의 빌드 결과를 승인했다는 뜻이다. 빌드 환경이 침해돼 프로그램 자체가 바뀐 경우는 서명 작업에서 알아낼 수 없다. GitHub 기본값에서는 관리자가 환경 승인을 건너뛸 수 있으므로 release 환경 설정에서 Allow administrators to bypass를 끈다.
+- 정식 빌드에만 trust.json을 넣는다. 업데이트 주소는 releases/latest/download이고, 첨부하는 install.sh는 자기 버전의 주소를 쓴다.
+- release.json의 glibc는 빌드한 시스템의 버전으로 적는다. 그보다 오래된 시스템은 설치와 업데이트를 거절한다.
+- 키가 유출되면 release 환경의 비밀을 지우고 새 서명을 멈춘다. 새 키를 추가한 버전을 기존 키로 배포하면 공격자도 같은 일을 할 수 있으므로, 새 키로 만든 설치 스크립트를 공지하고 재설치를 안내한다. 키를 잃어버린 경우도 재설치가 필요하다.
+
 사용자에게 안내하는 주소는 main의 install.sh 하나로 고정한다. 이 스크립트는 releases/latest의 정식판, 없으면 가장 최근 베타를 찾아 그 릴리스의 install.sh를 실행하는 일만 한다. main 변경이 새 설치에 바로 적용되므로 검증과 설치 규칙을 넣지 않는다.
 
-릴리스에 첨부하는 install.sh는 tools/install.sh를 원본으로 하고 tools/installer.py가 trust.json의 배포 주소와 공개키를 넣는다. 서명 없는 베타에는 공개키 대신 그 버전의 파일 하나에 대한 크기와 SHA-256을 넣는다. tools/package.py가 베타일 때만 만들며 정식 버전에는 허용하지 않는다. prerelease는 releases/latest로 열리지 않아 GitHub API 목록에서 찾는다. 스크립트는 jq 없이 읽으므로 release.json은 json.dumps가 만드는 형태로 쓰고 문자열에 이스케이프나 중괄호를 넣지 않는다. 값을 넣지 않은 원본은 공개 릴리스가 없다고 알리고 끝난다. 스크립트는 서명 또는 고정 해시를 확인하고 번들의 install이나 uninstall을 호출하는 역할만 한다. 설치 규칙은 번들에 둔다. 질문은 /dev/tty에서 읽는다. 전체를 받기 전에는 아무 명령도 실행하지 않는다. sudo와 apt는 실행하지 않고 필요한 명령만 표시한다. 첫 설치의 신뢰는 GitHub HTTPS로 받은 스크립트에서 시작하고, 이후 업데이트는 번들에 든 키로 확인한다.
+릴리스에 첨부하는 install.sh는 tools/install.sh를 원본으로 하고 tools/installer.py가 그 버전의 배포 주소와 trust.json의 공개키를 넣는다. 서명 없는 베타에는 공개키 대신 그 버전의 파일 하나에 대한 크기와 SHA-256을 넣는다. 이 방식은 베타에만 허용한다. prerelease는 releases/latest로 열리지 않아 GitHub API 목록에서 찾는다. 스크립트는 jq 없이 읽으므로 release.json은 json.dumps가 만드는 형태로 쓰고 문자열에 이스케이프나 중괄호를 넣지 않는다. 값을 넣지 않은 원본은 공개 릴리스가 없다고 알리고 끝난다. 스크립트는 서명 또는 고정 해시를 확인하고 번들의 install이나 uninstall을 호출하는 역할만 한다. 설치 규칙은 번들에 둔다. 질문은 /dev/tty에서 읽는다. 전체를 받기 전에는 아무 명령도 실행하지 않는다. sudo와 apt는 실행하지 않고 필요한 명령만 표시한다. 첫 설치의 신뢰는 GitHub HTTPS로 받은 스크립트에서 시작하고, 이후 업데이트는 번들에 든 키로 확인한다.
 
 ### README와 운영 자료
 

@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.1.0b1 · Unreleased · API v1
+## 0.1.0 · Unreleased · API v1
+
+- First signed release. The installer checks the signature before it unpacks anything.
+- Update and roll back with `bluadio update` and `bluadio rollback`, or from Home Assistant after enrolling with `--allow-update`.
+- Requires glibc 2.39, as in Debian 13, Raspberry Pi OS 13 or Ubuntu 24.04. Debian 12 is refused before anything changes.
+
+A beta cannot update itself. Stop playback, run `~/.local/bin/bluadio uninstall --keep-data`, install 0.1.0 and reauthenticate the proxy in Home Assistant. Not yet tested on real hardware.
+
+## 0.1.0b1 · 2026-12-30 · API v1
 
 - Register one or more Linux proxies with Home Assistant over HTTPS and WebSocket. Revoke access locally.
 - Approve a speaker before pairing and choose its route. Playback stops when the selected output disappears.
@@ -11,4 +19,4 @@
 - License the source under MIT.
 - Pack the ARM64 program with third-party license texts. This beta is unsigned, cannot update itself and has not been tested on real hardware.
 
-There is no previous public release to migrate. Preserve the existing data and state directories when testing reinstalls. Re-enroll after uninstall, including with `--keep-data`.
+Preserve the existing data and state directories when testing reinstalls. Re-enroll after uninstall, including with `--keep-data`.

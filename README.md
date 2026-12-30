@@ -6,11 +6,11 @@ Play Home Assistant media on a Bluetooth speaker through a Linux host.
 
 Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Bluetooth speaker
 
-**Beta, not yet tested on real hardware.** Tests cover Debian 13 ARM64 containers and virtual speakers. On Debian 12 only service start and enrollment codes were checked. Raspberry Pi boot, physical Bluetooth output and simultaneous adapters still need testing.
+**Not yet tested on real hardware.** Tests cover Debian 13 ARM64 containers and virtual speakers. On Debian 12 only service start and enrollment codes were checked. Raspberry Pi boot, physical Bluetooth output and simultaneous adapters still need testing.
 
 ## First run
 
-**The commands below work once the beta appears under [Releases](https://github.com/eigger/bluadio/releases). Until then they report that there is no public release and change nothing.** Use a 64-bit ARM Debian-based Linux host. Sign in over SSH as the audio user, not root, and paste one line:
+Use a 64-bit ARM host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. On Debian 12 (bookworm) the installer stops without changes. Sign in over SSH as the audio user, not root, and paste one line:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
@@ -28,7 +28,7 @@ Add `--keep-data` to retain device identity and discovery settings. For installa
 
 The address stays the same for every version. It uses the newest stable release, or the newest beta while there is no stable one. To install a specific version, use the address of `install.sh` under that release.
 
-The beta is unsigned. Its installer contains the checksum of its own version and refuses any other file. That does not prove who made the release, so trust rests on the GitHub address. To read the code first, open the address in a browser. It runs the `install.sh` attached to the release.
+Stable releases are signed. Their installer carries the project’s public key and refuses files signed with any other. A beta is unsigned, so its installer accepts only the one file whose checksum it contains. Either way, trust in the script itself rests on the GitHub address. To read the code first, open the address in a browser. It runs the `install.sh` attached to the release.
 
 To build from a trusted checkout instead, install uv and binutils, prepare the packages the script names and run from the project root:
 
@@ -50,7 +50,8 @@ Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one.
 
 - Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures inspect `journalctl --user -u bluadio.service` locally. Retry an interrupted install with the same binary.
 - If playback stops, check speaker power, the selected route and PipeWire before retrying. The default output is never a fallback.
-- The beta cannot update itself. To change versions: Stop playback in HA with the `media_player.media_stop` action and wait until the speaker is idle. Run `~/.local/bin/bluadio uninstall --keep-data` and install the new file. In HA open Bluadio → Configure → Reauthenticate or remove proxy, choose the proxy without selecting removal, then enter the new fingerprint and code on the reauthentication card in Devices & services. Do not add the integration again. Once signed releases are available, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
+- To update a stable release, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
+- A beta or development build cannot update itself. To change versions: Stop playback in HA with the `media_player.media_stop` action and wait until the speaker is idle. Run `~/.local/bin/bluadio uninstall --keep-data` and install the new file. In HA open Bluadio → Configure → Reauthenticate or remove proxy, choose the proxy without selecting removal, then enter the new fingerprint and code on the reauthentication card in Devices & services. Do not add the integration again.
 - Remove the HA entry, then paste the removal line above or run `~/.local/bin/bluadio uninstall`. Add `--keep-data` to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
 
 [Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md) · [MIT License](LICENSE)

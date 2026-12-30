@@ -189,6 +189,16 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 - 실제 GitHub에서는 공개 릴리스가 없다는 안내와 임시 파일 정리를 확인했다. 정식판 다운로드 경로는 저장소와 파일 이름만 바꿔 eigger/chirp 릴리스로 확인했다. 실제 베타를 찾아 설치하는 과정은 공개 후에 확인한다.
 - 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 2ac9383을 읽기 전용으로 검토했다. 설치 파일이 빠진 정식판이 있으면 서명 없는 베타로 넘어가던 문제와 안내 문구를 고치고 시험을 추가했다. 정식판을 처음 낼 때는 install.sh를 반드시 첨부한다.
 
+#### 서명 배포 준비
+
+- 대상은 5de1fc5 위의 변경분이다. tools/new-key.sh, tools/sign_release.py, tests/test_signing.py를 추가하고 package.py, installer.py, release.yml을 고쳐 정식 태그의 서명과 draft를 지원한다. 버전은 0.1.0이다. Claude 구현.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 254 passed, Ruff, mypy src, ShellCheck, actionlint 1.7.12 통과. 임시 키로 0.1.0과 0.1.1을 빌드하고 package_smoke.py, package.py, sign_release.py의 서명과 확인을 실행했다. GitHub CLI는 대역이다.
+- systemd를 켠 같은 컨테이너에서 github.com을 로컬 HTTPS 서버로 바꾸고 고정 주소 한 줄로 변조된 파일 거절, 0.1.0 설치, 0.1.1 자동 업데이트, 0.1.0 되돌리기, 제거를 확인했다. bluetooth.service는 대역이다.
+- 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 87ded24를 읽기 전용으로 검토했다. 다른 컴퓨터에서 실행하면 GitHub의 기존 키를 덮어쓰던 문제와 release.json의 일부 값만 확인하고 서명하던 문제를 고치고 시험을 추가했다.
+- 0.1.0b1은 5de1fc5에서 2026-12-30 공개했고 실제 GitHub 주소로 설치, 재설치, 제거를 확인했다. 공개 직후 약 1분은 API 목록에 나오지 않았다.
+- 배포 환경의 libstdc++가 glibc 2.38을 요구한다. release.json에는 빌드 시스템의 2.39를 적어 Debian 12를 거절한다.
+- 소유자가 실기기 시험 전에 정식판을 내기로 결정했다. S8의 B01~B08 실기기 근거는 없으며 릴리스 노트와 README에 적는다. 소유자가 실제 키를 만들었다. release 환경은 main만 허용하고 소유자 승인을 요구하며 관리자 우회가 꺼진 것을 확인했다. 서명 작업은 아직 실행하지 않았다.
+
 ## S7. README와 지원 체계
 
 - [ ] README.md와 README.ko.md를 작성하고 양쪽 첫 설치·HA 연결·복구·삭제 명령을 새 사용자 세션에서 복사 실행한다. 실제 원격, 배지, 상대 프로젝트 링크와 명령 결과를 확인한다.
