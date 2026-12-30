@@ -346,3 +346,12 @@ M1–M5 검증 기록
 - [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus`, `openssl`, `curl`)에서 `uv sync --locked`, `ruff check/format`, `mypy src`, `uv pip check`, `pytest -q` **344개 통과**.
 - [x] 별도 검토자의 독립 리뷰에서 차단 결함 없이 `APPROVE`를 받았다(`AlreadyConnected` 로그 가시성, `self.owner` 빈 값 방어, 비-`ConnectProfile` 테스트 보강은 비차단 메모로 유지).
 - [ ] 실기기에서 자동 재연결되는 스피커(`B0:AA`)의 재생 시작 및 서비스 재시작 후 복구를 확인한다.
+
+## 업데이트 진행률(`progress`) 보고
+
+- [x] `release.get()`·`download()`에 `on_progress` 콜백을 추가하고, `Updater.install()`(준비 5% → 다운로드 5..70% → 압축 해제 80% → 실행 검증 90% → 전환 준비 95%)·`rollback()`(10% → 95%)에서 진행률을 보고하도록 했다.
+- [x] `Maintenance.public()`에 `progress` 필드를 추가했다(`pending`/`installing` 동안 0..95%, 유휴·종료 상태는 `null`). `update.updated` 이벤트는 5% 이상 변화, 95% 도달, 또는 상태 변경 시 발행한다. `tests/fixtures/v1.json`도 함께 갱신했다.
+- [x] `tests/test_update.py`에서 `progress` 단조 증가·종료 시 `None`·`v1.json` 계약 일치를 검증하고 `test_every_status_is_announced`를 상태 전이(`groupby`) + 진행률 단언으로 갱신했다.
+- [x] Linux Docker(`python:3.14-slim`, 비루트, `dbus`, `openssl`, `curl`)에서 `uv sync --locked`, `ruff check/format`, `mypy src`, `uv pip check`, `pytest -q` **344개 통과**.
+- [ ] PR CI 및 별도 검토자의 독립 리뷰 결과를 확인한다.
+- [ ] 실기기에서 HA 업데이트 엔티티의 진행률 표시를 확인한다.

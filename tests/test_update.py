@@ -612,6 +612,7 @@ async def test_service_update(tmp_path, keys):
         await m.check()
         assert m.public()["latest_version"] == "2.0.0"
         assert m.public()["status"] == "idle"
+        assert m.public()["progress"] is None
         with pytest.raises(Fault, match="version_mismatch"):
             m.request(dict(body, version="3.0.0"))
         # A speaker in use wins, and is not interrupted.
@@ -634,6 +635,12 @@ async def test_service_update(tmp_path, keys):
         await s.settled()
         assert len(feed.requests) == count + 1
         assert s.api.state()["maintenance"] and m.public()["status"] == "installing"
+        assert m.public()["progress"] == 95
+        events = [data for kind, data in s.events if kind == "update.updated"]
+        progress = [e["progress"] for e in events if e["progress"] is not None]
+        assert progress[0] == 0 and progress[-1] == 95
+        assert progress == sorted(progress) and len(set(progress)) >= 4
+        assert events[-1]["status"] == "installing"
     s.db.db.close()
     # The switch, then the next start of the service.
     lab.updater.apply()
@@ -642,6 +649,7 @@ async def test_service_update(tmp_path, keys):
     assert not s.api.state()["maintenance"]
     assert s.api.proxy.book.request(RID)["status"] == "succeeded"
     assert s.api.updates.public()["status"] == "succeeded"
+    assert s.api.updates.public()["progress"] is None
     # The same request never installs again.
     assert s.api.updates.request(body) == {"request_id": RID}
     assert s.api.updates.task is None
@@ -847,7 +855,7 @@ async def test_disk_filled_during_download(tmp_path, keys, monkeypatch, room):
     async with Feed(keys[0][0]) as feed:
         lab, s = await prepared_service(tmp_path, feed, keys)
 
-        async def download(source, asset, path):
+        async def download(source, asset, path, *, on_progress=None):
             path.write_bytes(b"part")
             raise Fault("insufficient_space")
 
@@ -974,6 +982,8 @@ def test_no_backup_after_undoing(lab):
 
 
 async def test_every_status_is_announced(tmp_path, keys):
+    from itertools import groupby
+
     async with Feed(keys[0][0]) as feed:
         lab, s = await prepared_service(tmp_path, feed, keys)
         s.api.updates.request({"version": "2.0.0", "request_id": RID})
@@ -981,12 +991,17 @@ async def test_every_status_is_announced(tmp_path, keys):
         await s.api.updates.poll()
         lab.updater.apply()
         await s.api.updates.poll()
-        assert [e[1]["status"] for e in s.events] == [
+        statuses = [e[1]["status"] for e in s.events]
+        assert [k for k, _ in groupby(statuses)] == [
             "idle",  # The release check.
             "pending",
             "installing",
             "succeeded",
         ]
+        progress = [e[1]["progress"] for e in s.events if e[1]["progress"] is not None]
+        assert progress == sorted(progress) and progress[0] == 0 and progress[-1] == 95
+        assert s.events[0][1]["progress"] is None
+        assert s.events[-1][1]["progress"] is None
         s.db.db.close()
 
 

@@ -252,9 +252,19 @@ class Updater:
         except BlockingIOError:
             raise Fault("busy") from None
 
-    async def install(self, job: dict, offer: Offer) -> None:
+    async def install(
+        self,
+        job: dict,
+        offer: Offer,
+        progress: Callable[[int], None] | None = None,
+    ) -> None:
         """Any failure here leaves the running version untouched."""
         app = self.app
+
+        def report(value: int) -> None:
+            if progress:
+                progress(value)
+
         try:
             asset = offer.asset
             if not asset or not self.source:
@@ -264,17 +274,36 @@ class Updater:
             free = shutil.disk_usage(app.root).free
             need = asset["size"] + asset["unpacked"] + 2 * app.exe.stat().st_size
             require(free >= need + MARGIN, "insufficient_space")
-            await release.download(self.source, asset, app.archive)
+            report(5)
+            total = asset["size"]
+
+            def downloaded(received: int) -> None:
+                if total > 0:
+                    report(5 + int(65 * min(received, total) / total))
+
+            await release.download(
+                self.source, asset, app.archive, on_progress=downloaded
+            )
+            report(70)
             await asyncio.to_thread(release.unpack, app.archive, asset, app.next)
             app.archive.unlink()
+            report(80)
             await asyncio.to_thread(self.trial, offer.version)
+            report(90)
             await asyncio.to_thread(self.stage, job)
+            report(95)
         except Exception as exc:
             await asyncio.to_thread(self.abandon, job, exc)
 
-    async def rollback(self, job: dict) -> None:
+    async def rollback(
+        self, job: dict, progress: Callable[[int], None] | None = None
+    ) -> None:
         try:
+            if progress:
+                progress(10)
             await asyncio.to_thread(self.stage, job)
+            if progress:
+                progress(95)
         except Exception as exc:
             await asyncio.to_thread(self.abandon, job, exc)
 
