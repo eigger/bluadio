@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 · Unreleased · API v1
+## 0.1.1 · 2026-12-30 · API v1
 
 - The one-line installer offers to install missing system packages with sudo. It changes nothing unless you agree, and still only prints the command without a terminal.
 - Accept folders such as `~/.config` that only your own private group may write to, as on Raspberry Pi OS. If other accounts can write to them, offer to fix it.
