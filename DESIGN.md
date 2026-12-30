@@ -212,6 +212,7 @@ bluadio status는 버전·주소·연결 상태, bluadio enroll은 지문과 새
 | .github/workflows/audio.yml | PR·기본 브랜치·수동. 격리된 D-Bus, PipeWire와 가짜 출력에서 B05·B06 검증. 전용 장치 작업은 신뢰한 커밋만 수동 실행하며 공개 PR 코드를 직접 실행하지 않는다. |
 | .github/workflows/release.yml | 승인된 후보 SHA로 수동 실행. 태그와 패키지 버전 검증, 지원 아키텍처별 번들 생성·설치 시험, 보호된 서명 작업과 draft 첨부를 분리한다. 공개는 후보 검수 후 별도 단계다. |
 | .github/dependabot.yml | GitHub Actions와 Python 의존성을 주 단위로 확인한다. 런타임 변경은 실제 설치와 오디오 회귀 검사를 거친다. |
+| .github/workflows/dependabot-auto-merge.yml | main 대상 Dependabot PR의 patch·minor 갱신만 필수 검사 통과 후 스쿼시 병합을 예약한다. PR 코드를 내려받거나 실행하지 않는다. |
 
 버전 원본은 pyproject.toml이다. 태그 vX.Y.Z와 프로그램이 보고하는 service_version은 접두어 v를 제외하고 일치한다. 사용자 파일은 install.sh, bluadio-X.Y.Z-linux-arm64.tar.gz, SHA256SUMS, release.json 및 release.json.sig로 구성한다. 배포 대상은 검증된 OS·ABI 조합만 추가한다. 런타임·MPV 및 라이브러리의 재배포 조건, 소스 제공 의무와 고지를 검토해 번들에 반영한다. 허용되지 않는 파일은 배포하지 않는다.
 
