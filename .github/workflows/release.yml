@@ -10,7 +10,7 @@ on:
         description: Beta or stable tag for the version gate (empty for dev smoke)
         type: string
       draft:
-        description: Attach the archive to a draft prerelease. Requires main and a tag
+        description: Attach the archive to a draft prerelease. Requires main and a beta tag
         type: boolean
         default: false
 permissions:
@@ -34,8 +34,10 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          if [ "$DRAFT" = true ] && { [ "$GITHUB_REF" != refs/heads/main ] || [ -z "$TAG" ]; }; then
-            echo 'A draft needs the main branch and a tag.' >&2
+          # Stable versions need a signature, which this workflow cannot make.
+          if [ "$DRAFT" = true ] && { [ "$GITHUB_REF" != refs/heads/main ] ||
+              ! printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+b[0-9]+'; }; then
+            echo 'A draft needs the main branch and a beta tag such as v0.1.0b1.' >&2
             exit 1
           fi
       - name: Build and exercise the archive with a disposable key
@@ -83,5 +85,12 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           (cd out && sha256sum -c SHA256SUMS)
+          # An existing tag would override --target, and a rerun would add a second draft.
+          git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" >tags
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' >releases
+          if grep -Eq "refs/tags/$TAG\$" tags || grep -Fxq "$TAG" releases; then
+            echo "$TAG already exists. Delete an incomplete draft or choose a new version." >&2
+            exit 1
+          fi
           gh release create "$TAG" out/* --draft --prerelease --target "$GITHUB_SHA" \
             --title "$TAG" --notes-file .github/release-notes.md

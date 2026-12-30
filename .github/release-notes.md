@@ -10,5 +10,5 @@
 
 ## Known limits · 제한
 
-- This build is unsigned and cannot update itself. `SHA256SUMS` detects a damaged download. It does not prove who made the file. To move to another version, run `~/.local/bin/bluadio uninstall --keep-data`, install the new file and enroll again in Home Assistant.
-- 서명하지 않은 빌드이며 자동 업데이트를 지원하지 않습니다. `SHA256SUMS`는 다운로드 손상만 확인하며 배포자를 증명하지 않습니다. 다른 버전으로 바꾸려면 `~/.local/bin/bluadio uninstall --keep-data`를 실행하고 새 파일을 설치한 뒤 Home Assistant에 다시 등록하세요.
+- This build is unsigned and cannot update itself. `SHA256SUMS` detects a damaged download. It does not prove who made the file. To move to another version, follow the steps under [Recovery and removal](https://github.com/eigger/bluadio#recovery-and-removal). Stop playback first.
+- 서명하지 않은 빌드이며 자동 업데이트를 지원하지 않습니다. `SHA256SUMS`는 다운로드 손상만 확인하며 배포자를 증명하지 않습니다. 다른 버전으로 바꾸려면 먼저 재생을 멈추고 [복구와 제거](https://github.com/eigger/bluadio/blob/main/README.ko.md#복구와-제거)의 절차를 따르세요.

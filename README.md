@@ -6,7 +6,7 @@ Play Home Assistant media on a Bluetooth speaker through a Linux host.
 
 Home Assistant → HTTPS and WebSocket → Bluadio → MPV → PipeWire → Bluetooth speaker
 
-**Beta, not yet tested on real hardware.** Tests cover Debian ARM64 containers and virtual speakers. Raspberry Pi boot, physical Bluetooth output and simultaneous adapters still need testing.
+**Beta, not yet tested on real hardware.** Tests cover Debian 13 ARM64 containers and virtual speakers. On Debian 12 only service start and enrollment codes were checked. Raspberry Pi boot, physical Bluetooth output and simultaneous adapters still need testing.
 
 ## First run
 
@@ -39,7 +39,7 @@ Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one.
 
 - Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures inspect `journalctl --user -u bluadio.service` locally. Retry an interrupted install with the same binary.
 - If playback stops, check speaker power, the selected route and PipeWire before retrying. The default output is never a fallback.
-- The beta cannot update itself. To change versions run `~/.local/bin/bluadio uninstall --keep-data`, install the new file, then enroll again in HA. Once signed releases are available, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
+- The beta cannot update itself. To change versions: Stop playback in HA with the `media_player.media_stop` action and wait until the speaker is idle. Run `~/.local/bin/bluadio uninstall --keep-data` and install the new file. In HA open Bluadio → Configure → Reauthenticate or remove proxy, choose the proxy without selecting removal, then enter the new fingerprint and code on the reauthentication card in Devices & services. Do not add the integration again. Once signed releases are available, stop playback, run `~/.local/bin/bluadio update --check`, then `~/.local/bin/bluadio update`. Use `~/.local/bin/bluadio rollback` for the previous installed version. Preserve data and state directories if recovery fails.
 - Remove the HA entry, then run `~/.local/bin/bluadio uninstall`. Add `--keep-data` to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
 
 [Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md) · [MIT License](LICENSE)
