@@ -67,7 +67,9 @@ class Ledger:
         require(not fingerprint or row[0] == fingerprint, "request_conflict", 409)
         return json.loads(row[1])
 
-    def record(self, rid: str, fp: str, kind: str, lid: str, **extra: object) -> None:
+    def record(
+        self, rid: str, fp: str, kind: str, lid: str | None, **extra: object
+    ) -> None:
         result: dict = {
             "kind": kind,
             "lease_id": lid,

@@ -5,14 +5,13 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
+import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .host import UNIT, Host
-from .runtime import Database
+from .host import UNIT, UPDATE_UNIT, Host
 
 
 def digest(path: Path) -> str:
@@ -22,6 +21,14 @@ def digest(path: Path) -> str:
 
 def exists(path: Path) -> bool:
     return os.path.lexists(path)
+
+
+def sync(folder: Path) -> None:
+    fd = os.open(folder, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def quote(path: Path) -> str:
@@ -59,10 +66,40 @@ WantedBy=default.target
 """
 
 
+def helper_text(program: Path) -> str:
+    return f"""[Unit]
+Description=Bluadio version switch
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart={quote(program)} apply-update
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=900
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
+"""
+
+
+NEW = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+
+
+def part(path: Path) -> Path:
+    """A fixed name, so a copy cut short by a power loss can be found again."""
+    return path.with_name(f".{path.name}.bluadio-part")
+
+
 def publish(path: Path, source: bytes | Path, replace: bool = False) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
-        temp = Path(file.name)
+    temp = part(path)
+    temp.unlink(missing_ok=True)
+    with os.fdopen(os.open(temp, NEW, 0o600), "wb") as file:
         try:
             if isinstance(source, bytes):
                 file.write(source)
@@ -76,6 +113,7 @@ def publish(path: Path, source: bytes | Path, replace: bool = False) -> None:
                 os.replace(temp, path)
             else:
                 os.link(temp, path)
+            sync(path.parent)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -93,6 +131,14 @@ class Installer:
         self.state = home / ".local/state/bluadio"
         self.marker = self.state / ".installation"
         self.links = ((self.link, self.exe), (self.boot, self.unit))
+        # An update prepares and journals here. Nothing else may use these names.
+        self.journal = self.root / "update.json"
+        self.archive = self.root / "bluadio.download"
+        self.next = self.root / "bluadio.next"
+        self.previous = self.root / "bluadio.previous"
+        self.backup = self.state / "state.previous.sqlite"
+        self.helper = self.unit.with_name(UPDATE_UNIT)
+        self.helper_boot = self.boot.with_name(UPDATE_UNIT)
         self.content = unit_text(self.exe, self.state).encode()
 
     @contextmanager
@@ -163,9 +209,10 @@ class Installer:
                 raise RuntimeError(
                     "State directory ownership changed. Restore the original directory before removal."
                 )
-        for path, checksum in ((self.exe, data["binary"]), (self.unit, data["unit"])):
+        programs = (data["binary"], data.get("pending"))
+        for path, accepted in ((self.exe, programs), (self.unit, (data["unit"],))):
             if exists(path) and (
-                path.is_symlink() or not path.is_file() or digest(path) != checksum
+                path.is_symlink() or not path.is_file() or digest(path) not in accepted
             ):
                 raise RuntimeError(
                     f"Preserved modified file {path}. Back it up and restore the installed version first."
@@ -175,6 +222,50 @@ class Installer:
                 raise RuntimeError(
                     f"Preserved conflicting path {link}. Check the installation first."
                 )
+
+        self.verify_helper()
+
+    def verify_helper(self) -> None:
+        texts = [helper_text(p).encode() for p in (self.previous, self.next)]
+        if (
+            exists(self.helper)
+            and (self.helper.is_symlink() or self.helper.read_bytes() not in texts)
+            or exists(self.helper_boot)
+            and (
+                not self.helper_boot.is_symlink()
+                or self.helper_boot.readlink() != self.helper
+            )
+        ):
+            raise RuntimeError(
+                f"Preserved modified file {self.helper}. Remove your changes before retrying."
+            )
+
+    def updating(self) -> bool:
+        return exists(self.helper) or exists(self.helper_boot)
+
+    def discard_update(self) -> None:
+        self.helper_boot.unlink(missing_ok=True)
+        self.helper.unlink(missing_ok=True)
+        for path in (self.archive, self.next, self.previous, self.journal):
+            path.unlink(missing_ok=True)
+        self.discard_parts()
+
+    def discard_parts(self) -> None:
+        """Unfinished copies. Those in the state folder may hold a registration."""
+        for path in (
+            self.exe,
+            self.unit,
+            self.record,
+            self.journal,
+            self.next,
+            self.previous,
+            self.helper,
+        ):
+            part(path).unlink(missing_ok=True)
+        for path in (self.backup, self.state / "state.sqlite"):
+            for temp in (part(path), part(part(path))):
+                temp.unlink(missing_ok=True)
+                temp.with_name(temp.name + "-journal").unlink(missing_ok=True)
 
     def stage(self, owner: str) -> Path:
         return self.state.with_name(".bluadio-" + str(UUID(owner)))
@@ -210,9 +301,13 @@ class Installer:
                 data = self.read()
                 self.verify(data)
                 if data["phase"] == "installed":
+                    if self.updating():
+                        raise RuntimeError(
+                            "Update in progress. Check bluadio status and retry later."
+                        )
                     if digest(source) != data["binary"]:
                         raise RuntimeError(
-                            "Different version installed. Use the signed update workflow."
+                            "Different version installed. Run bluadio update."
                         )
                     if not all(
                         exists(p) for p in (self.unit, self.exe, self.boot, self.link)
@@ -235,9 +330,14 @@ class Installer:
                 retained = exists(self.record)
                 if retained:
                     owner = data["owner"]
-            for path in [self.unit, self.exe, self.boot, self.link] + (
-                [] if retained else [self.state, self.root]
-            ):
+            for path in [
+                self.unit,
+                self.exe,
+                self.boot,
+                self.link,
+                self.helper,
+                self.helper_boot,
+            ] + ([] if retained else [self.state, self.root]):
                 if exists(path):
                     raise RuntimeError(
                         f"Existing path {path} preserved. Check for an earlier installation."
@@ -302,6 +402,7 @@ class Installer:
         for link, _ in self.links:
             link.unlink(missing_ok=True)
         self.unit.unlink(missing_ok=True)
+        self.discard_update()
         self.host.reload()
         self.exe.unlink(missing_ok=True)
         if keep and self.state.exists():
@@ -316,7 +417,12 @@ class Installer:
     def clear_state(self, keep: bool) -> None:
         state = self.state
         dbfile = state / "state.sqlite"
-        for item in (state / "service.lock", state / "server.pem", dbfile):
+        for item in (
+            state / "service.lock",
+            state / "server.pem",
+            dbfile,
+            self.backup,
+        ):
             if exists(item) and (
                 item.is_symlink()
                 or not item.is_file()
@@ -329,17 +435,14 @@ class Installer:
         with (state / "service.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if dbfile.exists():
-                store = Database(dbfile)
-                try:
-                    with store.db:
-                        store.db.execute("PRAGMA secure_delete=ON")
-                        store.db.execute("DELETE FROM session")
-                        store.db.execute("UPDATE identity SET fingerprint=NULL")
-                finally:
-                    store.db.close()
+                self.forget(dbfile, keep)
                 if not keep:
-                    dbfile.unlink()
+                    for suffix in ("", "-journal", "-wal", "-shm"):
+                        dbfile.with_name(dbfile.name + suffix).unlink(missing_ok=True)
             (state / "server.pem").unlink(missing_ok=True)
+            # These may hold the registration made before an update.
+            self.backup.unlink(missing_ok=True)
+            self.discard_parts()
             sock = state / "control.sock"
             if sock.is_socket():
                 sock.unlink()
@@ -350,3 +453,19 @@ class Installer:
                 state.rmdir()
             except OSError:
                 print("Other files preserved in", state)
+
+    @staticmethod
+    def forget(path: Path, keep: bool) -> None:
+        """Works for any schema version, such as after an unfinished update."""
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+                    db.execute("PRAGMA secure_delete=ON")
+                    db.execute("DELETE FROM session")
+                    db.execute("UPDATE identity SET fingerprint=NULL")
+        except sqlite3.Error:
+            if keep:
+                raise
+        finally:
+            db.close()

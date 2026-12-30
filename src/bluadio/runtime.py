@@ -3,11 +3,14 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from .update import Updater
 
 
 @dataclass(frozen=True, repr=False)
@@ -16,6 +19,7 @@ class Session:
     secret: bytes
     token_hash: str
     origins: list[str]
+    updates: bool = False
 
 
 class Store(Protocol):
@@ -60,7 +64,7 @@ class Runtime:
     clock: Callable[[], float]
     bluetooth: Bluetooth | None = None
     audio: Audio | None = None
-    update: Callable[[str], Awaitable[None]] | None = None
+    update: "Updater | None" = None
 
 
 class Database:
@@ -94,7 +98,7 @@ class Database:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 4:
+                if version > 5:
                     raise RuntimeError(
                         "Newer database schema. Restore the matching service version."
                     )
@@ -130,7 +134,11 @@ class Database:
                         self.db.execute(
                             "INSERT INTO radio_pending SELECT id,'' FROM leases JOIN operations ON lid=id WHERE status IN ('active','draining')"
                         )
-                    self.db.execute("PRAGMA user_version=4")
+                if version < 5:
+                    self.db.execute(
+                        "ALTER TABLE session ADD COLUMN updates INTEGER NOT NULL DEFAULT 0"
+                    )
+                    self.db.execute("PRAGMA user_version=5")
         except BaseException:
             self.db.close()
             raise
@@ -142,9 +150,11 @@ class Database:
 
     def session(self) -> Session | None:
         row = self.db.execute(
-            "SELECT controller,secret,token_hash,origins FROM session WHERE id=1"
+            "SELECT controller,secret,token_hash,origins,updates FROM session WHERE id=1"
         ).fetchone()
-        return Session(row[0], row[1], row[2], json.loads(row[3])) if row else None
+        if not row:
+            return None
+        return Session(row[0], row[1], row[2], json.loads(row[3]), bool(row[4]))
 
     def accepts(self, controller: str, secret: bytes) -> bool:
         owner = self.db.execute(
@@ -170,14 +180,15 @@ class Database:
                 ),
             )
             result = self.db.execute(
-                """INSERT INTO session VALUES(1,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, origins=excluded.origins
+                """INSERT INTO session(id,controller,secret,token_hash,origins,updates) VALUES(1,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, origins=excluded.origins, updates=excluded.updates
                 WHERE controller=excluded.controller AND secret=excluded.secret""",
                 (
                     session.controller,
                     session.secret,
                     session.token_hash,
                     json.dumps(session.origins),
+                    session.updates,
                 ),
             )
             if result.rowcount != 1:

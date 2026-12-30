@@ -1,6 +1,6 @@
 # Bluadio Linux 설치 시험
 
-현재 개발 빌드는 HTTPS 등록과 설치 수명 주기를 시험하는 용도다. 공개 배포 전이며 Bluetooth 재생, ARM64 설치와 서명 검증은 아직 준비 중이다. 신뢰하는 소스에서 직접 만든 시험 파일만 사용한다.
+현재 개발 빌드는 HTTPS 등록, 재생, 설치 수명 주기를 시험하는 용도다. 공개 배포 전이며 실제 Bluetooth 스피커와 ARM64에서는 아직 확인하지 않았다. 신뢰하는 소스에서 직접 만든 시험 파일만 사용한다.
 
 ## 설치
 
@@ -20,6 +20,23 @@ Linux에서 uv와 Python 빌드 환경을 준비하고 저장소 루트에서 `s
 ## 확인과 복구
 
 `~/.local/bin/bluadio status`로 실행 상태를 확인한다. 시작되지 않으면 `systemctl --user status bluadio.service`와 `journalctl --user -u bluadio.service`를 로컬에서 확인한다. 설치 중 중단됐다면 같은 실행 파일로 설치를 다시 실행한다. 파일 충돌 시 기존 파일을 백업하고 소유권을 확인한다. 수정된 서비스 파일이나 다른 서비스의 설정을 강제로 덮어쓰지 않는다.
+
+## 업데이트와 되돌리기
+
+공식 배포가 시작되기 전의 개발 빌드에는 배포 주소와 공개키가 없다. 아래 업데이트 명령은 update_unavailable로 끝나며 아무것도 바꾸지 않는다.
+
+```sh
+~/.local/bin/bluadio update --check
+~/.local/bin/bluadio update
+~/.local/bin/bluadio rollback
+```
+
+- 재생을 멈춘 뒤 실행한다. 스피커를 사용 중이면 busy로 거절하고 재생을 끊지 않는다. 진행 중에는 스피커를 사용할 수 없다.
+- 서명과 파일 해시를 확인한 버전만 설치한다. 새 버전이 정상 동작하지 않으면 이전 버전으로 자동 복구한다. 등록, 이름, 인증서는 유지한다.
+- 전원이 끊기면 다음 시작에서 스스로 마무리하거나 되돌린다. 결과는 `~/.local/bin/bluadio status`의 버전으로 확인한다.
+- rollback은 직전 버전으로만 돌아간다. 한 번 되돌린 뒤 다시 실행하면 rollback_unavailable이 나온다.
+- restore_failed가 나오면 `~/.local/share/bluadio`와 `~/.local/state/bluadio`의 파일을 지우지 말고 `journalctl --user -u bluadio-update.service`를 확인한다.
+- HA에서도 업데이트하려면 `~/.local/bin/bluadio enroll --allow-update`로 만든 코드로 등록한다. 옵션 없이 다시 등록하면 이 권한은 사라진다.
 
 ## 제거
 

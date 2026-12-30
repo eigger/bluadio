@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 UNIT = "bluadio.service"
+UPDATE_UNIT = "bluadio-update.service"
 
 
 def environment() -> dict[str, str]:
@@ -133,6 +134,27 @@ class Host:
             raise RuntimeError(
                 "Service is still running. Check systemctl --user status bluadio.service."
             )
+
+    def launch(self) -> None:
+        """Start the switch without waiting. It will stop this service."""
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", UPDATE_UNIT],
+            timeout=30,
+            capture_output=True,
+            env=environment(),
+        )
+        command("systemctl", "--user", "start", "--no-block", UPDATE_UNIT)
+
+    def report(self, state: Path) -> dict:
+        """Ask the running service directly, then check its HTTPS endpoint."""
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(8)
+            sock.connect(str(state / "control.sock"))
+            sock.sendall(b"health\n")
+            with sock.makefile() as reply:
+                data = json.loads(reply.readline(65536))
+        data["probe"] = self.probe(state, data["address"][0][1])
+        return data
 
     def probe(self, state: Path, port: int) -> bool:
         # No credentials are sent. Verify both the private certificate and API challenge.

@@ -35,6 +35,7 @@ class Proxy:
         self.speakers: dict[str, dict] = {}
         self.removing: set[str] = set()
         self.ready = False
+        self.maintenance = False
         self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         self.tasks: dict[str, set[asyncio.Task]] = {}
         self.stopping: dict[str, tuple[dict, str]] = {}
@@ -95,6 +96,8 @@ class Proxy:
             await asyncio.sleep(5)
 
     def busy(self) -> set[str]:
+        if self.maintenance:
+            return set(self.scans.adapters)
         return {x["adapter_id"] for x in self.book.live()} | self.removing
 
     def tick(self, enabled: bool, subscribed: bool) -> None:
@@ -132,6 +135,7 @@ class Proxy:
                 if c["expires"] > self.runtime.clock()
             ],
             "leases": live,
+            "maintenance": self.maintenance,
         }
 
     def speaker(self, sid: str) -> dict:
@@ -141,6 +145,9 @@ class Proxy:
         return dict(route, **self.speakers.get(sid, {}))
 
     def acquire(self, b: dict, controller: str) -> dict:
+        # A repeated request still gets its recorded result from the ledger.
+        if self.maintenance and not self.book.request(b["request_id"]):
+            raise Fault("busy")
         lease = self.book.acquire(b, controller, self.scans.available() - self.removing)
         self.scans.pause(lease["adapter_id"])
         self.announce(lease["lease_id"])
@@ -425,7 +432,8 @@ class Proxy:
         require(s["route_id"] == match, "route_mismatch", 412)
         a = s["adapter_id"]
         require(
-            a not in self.removing
+            not self.maintenance
+            and a not in self.removing
             and not any(x["device_key"] == s["device_key"] for x in self.book.live()),
             "busy",
             409,

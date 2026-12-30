@@ -12,8 +12,10 @@ from aiohttp import web
 from yarl import URL
 
 from .ledger import Fault, require
+from .maintenance import Maintenance
 from .proxy import Proxy
 from .runtime import Database, Runtime, Session
+from .update import failure
 
 
 def origins(values: object) -> list[str]:
@@ -50,6 +52,7 @@ class Control:
         self.code_hash = ""
         self.deadline = 0.0
         self.attempts = 0
+        self.grant = False
         self.session = runtime.store.session()
         self.clients: set[web.WebSocketResponse] = set()
         self.enabled = runtime.store.discovery()
@@ -63,7 +66,19 @@ class Control:
             else None
         )
 
-    def issue(self) -> str:
+        self.updates = None
+        self.updates_error = "update_unavailable"
+        if runtime.update and self.proxy:
+            try:
+                self.updates = Maintenance(runtime.update, self.proxy, self.emit)
+            except (RuntimeError, OSError) as exc:
+                # A damaged journal disables updates, never playback.
+                print(exc, flush=True)
+                self.updates_error = failure(exc)
+
+    def issue(self, updates: bool = False) -> str:
+        """The person at the device decides whether this code grants updates."""
+        self.grant = updates
         code = secrets.token_urlsafe(12)
         self.code_hash = digest(code)
         self.deadline = self.runtime.clock() + 600
@@ -102,14 +117,16 @@ class Control:
             return error(403, "forbidden")
         self.attempts = 0
         token = secrets.token_urlsafe(32)
-        self.persist(Session(controller, secret, digest("Bearer " + token), allowed))
+        self.persist(
+            Session(controller, secret, digest("Bearer " + token), allowed, self.grant)
+        )
         await self.close(r.app)
         return web.json_response(
             {
                 "bridge_id": self.runtime.store.identity(),
                 "api_major": 1,
                 "token": token,
-                "scopes": ["control"],
+                "scopes": ["control", *(["update"] if self.grant else [])],
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -143,7 +160,9 @@ class Control:
             "api_major": 1,
             "service_version": version("bluadio"),
             "deployment": "standalone",
-            "capabilities": [],
+            "capabilities": ["self_update"]
+            if self.updates and self.updates.updater.source
+            else [],
             "epoch": self.epoch,
             "seq": self.seq,
             "adapters": [],
@@ -238,6 +257,8 @@ class Control:
                 asyncio.create_task(self.proxy.monitor()),
                 asyncio.create_task(self.watch()),
             ]
+            if self.updates:
+                self.background.append(asyncio.create_task(self.updates.watch()))
 
     async def watch(self) -> None:
         assert self.proxy
@@ -252,6 +273,8 @@ class Control:
         for task in self.background:
             task.cancel()
         await asyncio.gather(*self.background, return_exceptions=True)
+        if self.updates:
+            await self.updates.close()
         await self.close(app)
         if self.proxy:
             await self.proxy.radio.close()
@@ -287,6 +310,13 @@ class Control:
                 if not result:
                     raise Fault("not_found", 404)
                 return web.json_response(result)
+            if resource == "update":
+                if not self.updates or not self.updates.updater.source:
+                    raise Fault("update_unavailable", 404)
+                if method == "GET":
+                    return web.json_response(self.updates.public())
+                require(self.session.updates, "forbidden", 403)
+                return web.json_response(self.updates.request(b), status=202)
             if resource == "scans":
                 if method == "POST":
                     available = p.scans.available() - p.busy()
@@ -356,6 +386,8 @@ class Control:
         app.router.add_post("/v1/speakers/{id}/commands", self.service)
         app.router.add_delete("/v1/speakers/{id}", self.service)
         app.router.add_patch("/v1/speakers/{id}", self.service)
+        app.router.add_get("/v1/update", self.service, allow_head=False)
+        app.router.add_post("/v1/update", self.service)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
         return app
