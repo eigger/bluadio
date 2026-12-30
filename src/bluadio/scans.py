@@ -20,11 +20,13 @@ def device_key(secret: bytes, address: str) -> str:
 class Scans:
     def __init__(
         self,
+        bridge_id: str,
         radio: Bluetooth,
         clock: Callable[[], float],
         session: Callable[[], Session | None],
         emit: Callable[[str, dict], None],
     ):
+        self.bridge_id = bridge_id
         self.radio = radio
         self.clock = clock
         self.session = session
@@ -37,6 +39,9 @@ class Scans:
     def available(self) -> set[str]:
         return {a for a, v in self.adapters.items() if v["available"]}
 
+    def radios(self) -> set[str]:
+        return {a for a in self.available() if not a.startswith("pw-")}
+
     def public(self, c: dict) -> dict:
         return dict(
             c["data"], expires_in_s=max(0, math.ceil(c["expires"] - self.clock()))
@@ -48,8 +53,15 @@ class Scans:
             return
         if not obs.get("sink") and not obs.get("audio"):
             return
-        address = obs["address"].upper()
-        device = device_key(session.secret, address)
+        wired = a.startswith("pw-")
+        address = a if wired else obs["address"].upper()
+        device = (
+            hmac.digest(
+                session.secret, f"{self.bridge_id}/{a}".encode(), "sha256"
+            ).hex()
+            if wired
+            else device_key(session.secret, address)
+        )
         for sid, s in self.scans.items():
             if (only is not None and sid != only) or a not in s["running"]:
                 continue
@@ -64,6 +76,12 @@ class Scans:
                 "address_suffix": address[-5:],
                 "capability": "a2dp_sink" if obs.get("sink") else "unknown",
             }
+            if wired:
+                data.update(
+                    capability="local_output",
+                    output_type=self.adapters[a]["output_type"],
+                    address_suffix=device[-5:],
+                )
             if obs.get("paired") or previous.get("paired"):
                 data["paired"] = True
             if "rssi" in obs:
@@ -121,7 +139,12 @@ class Scans:
             "failed": False,
         }
         for a in adapters:
-            if a not in self.tasks:
+            if a.startswith("pw-"):
+                self.observe(
+                    a, {"sink": True, "name": self.adapters[a]["name"]}, only=sid
+                )
+                self.scans[sid]["running"].discard(a)
+            elif a not in self.tasks:
                 task = asyncio.create_task(self.run(a))
                 self.tasks[a] = task
                 task.add_done_callback(partial(self.done, a))

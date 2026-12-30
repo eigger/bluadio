@@ -1474,3 +1474,75 @@ async def test_peer_fallback_succeeds_even_if_peer_deleted_mid_disconnect(lab):
     assert attempts == 2
     assert x.radio.disconnected == [("onboard", addr_a)]
     assert x.p.speaker(sid_b)["playback"] == "playing"
+
+
+async def test_local_registration_and_replug(lab):
+    x = await lab()
+    y = await lab()
+    a = "pw-" + "a" * 64
+    output = {
+        "adapter_id": a,
+        "name": "Office",
+        "output_type": "HDMI",
+        "available": True,
+    }
+
+    def discover(p):
+        p.scans.adapters[a] = output
+        scan = p.scans.start({a})
+        return p.scans.result(scan)["candidates"][0]
+
+    p = x.p
+    c = discover(p)
+    assert c["capability"] == "local_output"
+    assert c["device_key"] != discover(y.p)["device_key"]
+    grant = lease(x, adapter_id=a, device_key=c["device_key"])
+    sid = grant["speaker_id"]
+    p.acquire(grant, x.controller)
+    b = {k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")}
+    b.update(
+        request_id=uid(),
+        scan_id=c["scan_id"],
+        candidate_id=c["candidate_id"],
+        name_revision=1,
+    )
+    job = p.pair(b, None)
+    await p.work[grant["lease_id"]]
+    await p.wait_release(grant["lease_id"])
+    route = p.job(job["job_id"])["route_id"]
+    play = lease(
+        x,
+        2,
+        adapter_id=a,
+        device_key=c["device_key"],
+        speaker_id=sid,
+        route_id=route,
+        purpose="playback",
+    )
+    p.acquire(play, x.controller)
+    p.command(sid, command(play))
+    await p.work[play["lease_id"]]
+    assert x.radio.plays == [sid]
+    del p.scans.adapters[a]
+    p.tick(False, False)
+    await p.wait_release(play["lease_id"])
+    assert p.speaker(sid)["connection"] == "disconnected"
+    assert discover(p)["device_key"] == c["device_key"]
+    assert p.speaker(sid)["connection"] == "connected"
+    assert not (
+        x.radio.started or x.radio.pairs or x.radio.connections or x.radio.disconnected
+    )
+
+
+async def test_output_snapshot_failure_and_removal(lab):
+    from dataclasses import replace
+
+    x = await lab()
+    output = {"adapter_id": "pw-example", "available": True, "output_type": "AUX"}
+    probe = AsyncMock(side_effect=[[output], TimeoutError(), []])
+    x.p.runtime = replace(x.p.runtime, outputs=probe)
+    await x.p.refresh()
+    await x.p.refresh()
+    assert "pw-example" in x.p.scans.available()
+    await x.p.refresh()
+    assert "pw-example" not in x.p.scans.available()

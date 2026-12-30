@@ -632,3 +632,39 @@ async def test_mute_interrupts_speech(lab):  # noqa: F811
     assert x.p.book.request(speech["request_id"])["status"] == "cancelled"
     x.p.release(grant)
     await wait_released(x.p, lid)
+
+
+@pytest.mark.parametrize(
+    ("profile", "kind"),
+    [
+        ("usb-test.analog-stereo", "USB DAC"),
+        ("platform.analog-stereo", "AUX"),
+        ("pci.hdmi-stereo", "HDMI"),
+    ],
+)
+def test_hardware_sink_identity(profile, kind):
+    g = Graph()
+    device = node(1, device__api="alsa", device__name="alsa_card.test")
+    device["type"] = DEVICE
+
+    def output(i):
+        return node(
+            i,
+            media__class="Audio/Sink",
+            device__id=1,
+            node__name="alsa_output." + profile,
+            object__serial=i,
+        )
+
+    g.apply([device, output(2), speaker(4, 1)])
+    (key,) = g.outputs()
+    assert g.outputs()[key][0] == kind
+    target = g.sink(key, key)
+    assert target.id == 2
+    g.apply([output(3)])
+    assert not g.sink(key, key)
+    g.apply([{"id": 2, "info": None}])
+    assert not g.present(target)
+    assert g.sink(key, key).id == 3
+    device["info"]["props"]["device.name"] = "other"
+    assert not g.sink(key, key)

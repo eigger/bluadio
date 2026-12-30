@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -39,7 +40,13 @@ class Proxy:
         self.radio = runtime.bluetooth
         self.publish = emit
         self.book = Ledger(self.db, runtime.clock, runtime.store.identity())
-        self.scans = Scans(self.radio, runtime.clock, runtime.store.session, emit)
+        self.scans = Scans(
+            runtime.store.identity(),
+            self.radio,
+            runtime.clock,
+            runtime.store.session,
+            emit,
+        )
         self.work: dict[str, asyncio.Task] = {}
         self.clean: dict[str, asyncio.Task] = {}
         self.speakers: dict[str, dict] = {}
@@ -60,6 +67,7 @@ class Proxy:
         self.local: set[str] = set()  # Adapters used from the terminal.
         self.disconnecting: set[str] = set()
         self.told: dict[str, str] = {}  # Each speaker's connection last announced.
+        self.output_misses = 0
         self.missed = 0  # Refreshes in a row that BlueZ did not answer.
 
     def emit(self, kind: str, data: dict) -> None:
@@ -69,6 +77,8 @@ class Proxy:
 
     def linked(self, adapter: str, address: str) -> bool | None:
         """The cached answer outlives one missed refresh, but not a lasting outage."""
+        if adapter.startswith("pw-"):
+            return adapter == address and adapter in self.scans.available()
         linked = self.radio.linked(adapter, address)
         return False if linked and self.missed >= 3 else linked
 
@@ -110,6 +120,29 @@ class Proxy:
         except Exception:
             adapters = {}
             self.missed += 1
+        if self.runtime.outputs:
+            try:
+                adapters.update(
+                    {v["adapter_id"]: v for v in await self.runtime.outputs()}
+                )
+                self.output_misses = 0
+            except Exception as err:
+                self.output_misses += 1
+                # A failed snapshot is not a removal. Active players still monitor links.
+                if self.output_misses < 3:
+                    adapters.update(
+                        {
+                            a: v
+                            for a, v in self.scans.adapters.items()
+                            if a.startswith("pw-")
+                        }
+                    )
+                if self.output_misses == 1:
+                    print(
+                        f"Cannot list audio outputs ({type(err).__name__}). Check pw-dump as the service user.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         old = self.scans.adapters
         self.scans.adapters = adapters
         self.ready = True
@@ -163,7 +196,7 @@ class Proxy:
     def settle(self) -> None:
         """Leave alone what has been on, and everything once one adapter is usable."""
         known = self.scans.adapters.keys()
-        for a in known if self.scans.available() else known - self.off():
+        for a in known if self.scans.radios() else known - self.off():
             self.wakes[a] = 0
 
     async def rouse(self) -> None:
@@ -173,7 +206,7 @@ class Proxy:
         """
         self.settle()
         due = {a for a in self.off() if self.wakes.setdefault(a, 6)}
-        if due and not self.scans.available() and not self.maintenance:
+        if due and not self.scans.radios() and not self.maintenance:
             for a in due:
                 self.wakes[a] -= 1
             await self.wake(due)
@@ -196,7 +229,7 @@ class Proxy:
             ):
                 if lease["status"] == "active":
                     reason = (
-                        "the Bluetooth adapter became unavailable"
+                        "the audio output became unavailable"
                         if self.book.valid(lid)
                         else "Home Assistant stopped renewing it"
                     )
@@ -358,7 +391,7 @@ class Proxy:
                 and prev.get("error_code") not in CONNECTION_ERRORS
                 and bool(route and route.get("keep_connected"))
             )
-            if not keep:
+            if not keep and not lease["adapter_id"].startswith("pw-"):
                 async with asyncio.timeout(12):
                     if not await self.radio.disconnect(lease["adapter_id"], address):
                         return
@@ -458,11 +491,13 @@ class Proxy:
                 require(valid(), "lease_expired", 409)
                 self.scans.candidate(b, lease)
                 name = self.scans.found[b["candidate_id"]]["data"]["name"]
-                with self.pending(lid):
-                    made = await self.radio.pair(a, address, valid)
-                require(valid(), "lease_expired", 409)
-                with self.pending(lid):
-                    await self.radio.connect(a, address, valid)
+                wired = a.startswith("pw-")
+                if not wired:
+                    with self.pending(lid):
+                        made = await self.radio.pair(a, address, valid)
+                    require(valid(), "lease_expired", 409)
+                    with self.pending(lid):
+                        await self.radio.connect(a, address, valid)
                 require(valid(), "lease_expired", 409)
                 display = alias(b.get("display_name"))
                 route = str(uuid4())
@@ -471,13 +506,14 @@ class Proxy:
                     "device_key": lease["device_key"],
                     "speaker_id": sid,
                     "route_id": route,
-                    "bond_state": "paired",
+                    "bond_state": "local" if wired else "paired",
                     "name_revision": b["name_revision"],
                     "device_name": name,
                     "display_name": display,
                     "name": display or name,
                     "connection": "disconnected",
-                    "keep_connected": bool(b.get("keep_connected", False)),
+                    "keep_connected": not wired
+                    and bool(b.get("keep_connected", False)),
                     "playback": "idle",
                     "volume": 0.5,
                     "muted": False,
@@ -486,6 +522,11 @@ class Proxy:
                     "generation": None,
                     "command_seq": None,
                 }
+                if wired:
+                    data.update(
+                        output_type=self.scans.adapters[a]["output_type"],
+                        connection="connected",
+                    )
                 with self.db:
                     old = self.db.execute(
                         "SELECT body,owned FROM routes WHERE sid=?", (sid,)
@@ -557,7 +598,7 @@ class Proxy:
             if "keep_connected" in b
             else current.get("keep_connected", False)
         )
-        require(type(keep) is bool)
+        require(type(keep) is bool and not (keep and current.get("output_type")))
         if (
             revision == current["name_revision"]
             and display == current["display_name"]
@@ -844,7 +885,10 @@ class Proxy:
             audio = self.runtime.audio
             if cmd != "connect" and not audio:
                 raise Fault("sink_missing")
-            if cmd in ("connect", "play_url") and (
+            if a.startswith("pw-"):
+                require(self.linked(a, address), "sink_missing")
+                self.speakers.setdefault(sid, {})["connection"] = "connected"
+            elif cmd in ("connect", "play_url") and (
                 self.speaker(sid).get("lease_id") != lid
                 or self.speakers.get(sid, {}).get("connection") != "connected"
             ):

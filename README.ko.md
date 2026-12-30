@@ -7,16 +7,16 @@
 [![Self-hosted](https://img.shields.io/badge/hosting-self--hosted-2563EB)](install.sh)
 [![Platform](https://img.shields.io/badge/platform-Linux%20ARM64-FCC624?logo=linux&logoColor=black)](#필요한-환경)
 
-Linux 호스트를 통해 Home Assistant 미디어를 블루투스 스피커로 재생합니다.
+Linux 호스트를 통해 Home Assistant 미디어를 블루투스 스피커 또는 유선 출력으로 재생합니다.
 
 [English](README.md) · **한국어**
 
-Home Assistant → HTTPS와 WebSocket → Bluadio → MPV → PipeWire → 블루투스 스피커
+Home Assistant → HTTPS와 WebSocket → Bluadio → MPV → PipeWire → 블루투스 스피커 또는 유선 출력
 
 ## 필요한 환경
 
 - 64비트 ARM의 Debian 13, Raspberry Pi OS 13(trixie), Ubuntu 24.04 이상. Debian 12(bookworm)에서는 아무것도 바꾸지 않고 설치를 멈춥니다.
-- Classic Bluetooth 어댑터와 A2DP 스피커.
+- 유선 출력 또는 Classic Bluetooth 어댑터와 A2DP 스피커.
 - Home Assistant 2026.8.0 이상과 [Bluadio 통합](https://github.com/eigger/hass-bluadio).
 
 ## 첫 실행
@@ -65,6 +65,10 @@ sh tools/build-linux.sh
 코드는 10분 후 만료됩니다. `~/.local/bin/bluadio enroll`로 재발급합니다. 지문이 바뀌면 등록을 멈추고 호스트에서 직접 확인합니다. 기존 접근 권한을 폐기하려면 `~/.local/bin/bluadio revoke`를 실행하고 다시 등록합니다.
 
 ## Home Assistant에서 재생
+
+**유선 출력**은 서비스와 통합을 모두 지원 버전으로 업데이트한 뒤 Bluadio → **스피커 추가**에서 USB DAC, AUX 또는 HDMI를 선택하고 **생성**을 누르세요. 출력마다 독립적인 미디어 플레이어가 생깁니다. 스피커 등록을 삭제해도 호스트 오디오 설정은 유지됩니다.
+
+프록시에서 서비스 사용자로 `wpctl status`를 실행해 Audio → Sinks에 원하는 출력이 있는지 확인하세요. PipeWire가 별도 출력으로 제공하는 활성 프로필만 표시됩니다. 같은 출력의 여러 잭은 구분하지 못하며 AUX 케이블을 빼도 출력이 남을 수 있습니다. USB DAC는 같은 포트에 다시 꽂으면 출력 식별자가 유지되는 한 기존 플레이어가 복구됩니다. 재생은 직접 다시 시작하세요. 유선 출력은 모의 환경에서 검증했습니다.
 
 아래 기능을 쓰려면 서비스와 통합을 모두 최신 버전으로 업데이트합니다.
 
