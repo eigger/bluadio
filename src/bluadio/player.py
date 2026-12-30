@@ -3,6 +3,7 @@
 import asyncio
 import json
 import socket
+import sys
 from collections.abc import Callable
 from uuid import uuid4
 
@@ -10,6 +11,19 @@ from .graph import Graph, Sink
 from .host import environment
 from .ledger import Fault, require
 from .media import fetch
+from .quality import FORMATS as PCM_FORMATS
+from .quality import (
+    PCM24,
+    RATES,
+    details,
+    idle,
+    node_format,
+    profile,
+    restore_format,
+    select_profile,
+    set_format,
+    supported,
+)
 
 # Cut competing frequencies instead of boosting output beyond the chosen level.
 FILTERS = {
@@ -34,7 +48,10 @@ EXIT = 5.0
 START = 20.0  # A first start from an SD card can take several seconds.
 
 
-def arguments(fd: int, sink: str, volume: float, muted: bool) -> list[str]:
+def arguments(
+    fd: int, sink: str, volume: float, muted: bool, rate: str = "auto"
+) -> list[str]:
+    rate, _, pcm = rate.partition("/")
     return [
         "mpv",
         "--no-config",
@@ -62,6 +79,12 @@ def arguments(fd: int, sink: str, volume: float, muted: bool) -> list[str]:
         # Played parts are kept, because a pipe cannot be read again to seek back.
         "--demuxer-max-back-bytes=32MiB",
         "--ao=pipewire",
+        *(
+            [f"--audio-format={PCM_FORMATS[pcm]}"]
+            if rate in RATES and pcm in PCM_FORMATS
+            else []
+        ),
+        *([f"--audio-samplerate={rate}"] if rate in RATES else []),
         f"--audio-device=pipewire/{sink}",
         "--audio-fallback-to-null=no",
         "--volume-max=100",
@@ -104,6 +127,13 @@ class Playback:
         self.report = report
         self.token = str(uuid4())
         self.graph = Graph()
+        self.preference = args.get("output_preference", "auto")
+        self.fallback: str | None = None
+        self.wired_request = "auto"
+        self.restore_pcm: str | None = None
+        self.restoring: asyncio.Task | None = None
+        self.switching = False
+        self.changed = asyncio.Event()
         self.sink: Sink | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.writer: asyncio.StreamWriter | None = None
@@ -159,6 +189,17 @@ class Playback:
             return {}
         position, duration = (self.values.get(k) for k in ("time-pos", "duration"))
         return {
+            **(
+                {
+                    "output_audio": {
+                        "requested": self.preference,
+                        "fallback": self.fallback,
+                        **details(self.graph, self.sink),
+                    }
+                }
+                if self.sink
+                else {}
+            ),
             "position": None if position is None else round(max(position, 0), 3),
             "duration": round(duration, 3)
             if self.known and duration and duration > 0
@@ -182,6 +223,9 @@ class Playback:
 
     def inspect(self) -> None:
         """Called for every graph change, before any later change is read."""
+        if self.switching:
+            self.changed.set()
+            return
         if not self.sink:
             self.sink = self.graph.sink(self.adapter, self.address)
             if self.sink:
@@ -325,6 +369,7 @@ class Playback:
         await self.call("set_property", "pause", False)
         async with asyncio.timeout(10):
             await self.moving.wait()
+        await self.restore_output()
         self.start()
         while True:
             await self.unlinked.wait()
@@ -339,6 +384,91 @@ class Playback:
             self.reported_seekable = bool(self.seekable)
             self.ready.set_result(self.sent)
 
+    async def restore_output(self) -> None:
+        if self.restore_pcm and self.sink:
+            if self.restoring is None:
+                self.restoring = asyncio.create_task(
+                    self._restore(self.sink, self.restore_pcm)
+                )
+            await asyncio.shield(self.restoring)
+
+    async def _restore(self, sink: Sink, fmt: str) -> None:
+        try:
+            async with asyncio.timeout(3):
+                await restore_format(self.adapter, sink, fmt)
+        except Exception:
+            self.fallback = "restore_failed"
+            print(
+                "Cannot restore ALSA format. Stop playback and restart PipeWire if the format remains fixed.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    async def configure_output(self, monitor: asyncio.Task) -> None:
+        if self.preference == "auto":
+            return
+        assert self.sink
+        wired = self.adapter.startswith("pw-")
+        if self.preference not in supported(self.graph, self.sink, wired):
+            self.fallback = "not_advertised"
+            return
+        if wired:
+            fmt = self.preference.partition("/")[2]
+            if (
+                fmt in PCM24
+                and details(self.graph, self.sink).get("format") != fmt
+                and node_format(self.graph, self.sink) != fmt
+            ):
+                if not idle(self.graph, self.sink):
+                    self.fallback = "output_busy"
+                    return
+                self.restore_pcm = fmt
+                if not await set_format(self.sink, fmt):
+                    self.fallback = "format_failed"
+                    await self.restore_output()
+                    return
+            self.wired_request = self.preference
+            return
+        target = profile(self.graph, self.sink, self.preference)
+        if not target:
+            return
+        self.switching = True
+        try:
+            if not await select_profile(*target):
+                self.fallback = "profile_failed"
+                return
+            async with asyncio.timeout(5):
+                while True:
+                    if monitor.done():
+                        monitor.result()
+                    self.changed.clear()
+                    sink = self.graph.sink(self.adapter, self.address)
+                    if (
+                        sink
+                        and isinstance(sink.device, int)
+                        and sink.device == self.sink.device
+                    ):
+                        params = (
+                            self.graph.objects[sink.device]["info"].get("params") or {}
+                        )
+                        if any(
+                            p.get("index") == target[1]
+                            for p in params.get("Profile") or []
+                        ):
+                            if (
+                                sink != self.sink
+                                or self.preference == "quality"
+                                or self.preference
+                                == details(self.graph, sink).get("codec")
+                            ):
+                                self.sink = sink
+                                return
+                    await self.changed.wait()
+        except TimeoutError:
+            raise Fault("sink_missing") from None
+        finally:
+            self.switching = False
+
     async def play(self) -> None:
         monitor = asyncio.create_task(self.graph.monitor(self.inspect))
         tasks: set[asyncio.Task] = {monitor}
@@ -351,6 +481,11 @@ class Playback:
             require(self.sink, "sink_missing")
             assert self.sink
             require(self.valid(), "lease_expired")
+            await self.configure_output(monitor)
+            require(self.valid(), "lease_expired")
+            require(
+                self.graph.sink(self.adapter, self.address) == self.sink, "sink_missing"
+            )
             reader = await self.spawn(self.sink.name)
             events = asyncio.create_task(self.events(reader))
             tasks = {
@@ -388,7 +523,13 @@ class Playback:
                 # MPV quits when this private connection closes, even after a crash.
                 self.process = await asyncio.create_subprocess_exec(
                     *arguments(
-                        theirs.fileno(), sink, self.args["volume"], self.args["muted"]
+                        theirs.fileno(),
+                        sink,
+                        self.args["volume"],
+                        self.args["muted"],
+                        self.wired_request
+                        if self.adapter.startswith("pw-")
+                        else "auto",
                     ),
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.DEVNULL,
@@ -424,7 +565,10 @@ class Playback:
             code = "playback_failed"
         finally:
             self.finish()
-            await self.kill()
+            try:
+                await self.kill()
+            finally:
+                await self.restore_output()
             if self.closed:
                 self.ready.cancel()
         if self.closed:
@@ -449,6 +593,7 @@ class Playback:
         # Cancelling may have interrupted the task's own wait for the process.
         async with asyncio.timeout(EXIT):
             await self.kill()
+            await self.restore_output()
 
 
 class Player:

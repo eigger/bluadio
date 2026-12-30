@@ -1477,6 +1477,8 @@ async def test_peer_fallback_succeeds_even_if_peer_deleted_mid_disconnect(lab):
 
 
 async def test_local_registration_and_replug(lab):
+    from dataclasses import replace
+
     x = await lab()
     y = await lab()
     a = "pw-" + "a" * 64
@@ -1526,9 +1528,17 @@ async def test_local_registration_and_replug(lab):
     del p.scans.adapters[a]
     p.tick(False, False)
     await p.wait_release(play["lease_id"])
+    p.runtime = replace(
+        p.runtime,
+        output_options=lambda adapter, address: (
+            ["48000"] if adapter == address == a else []
+        ),
+    )
+    assert p.speaker(sid)["output_options"] == []
     assert p.speaker(sid)["connection"] == "disconnected"
     assert discover(p)["device_key"] == c["device_key"]
     assert p.speaker(sid)["connection"] == "connected"
+    assert p.speaker(sid)["output_options"] == ["48000"]
     assert not (
         x.radio.started or x.radio.pairs or x.radio.connections or x.radio.disconnected
     )
