@@ -476,9 +476,15 @@ class Local:
             )
             say(event="playback", **changes)
 
-        await send(
-            "play_url", {"url": "", "feed": feed, "volume": volume, "muted": False}
-        )
+        try:
+            await send(
+                "play_url", {"url": "", "feed": feed, "volume": volume, "muted": False}
+            )
+        except Fault as exc:
+            # The speaker did connect, so do not blame it.
+            raise Fault(
+                "player_timeout" if exc.code == "timeout" else exc.code
+            ) from None
         while not ended.done():
             line = asyncio.create_task(inputs.get())
             try:

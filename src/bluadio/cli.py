@@ -234,6 +234,7 @@ ADVICE |= {
     "not_released": "The speaker has not confirmed the disconnection. The adapter is free again when it does. Turn the speaker off if this lasts.",
     "not_paired": "No such paired speaker. Run bluadio speakers or bluadio pair.",
     "pairing_rejected": "The speaker refused. Put it in pairing mode again. bluadio logs shows the reason.",
+    "player_timeout": "The speaker connected, but playback did not start in time. Retry once. If it repeats, run bluadio debug.",
     "registered": "Home Assistant uses this speaker. Remove it there first.",
     "sink_missing": "No audio output appeared for this speaker. Run bluadio doctor and bluadio logs.",
     "timeout": "The speaker did not answer in time. Move it closer, turn it on and retry.",

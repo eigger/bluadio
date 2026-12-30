@@ -15,6 +15,7 @@ FORMATS = "mp3,wav,w64,aiff,ogg,flac,aac,mov,mp4,m4a,matroska,webm"
 OBSERVED = ("pause", "core-idle", "paused-for-cache", "volume", "mute")
 Report = Callable[[dict], None]
 EXIT = 5.0
+START = 20.0  # A first start from an SD card can take several seconds.
 
 
 def arguments(fd: int, sink: str, volume: float, muted: bool) -> list[str]:
@@ -90,6 +91,7 @@ class Playback:
         self.writer: asyncio.StreamWriter | None = None
         self.replies: dict[int, asyncio.Future] = {}
         self.sequence = 0
+        self.stage = "starting the player"
         self.values: dict = {
             "pause": True,
             "paused-for-cache": False,
@@ -142,7 +144,7 @@ class Playback:
             if not reply.done():
                 reply.set_result("success")
 
-    async def call(self, *command: object) -> None:
+    async def call(self, *command: object, limit: float = 3) -> None:
         if self.ended:
             return
         require(self.writer, "playback_failed")
@@ -154,7 +156,7 @@ class Playback:
             self.writer.write(
                 json.dumps({"command": command, "request_id": rid}).encode() + b"\n"
             )
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(limit):
                 require(await reply == "success", "playback_failed")
         except ConnectionError:
             raise Fault("playback_failed") from None
@@ -213,7 +215,8 @@ class Playback:
 
     async def conduct(self) -> None:
         for name in OBSERVED:
-            await self.call("observe_property", 1, name)
+            await self.call("observe_property", 1, name, limit=START)
+        self.stage = "opening the audio"
         await self.call("loadfile", "fd://0")
         async with asyncio.timeout(25):
             await self.loaded.wait()
@@ -223,6 +226,7 @@ class Playback:
         except TimeoutError:
             raise Fault("sink_missing") from None
         require(self.valid(), "lease_expired")
+        self.stage = "sending sound to the speaker"
         await self.call("set_property", "pause", False)
         async with asyncio.timeout(10):
             await self.moving.wait()
@@ -318,6 +322,7 @@ class Playback:
             code = exc.code
         except TimeoutError:
             code = "timeout"
+            print(f"Playback timed out while {self.stage}", flush=True)
         except Exception:
             code = "playback_failed"
         finally:

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 · 2026-12-30 · API v1
+
+- Allow 20 seconds instead of 3 for the player to start. A slow first start ended playback with `timeout` although the speaker was connected.
+- The log names the step at which playback timed out.
+
 ## 0.2.0 · 2026-12-30 · API v1
 
 - Check a speaker without Home Assistant. `bluadio scan`, `pair`, `speakers`, `connect`, `test`, `play`, `stop` and `remove` work in a terminal on the device. `test` plays three notes and disconnects.
