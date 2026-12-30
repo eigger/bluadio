@@ -111,7 +111,9 @@ def test_keep_reinstall(setup):
     db.db.close()
     app.uninstall(True)
     assert bytes(range(32)) not in path.read_bytes()
+    source.write_bytes(b"another version")
     app.install(source)
+    assert app.exe.read_bytes() == b"another version"
     db = Database(path)
     assert db.identity() == bridge and db.session() is None and not db.discovery()
     db.db.close()

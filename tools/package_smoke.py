@@ -10,6 +10,8 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+from package import pack
+
 from bluadio import release
 from bluadio.ledger import Fault
 
@@ -17,7 +19,9 @@ from bluadio.ledger import Fault
 def check_version(program, version, tag):
     actual = subprocess.check_output([program, "--version"], text=True).strip()
     if actual != version or tag != f"v{version}" or not release.order(version)[3]:
-        raise ValueError("Expected a stable version matching the binary and tag")
+        raise ValueError(
+            "Expected a beta or stable version matching the binary and tag"
+        )
 
 
 def check_package(folder, archive):
@@ -48,11 +52,13 @@ def smoke(folder):
     binary = Path("dist/bluadio")
     actual = subprocess.check_output([binary, "--version"], text=True).strip()
     assert actual == version
-    # Development builds can test the archive format but cannot pass the tag gate.
-    stable = version.split(".dev")[0]
+    # Signed manifests carry stable versions only. Others test the format with a
+    # stand-in, and development builds cannot pass the tag gate.
+    major, minor, patch, stage, _ = release.order(version)
+    stable = f"{major}.{minor}.{patch}"
     if tag := os.getenv("CANDIDATE_TAG"):
         check_version(binary, version, tag)
-    if stable == version:
+    if stage:
         check_version(binary, version, f"v{version}")
     try:
         check_version(binary, version, "vINVALID")
@@ -61,12 +67,13 @@ def smoke(folder):
     else:
         raise AssertionError("Invalid tag accepted")
 
-    archive = folder / f"bluadio-{version}-linux-arm64.tar.gz"
-    with tarfile.open(archive, "w:gz") as tar:
-        tar.add(binary, "bluadio")
-    with archive.open("rb") as stream:
-        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-    (folder / "SHA256SUMS").write_text(f"{checksum}  {archive.name}\n")
+    archive = pack(binary, folder)
+    with tarfile.open(archive) as tar:
+        assert tar.getnames() == ["bluadio", "LICENSE", "THIRD_PARTY_LICENSES.txt"]
+        text = tar.extractfile("THIRD_PARTY_LICENSES.txt").read().decode()
+    for name in ("zeroconf", "aiohttp", "CPython", "openssl-3", "libstdc++6"):
+        assert name in text
+    checksum = (folder / "SHA256SUMS").read_text().split()[0]
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
     asset = {
         "name": archive.name,
