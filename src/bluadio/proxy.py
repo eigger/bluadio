@@ -115,8 +115,9 @@ class Proxy:
         self.settle()
 
     def settle(self) -> None:
-        """An adapter that has been on is the user's to turn off."""
-        for a in self.scans.available():
+        """Leave alone what has been on, and everything once one adapter is usable."""
+        known = self.scans.adapters.keys()
+        for a in known if self.scans.available() else known - self.off():
             self.wakes[a] = 0
 
     async def rouse(self) -> None:

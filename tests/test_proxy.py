@@ -612,6 +612,19 @@ async def test_adapter_kept_off_beside_a_usable_one_is_left_alone(lab):
     x.p.scans.adapters["onboard"] = {"adapter_id": "onboard"} | off
     await x.p.rouse()
     assert x.radio.powered == [] and x.p.scans.available() == {"usb"}
+    x.p.scans.adapters["usb"] |= off
+    await x.p.rouse()
+    assert x.radio.powered == []
+
+
+async def test_adapter_of_unconfirmed_type_is_not_turned_on_again(lab):
+    x = await lab()
+    adapter = {"adapter_id": "usb", "available": False, "transport": "usb"}
+    x.p.scans.adapters = {"usb": adapter | {"error_code": "classic_unconfirmed"}}
+    await x.p.rouse()
+    x.p.scans.adapters = {"usb": adapter | {"error_code": "powered_off"}}
+    await x.p.rouse()
+    assert x.radio.powered == []
 
 
 async def test_waking_an_adapter_ends_when_bluez_hangs(lab, monkeypatch):
