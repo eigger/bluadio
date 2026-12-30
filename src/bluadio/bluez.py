@@ -18,7 +18,7 @@ DEVICE = BLUEZ + ".Device1"
 SINK = "0000110b-0000-1000-8000-00805f9b34fb"
 AGENT = "/org/bluadio/agent"
 SEARCH = 12
-LIMIT = 32  # For the search and Pair. Ending them must fit in the 40 s job.
+LIMIT = 32  # For the search and Pair. Ending them must fit in the 55 s job.
 
 
 NOTED = ("Paired", "Connected", "ServicesResolved")
@@ -280,7 +280,11 @@ class BlueZ:
                 bool(d.get("Connected")),
             )
             for d in self.devices.values()
-            if d.get("Paired") and SINK in d.get("UUIDs", []) and d["Adapter"] in names
+            if d.get("Paired")
+            and d.get("Address")
+            and d.get("AddressType") != "random"
+            and SINK in d.get("UUIDs", [])
+            and d.get("Adapter") in names
         ]
 
     def verify(self, adapter: str, obj: dict) -> dict:

@@ -322,3 +322,11 @@ M1–M5 검증 기록
 - [x] 구현 Claude Opus 5.6, 별도 에이전트의 독립 리뷰. 끝난 릴리스를 다시 실행하면 배포한 파일이 바뀌는 차단 결함과 워크플로 변경·이전 버전 완료 시의 문제를 지적받아 수정했다. 보완은 자체 검토와 tests/test_release_ready.py로 확인했다.
 - [x] actionlint 통과. 브랜치 시험 빌드 [52753183718](https://github.com/eigger/bluadio/actions/runs/52753183718)에서 ARM64 번들 생성과 설치 시험을 실행했다.
 - [ ] v0.6.0 게시로 시작, 서명, 첨부와 최신 전환을 실제로 확인한다. 실제 프록시의 업데이트도 확인한다.
+
+## 페어링 A2DP 연결 확인 및 기존 페어링 후보 표시
+
+- [x] `Proxy.pair_task`가 A2DP 연결(`radio.connect`)을 확인한 뒤에만 경로를 저장하고 `speaker.added`를 발행하도록 변경했다(전체 제한 55초). 연결 실패 시 새 bond(`made=True`)만 정리하고, `radio_pending`으로 격리된 경우나 기존 OS bond(`made=False`)는 건드리지 않는다. 정리용 `radio.remove()`도 `radio_pending`으로 감싸고 `bond_missing`일 때는 원래 연결 실패 코드를 보존한다.
+- [x] `BlueZ.bonded()`에서 주소 누락·`random` 주소 기기와 `"Adapter"` 누락 객체를 제외했다. 수동 검색(`POST /v1/scans`)은 `busy`/`maintenance`를 먼저 검사하고 `wake()`와 단일 8초 예산 안에서 `bonded()`를 조회해 `paired: true`로 해당 검색에만 포함한다(`only=scan_id`).
+- [x] Linux Docker(`python:3.14-slim`, 비루트 사용자, `dbus-daemon`, `openssl`, `curl`)에서 `ruff check .`, `ruff format --check .`, `mypy src`, `pip check`, `pytest -q` **336개 통과**. `shellcheck install.sh tools/*.sh` 통과.
+- [x] 구현에 참여하지 않은 별도 검토자가 독립 리뷰 후 차단 지적 2건(`45s` vs `55s` 통합 폴링 타임아웃 불일치, `POST /v1/scans` 8초 예산·`busy` 선검사·예외 처리)을 반영했고 재검토에서 `APPROVE`를 받았다.
+- [ ] 실기기에서 페어링 중 A2DP 연결 확인, 실패 시 재추가, 이미 페어링된 스피커의 수동 검색·등록을 확인한다.

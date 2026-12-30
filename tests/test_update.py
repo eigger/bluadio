@@ -557,6 +557,9 @@ class Radio:
     async def adapters(self):
         return []
 
+    async def bonded(self):
+        return []
+
     async def close(self):
         pass
 

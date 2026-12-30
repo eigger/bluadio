@@ -44,7 +44,7 @@ class Scans:
             c["data"], expires_in_s=max(0, math.ceil(c["expires"] - self.clock()))
         )
 
-    def observe(self, a: str, obs: dict) -> None:
+    def observe(self, a: str, obs: dict, *, only: str | None = None) -> None:
         session = self.session()
         if not session or not session.token_hash or a not in self.available():
             return
@@ -53,9 +53,10 @@ class Scans:
         address = obs["address"].upper()
         device = device_key(session.secret, address)
         for sid, s in self.scans.items():
-            if a not in s["running"]:
+            if (only is not None and sid != only) or a not in s["running"]:
                 continue
             cid = s["ids"].setdefault((a, device), str(uuid4()))
+            previous = self.found.get(cid, {}).get("data", {})
             data = {
                 "scan_id": sid,
                 "candidate_id": cid,
@@ -65,6 +66,8 @@ class Scans:
                 "address_suffix": address[-5:],
                 "capability": "a2dp_sink" if obs.get("sink") else "unknown",
             }
+            if obs.get("paired") or previous.get("paired"):
+                data["paired"] = True
             if "rssi" in obs:
                 data["rssi"] = obs["rssi"]
             c = {"data": data, "address": address, "expires": self.clock() + 600}

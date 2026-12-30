@@ -5,6 +5,7 @@ import base64
 import hashlib
 import secrets
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from importlib.metadata import version
 from uuid import UUID, uuid4
@@ -333,15 +334,42 @@ class Control:
                     wanted = set(p.scans.adapters)
                     if "adapter_id" in b:
                         wanted &= {b["adapter_id"]}
+                    deadline = self.runtime.clock() + 8
                     if not p.scans.available() & wanted and not p.maintenance:
                         await p.wake(p.off() & wanted)
                         if not self.authorized(r) or not self.session:
                             return error(401, "unauthorized")
                     available = p.scans.available() & wanted
                     require(available, "adapter_unavailable", 409)
-                    return web.json_response(
-                        {"scan_id": p.scans.start(available - p.busy())}, status=202
-                    )
+                    require(available - p.busy(), "busy", 409)
+                    remaining = deadline - self.runtime.clock()
+                    bonded: list[tuple[str, str, str, bool]] = []
+                    if remaining > 0:
+                        try:
+                            async with asyncio.timeout(min(3, remaining)):
+                                bonded = await p.radio.bonded()
+                        except Exception:
+                            bonded = []
+                    if not self.authorized(r) or not self.session:
+                        return error(401, "unauthorized")
+                    available = p.scans.available() & wanted
+                    require(available, "adapter_unavailable", 409)
+                    targets = available - p.busy()
+                    scan_id = p.scans.start(targets)
+                    for a, address, name, _ in bonded:
+                        if a in targets:
+                            with suppress(Fault):
+                                p.scans.observe(
+                                    a,
+                                    {
+                                        "address": address,
+                                        "name": name,
+                                        "sink": True,
+                                        "paired": True,
+                                    },
+                                    only=scan_id,
+                                )
+                    return web.json_response({"scan_id": scan_id}, status=202)
                 if method == "GET":
                     return web.json_response(p.scans.result(ident))
                 p.scans.cancel(ident)

@@ -244,6 +244,7 @@ async def service(lab, base):
     await p.refresh()
     x = SimpleNamespace(p=p, radio=radio, controller=controller, db=db)
     first = await fake.register(x)
+    radio.connections.clear()
     second, third = (
         dict(first, lease_id=fake.uid(), request_id=fake.uid(), generation=n)
         for n in (3, 4)

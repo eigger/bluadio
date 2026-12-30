@@ -114,9 +114,10 @@ async def main():
             assert result["status"] == "succeeded"
             routes[bid] = result["route_id"]
             await rt.release(key)
-        assert len(keys) == 1 and not any(
-            r.connections or r.plays for r in hardware.values()
-        )
+        assert len(keys) == 1 and not any(r.plays for r in hardware.values())
+        assert [len(r.connections) for r in hardware.values()] == [1, 1, 1]
+        for r in hardware.values():
+            r.connections.clear()
         first, second, third = bridges
         owner = await rt.acquire(key, sid, first, "onboard", routes[first])
         await rt.command(key, "play_url", {"url": "https://ha.example/mock"})
