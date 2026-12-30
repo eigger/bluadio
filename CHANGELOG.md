@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 · 2026-12-31 · API v1
+
+- Report the real Bluetooth connection of idle speakers. A speaker kept connected with `keep_connected` stayed `connected` after it was switched off or its adapter was unplugged. Changes are announced with `speaker.updated` within about 5 seconds, and a lasting BlueZ outage is reported as `disconnected`. Connecting, disconnecting and playback are unchanged.
+
 ## 0.7.0 · 2026-12-30 · API v1
 
 - Add per-speaker `keep_connected` option (default `false` in the service API for backwards compatibility). When enabled, pairing, natural playback end, `stop`, and `DELETE /v1/leases/{lease_id}` stop MPV and release the lease while keeping Bluetooth connected. Explicit `disconnect=true`, `cmd="disconnect"`, `cmd="switch_to"`, disabling `keep_connected` while idle, and cancelled pairings still disconnect.

@@ -1,15 +1,11 @@
 ## What’s new · 변경 사항
 
-- Add per-speaker `keep_connected` support so speakers that power off or sleep on disconnect stay connected across pairing, playback end, and `stop`, while still disconnecting on explicit disconnect, speaker switch, disabling `keep_connected`, or cancelled pairing (needs integration 0.5.0 or newer for the per-speaker switch and settings; older integrations continue to work).
-- On single-connection adapters, automatically disconnect idle connected peer speakers on the same adapter and retry once when connecting another speaker fails with `disconnected`.
-- Remove periodic background auto-scanning; `PUT /v1/discovery` stays for API v1 compatibility and always returns `{"enabled": false}`.
-- 스피커별 `keep_connected` 옵션을 추가해 페어링·재생 종료·정지 시에도 연결을 유지합니다. 명시적 해제·스피커 전환·옵션 해제·페어링 취소 시에는 연결을 끊습니다(스피커별 스위치·설정은 통합 0.5.0 이상 필요, 구버전 통합에서도 그대로 동작).
-- 단일 연결 어댑터에서 다른 스피커 연결이 `disconnected`로 실패하면 같은 어댑터의 유휴 연결 스피커를 해제한 뒤 1회 재시도합니다.
-- 백그라운드 자동 검색을 제거했습니다. `PUT /v1/discovery`는 API v1 호환을 위해 유지하며 항상 `{"enabled": false}`를 반환합니다.
+- Report the real Bluetooth connection of idle speakers. With **Keep Bluetooth connected** on, a speaker that was switched off, or whose adapter was unplugged, still appeared connected. Integration 0.6.0 or newer shows this state as a sensor; older integrations continue to work.
+- 대기 중인 스피커의 실제 블루투스 연결 상태를 보고합니다. **블루투스 연결 유지**를 켠 스피커의 전원을 끄거나 어댑터를 뽑아도 연결된 것으로 남던 문제를 고쳤습니다. 통합 0.6.0 이상에서 센서로 표시하며 구버전 통합도 그대로 동작합니다.
 
-Stop playback before updating. If 0.7.0 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
+Stop playback before updating. If 0.7.1 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
 
-업데이트 전에 재생을 정지하세요. 0.7.0이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
+업데이트 전에 재생을 정지하세요. 0.7.1이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
 
 ## Install · 설치
 
