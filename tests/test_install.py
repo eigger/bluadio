@@ -237,3 +237,12 @@ def test_state_publish_failure(setup, monkeypatch):
     assert not app.record.exists() and not app.state.exists()
     app.install(source)
     app.uninstall()
+
+
+def test_refused_linger_names_the_command_that_fixes_it(monkeypatch):
+    def refuse(*args):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr("bluadio.host.command", refuse)
+    with pytest.raises(RuntimeError, match="sudo loginctl enable-linger [0-9]+ once"):
+        Host().enable_linger()

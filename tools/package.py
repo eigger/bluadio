@@ -114,4 +114,14 @@ def pack(binary: Path, folder: Path) -> Path:
 
 
 if __name__ == "__main__":
-    print(pack(Path("dist/bluadio"), Path(sys.argv[1])))
+    import installer
+
+    binary = Path("dist/bluadio")
+    archive = pack(binary, Path(sys.argv[1]))
+    _, version, _, arch = archive.name.removesuffix(".tar.gz").split("-")
+    if "b" in version:
+        checksum = (archive.parent / "SHA256SUMS").read_text().split()[0]
+        size = archive.stat().st_size
+        script = installer.beta(version, arch, size, binary.stat().st_size, checksum)
+        (archive.parent / "install.sh").write_text(script)
+    print(archive)

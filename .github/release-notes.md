@@ -4,9 +4,9 @@
 
 ## Install · 설치
 
-64-bit ARM Debian-based Linux only. Sign in as the audio user and do not use sudo. Follow the [README](https://github.com/eigger/bluadio#first-run) for required packages.
+64-bit ARM Debian-based Linux only. Sign in as the audio user and do not use sudo. The [README](https://github.com/eigger/bluadio#first-run) has one-line commands to install and remove it.
 
-64비트 ARM Debian 계열 Linux 전용입니다. 오디오 사용자로 로그인하고 sudo는 사용하지 마세요. 필요한 패키지는 [README](https://github.com/eigger/bluadio/blob/main/README.ko.md)를 참고하세요.
+64비트 ARM Debian 계열 Linux 전용입니다. 오디오 사용자로 로그인하고 sudo는 사용하지 마세요. 한 줄 설치와 제거 명령은 [README](https://github.com/eigger/bluadio/blob/main/README.ko.md)에 있습니다.
 
 ## Known limits · 제한
 
