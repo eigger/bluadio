@@ -194,13 +194,17 @@ class Maintenance:
             if self.progress is not None and value <= self.progress:
                 return
             self.progress = value
-            latest = self.latest()
-            status = latest["status"] if latest else self.status
-            status_changed = status != self.status
-            self.status = status
-            if value - last_emitted >= 5 or value >= 95 or status_changed:
-                last_emitted = value
-                self.emit("update.updated", self.public())
+            try:
+                latest = self.latest()
+                status = latest["status"] if latest else self.status
+                status_changed = status != self.status
+                self.status = status
+                if value - last_emitted >= 5 or value >= 95 or status_changed:
+                    last_emitted = value
+                    self.emit("update.updated", self.public())
+            except (OSError, RuntimeError):
+                # Progress telemetry must never abort a download or committed switch.
+                return
 
         self.task = asyncio.create_task(
             self.updater.install(job, offer, report)

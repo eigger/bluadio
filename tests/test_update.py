@@ -1005,6 +1005,40 @@ async def test_every_status_is_announced(tmp_path, keys):
         s.db.db.close()
 
 
+async def test_progress_error_after_stage_never_abandons_update(
+    tmp_path, keys, monkeypatch
+):
+    """A journal read error while reporting progress must never undo a committed stage."""
+    async with Feed(keys[0][0]) as feed:
+        lab, s = await prepared_service(tmp_path, feed, keys)
+        m = s.api.updates
+        real_job = lab.updater.job
+        staged = False
+
+        def flaky_job():
+            if staged:
+                raise OSError(errno.EIO, "transient read error")
+            return real_job()
+
+        real_stage = lab.updater.stage
+
+        def mark_staged(job):
+            nonlocal staged
+            real_stage(job)
+            staged = True
+
+        monkeypatch.setattr(lab.updater, "stage", mark_staged)
+        monkeypatch.setattr(lab.updater, "job", flaky_job)
+        m.request({"version": "2.0.0", "request_id": RID})
+        await asyncio.gather(m.task)
+        staged = False
+        await m.poll()
+        assert real_job()["status"] == "installing"
+        assert lab.app.next.exists()
+        assert m.progress == 95
+        s.db.db.close()
+
+
 def test_disk_filled_during_switch(lab, monkeypatch):
     lab.prepare(program("2.0.0"))
     starts = []

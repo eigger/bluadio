@@ -291,9 +291,10 @@ class Updater:
             await asyncio.to_thread(self.trial, offer.version)
             report(90)
             await asyncio.to_thread(self.stage, job)
-            report(95)
         except Exception as exc:
             await asyncio.to_thread(self.abandon, job, exc)
+        else:
+            report(95)
 
     async def rollback(
         self, job: dict, progress: Callable[[int], None] | None = None
@@ -302,10 +303,11 @@ class Updater:
             if progress:
                 progress(10)
             await asyncio.to_thread(self.stage, job)
-            if progress:
-                progress(95)
         except Exception as exc:
             await asyncio.to_thread(self.abandon, job, exc)
+        else:
+            if progress:
+                progress(95)
 
     def recover(self) -> None:
         """Roll back while the service is stopped, or keeps failing to start.
