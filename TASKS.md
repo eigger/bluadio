@@ -179,8 +179,15 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 - Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 217 passed, Ruff 검사·포맷, mypy src, ShellCheck, build-linux.sh와 package_smoke.py 통과. 스크립트 시험은 변조된 목록과 압축 파일, 다른 키, 맞지 않는 CPU·glibc, 잘린 스크립트, 패키지 누락, root 실행, 반복 제거를 포함한다.
 - systemd를 켠 일회용 Debian에서 임시 키로 서명한 번들과 package.py가 만든 0.1.0b1 베타를 각각 로컬 HTTPS로 받아 한 줄 명령을 실행했다. 동의 거절, 설치, 재실행, --keep-data 제거, 남은 기록 제거, 반복 제거가 동작했다. 제거 후 홈 폴더 파일, 활성화된 사용자 유닛, 실행 중인 사용자 서비스, 패키지 목록이 설치 전과 같았다. 새 계정이라 없던 ~/.config/systemd/user, ~/.local/bin, ~/.local/share는 빈 폴더로 남는다. 로그인 전 시작 설정은 설계대로 남는다. bluetooth.service는 대역이다.
 - 이 시험에서 polkit이 없는 시스템의 로그인 전 시작 오류가 엉뚱한 점검을 안내하는 문제를 찾아 실행할 명령을 표시하게 고쳤다. 실패한 설치는 되돌려졌고 빈 공용 폴더만 남았다.
-- 미검증 범위는 GitHub Releases에서의 다운로드, Raspberry Pi, x86_64, 실제 Bluetooth 어댑터다. 베타를 공개하기 전이라 문서의 주소는 아직 404다.
+- 미검증 범위는 GitHub Releases에서의 다운로드, Raspberry Pi, x86_64, 실제 Bluetooth 어댑터다. 베타를 공개하기 전이라 실제 주소로는 설치하지 못했다.
 - 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 0b98553을 읽기 전용으로 검토했다. 차단 문제 없음, 수정 권고 3건(같은 CPU용 파일이 여럿일 때의 선택, 정식이 아닌 서명 버전 허용, SIGPIPE 뒤 임시 폴더 잔류)과 안내 문구를 고치고 시험을 추가했다. 베타 방식을 더한 5c70475를 같은 검토자가 다시 확인해 병합 가능으로 판정했다. 이후 스크립트의 베타 버전 확인과 안내 문구 수정은 자체 검토다. package.py가 install.sh를 쓰는 부분은 자동 시험 없이 실제 패키징으로 확인했다.
+
+#### 고정 설치 주소
+
+- 대상은 c0b7789 위의 변경분이다. 루트 install.sh와 tests/test_find_release.py를 추가하고 안내 주소에서 버전을 뺐다. 정식판이 있으면 정식판을, 없으면 가장 최근 베타를 사용한다. Claude 구현.
+- Debian trixie ARM64 컨테이너, Python 3.14에서 pytest 231 passed, Ruff, mypy src, ShellCheck 통과. 릴리스 선택 시험의 GitHub 응답은 대역이다.
+- 실제 GitHub에서는 공개 릴리스가 없다는 안내와 임시 파일 정리를 확인했다. 정식판 다운로드 경로는 저장소와 파일 이름만 바꿔 eigger/chirp 릴리스로 확인했다. 실제 베타를 찾아 설치하는 과정은 공개 후에 확인한다.
+- 독립 리뷰 — 구현에 참여하지 않은 Claude 검토자가 2ac9383을 읽기 전용으로 검토했다. 설치 파일이 빠진 정식판이 있으면 서명 없는 베타로 넘어가던 문제와 안내 문구를 고치고 시험을 추가했다. 정식판을 처음 낼 때는 install.sh를 반드시 첨부한다.
 
 ## S7. README와 지원 체계
 

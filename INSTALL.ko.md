@@ -4,16 +4,18 @@
 
 ## 한 줄 설치와 제거
 
-[릴리스](https://github.com/eigger/bluadio/releases)에 베타가 올라온 뒤 사용할 수 있다. 그전에는 주소가 404로 응답한다. 오디오 세션 사용자로 SSH 접속해 붙여 넣는다. git이나 저장소 복제는 필요 없다.
+[릴리스](https://github.com/eigger/bluadio/releases)에 베타가 올라온 뒤 사용할 수 있다. 그전에는 공개 릴리스가 없다고 알리고 끝난다. 오디오 세션 사용자로 SSH 접속해 붙여 넣는다. git이나 저장소 복제는 필요 없다.
 
 ```sh
-curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
 ```sh
-curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh -s -- uninstall
 ```
 
+- 주소는 모든 버전에서 같다. main의 작은 스크립트가 최신 정식판을, 정식판이 없으면 최신 베타를 찾아 그 릴리스에 첨부된 설치 스크립트를 실행한다.
+- GitHub에 연결할 수 없으면 제거는 `~/.local/bin/bluadio uninstall`로 한다.
 - `curl: command not found`가 나오면 `sudo apt install curl`을 먼저 실행한다.
 - 빠진 시스템 패키지가 있으면 아무것도 바꾸지 않고 설치할 명령을 보여 준다. 스크립트는 sudo나 apt를 직접 실행하지 않는다. 패키지를 설치한 뒤 다시 로그인하고 같은 줄을 실행한다.
 - `sudo loginctl enable-linger`를 안내하면 그 명령을 한 번 실행하고 같은 줄을 다시 붙여 넣는다. polkit이 없는 최소 설치에서 나온다.

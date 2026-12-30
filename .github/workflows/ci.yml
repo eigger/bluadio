@@ -42,7 +42,7 @@ jobs:
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
           .venv/bin/mypy src
-          shellcheck tools/*.sh
+          shellcheck install.sh tools/*.sh
       - name: Test
         run: |
           .venv/bin/python -m pip check

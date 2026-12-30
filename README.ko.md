@@ -10,10 +10,10 @@ Home Assistant → HTTPS와 WebSocket → Bluadio → MPV → PipeWire → 블�
 
 ## 첫 실행
 
-**아래 명령은 [릴리스](https://github.com/eigger/bluadio/releases)에 베타가 올라온 뒤 사용할 수 있습니다. 그전에는 주소가 404로 응답합니다.** 64비트 ARM Debian 계열 Linux가 필요합니다. root가 아닌 오디오 사용자로 SSH 접속해 한 줄을 붙여 넣습니다.
+**아래 명령은 [릴리스](https://github.com/eigger/bluadio/releases)에 베타가 올라온 뒤 사용할 수 있습니다. 그전에는 공개 릴리스가 없다고 알리고 아무것도 바꾸지 않습니다.** 64비트 ARM Debian 계열 Linux가 필요합니다. root가 아닌 오디오 사용자로 SSH 접속해 한 줄을 붙여 넣습니다.
 
 ```sh
-curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 ```
 
 시스템 패키지가 없으면 아무것도 바꾸지 않고 실행할 `sudo apt install` 명령을 보여 줍니다. 패키지를 설치하고 다시 로그인해 같은 줄을 붙여 넣습니다. 로그인 전 시작은 한 번 물어봅니다. 설치가 끝나면 HA 등록에 쓸 주소, 지문, 코드가 나옵니다.
@@ -21,12 +21,14 @@ curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.
 제거하려면 HA에서 항목을 먼저 지우고 붙여 넣습니다.
 
 ```sh
-curl -fsSL https://github.com/eigger/bluadio/releases/download/v0.1.0b1/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh -s -- uninstall
 ```
 
 기기 ID와 검색 설정을 유지하려면 `--keep-data`를 붙입니다. 터미널 없이 설치할 때는 `| sh -s -- install --enable-linger`를 사용합니다. 이 옵션은 같은 계정의 모든 사용자 서비스가 로그인 전에 시작하도록 승인합니다.
 
-베타는 서명하지 않습니다. 스크립트에는 해당 버전의 체크섬이 들어 있어 다른 파일은 거절합니다. 그래도 배포자를 증명하지는 않으므로 신뢰의 근거는 GitHub 주소입니다. 스크립트를 먼저 읽으려면 주소를 브라우저에서 엽니다.
+주소는 버전이 바뀌어도 같습니다. 최신 정식판을 사용하고, 정식판이 없는 동안에는 최신 베타를 사용합니다. 특정 버전을 설치하려면 해당 릴리스에 첨부된 `install.sh` 주소를 사용합니다.
+
+베타는 서명하지 않습니다. 베타 설치 스크립트에는 해당 버전의 체크섬이 들어 있어 다른 파일은 거절합니다. 그래도 배포자를 증명하지는 않으므로 신뢰의 근거는 GitHub 주소입니다. 코드를 먼저 읽으려면 주소를 브라우저에서 엽니다. 이 스크립트는 릴리스에 첨부된 `install.sh`를 실행합니다.
 
 신뢰하는 소스에서 직접 빌드하려면 uv와 binutils, 스크립트가 안내하는 패키지를 준비하고 저장소 루트에서 실행합니다.
 
