@@ -2,11 +2,16 @@
 
 **실제 기기에서 검증하지 않았습니다.** 실제 Bluetooth 스피커 재생, Raspberry Pi 부팅, 어댑터 제거, 전원 차단은 확인하지 못했습니다. ARM64 Linux 컨테이너와 모의 Bluetooth, 가상 스피커로 시험했습니다.
 
-## Playback · 재생
+## What’s new · 변경 사항
 
-Update the Home Assistant integration to 0.3.0 for automatic queue advance, announcements with music restoration and Flat, Voice and Bass modes. This release also adds seeking and allows registered controllers to install updates. Stop playback before updating.
+- Check for updates every 6 hours and within 30 seconds of starting. Home Assistant no longer shows **Unknown** for up to 10 minutes after an update.
+- Let Home Assistant check for a new release at once and show when the last check succeeded or failed. This needs an integration version after 0.3.0. Playback works as before with 0.3.0.
+- 6시간마다, 그리고 시작 후 30초 안에 업데이트를 확인합니다. 업데이트 직후 Home Assistant에 최대 10분 동안 **알 수 없음**으로 표시되던 문제를 고쳤습니다.
+- Home Assistant에서 새 버전을 바로 확인하고, 마지막 확인 시각과 실패 여부를 볼 수 있습니다. 0.3.0 다음 버전의 통합이 필요합니다. 0.3.0에서도 재생은 그대로 동작합니다.
 
-Home Assistant 통합 0.3.0과 함께 사용하면 자동으로 다음 곡을 재생하고, 음성 안내 후 원곡을 복원하며, 세 가지 음향 모드를 선택할 수 있습니다. 재생 위치 이동과 기존 등록으로 업데이트 설치도 지원합니다. 업데이트 전에 재생을 정지하세요.
+Stop playback before updating. If 0.6.0 is not offered yet, run `~/.local/bin/bluadio update --check` on the proxy.
+
+업데이트 전에 재생을 정지하세요. 0.6.0이 아직 표시되지 않으면 프록시에서 `~/.local/bin/bluadio update --check`를 실행하세요.
 
 ## Install · 설치
 

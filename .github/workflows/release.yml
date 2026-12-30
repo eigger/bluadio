@@ -1,52 +1,92 @@
-name: ARM64 package
+name: Release
+# Publishing a release on GitHub starts everything. The release event runs on the
+# tag, but the signing key is limited to main, so it only starts this workflow there.
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
-      candidate:
-        description: Full SHA of the selected branch or tag
-        required: true
-        type: string
       tag:
-        description: Beta or stable tag for the version gate (empty for dev smoke)
+        description: Published release to finish after a failure, from main. Leave empty for a trial build of the selected branch
         type: string
-      draft:
-        description: Attach the files to a draft release. Requires main and a tag. A stable tag is also signed
-        type: boolean
-        default: false
 permissions:
   contents: read
+concurrency:
+  group: release-${{ inputs.tag || github.run_id }}
+  cancel-in-progress: false
 jobs:
+  start:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - name: Hold the release back until its files are attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          # Rerunning this for a finished release must not withdraw it.
+          if [ "$(gh release view "$TAG" --json assets --jq '.assets | length')" != 0 ]; then
+            echo "::error::$TAG already has files. To finish it, run this workflow from main with the tag."
+            exit 1
+          fi
+          # As the latest release it would break installs and updates while empty.
+          gh release edit "$TAG" --prerelease
+          gh workflow run release.yml --ref main -f tag="$TAG"
+  check:
+    # Later jobs use this commit. Nothing from the build runs here.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the release and its revision
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          if [ -n "$TAG" ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || fail 'Run this from main.'
+            printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(b[0-9]+)?' ||
+              fail 'Use a tag such as v0.1.0 or v0.1.0b1.'
+            git merge-base --is-ancestor HEAD origin/main || fail "$TAG is not on main."
+            grep -Fqx "version = \"${TAG#v}\"" pyproject.toml ||
+              fail "pyproject.toml at $TAG has another version."
+            # GitHub refuses release edits by this workflow in that case.
+            git diff --quiet HEAD origin/main -- .github/workflows ||
+              fail "Workflows on main changed after $TAG. Release a new version from main."
+            sh tools/release_ready.sh "$TAG"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
   package:
+    needs: check
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: '3.14.11'
           enable-cache: false
-      - name: Check the selected revision
-        env:
-          CANDIDATE: ${{ inputs.candidate }}
-          DRAFT: ${{ inputs.draft }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          if [ "$DRAFT" = true ] && { [ "$GITHUB_REF" != refs/heads/main ] ||
-              ! printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(b[0-9]+)?'; }; then
-            echo 'A draft needs the main branch and a tag such as v0.1.0 or v0.1.0b1.' >&2
-            exit 1
-          fi
       - name: Build and exercise the archive with a disposable key
         env:
           CANDIDATE_TAG: ${{ inputs.tag }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            test -z "$CANDIDATE_TAG" || test "$CANDIDATE_TAG" = "$GITHUB_REF_NAME"
-            export CANDIDATE_TAG="$GITHUB_REF_NAME"
-          fi
           # Only stable builds may update themselves, so only they carry the public key.
           if grep -Eqx 'version = "[0-9]+\.[0-9]+\.[0-9]+"' pyproject.toml; then
             export BLUADIO_TRUST=tools/trust.json
@@ -69,14 +109,15 @@ jobs:
           retention-days: 7
   sign:
     # The release environment holds the key. It accepts main only.
-    if: inputs.draft && !contains(inputs.tag, 'b')
-    needs: package
+    if: inputs.tag && !contains(inputs.tag, 'b')
+    needs: [check, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -93,12 +134,12 @@ jobs:
           path: out/release.json.sig
           if-no-files-found: error
           retention-days: 7
-  draft:
+  attach:
     # A beta skips signing. A failed signature must stop here.
     if: >-
-      !cancelled() && inputs.draft && needs.package.result == 'success' &&
+      !cancelled() && inputs.tag && needs.package.result == 'success' &&
       (needs.sign.result == 'success' || contains(inputs.tag, 'b'))
-    needs: [package, sign]
+    needs: [check, package, sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -106,6 +147,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -116,24 +158,36 @@ jobs:
         with:
           name: signature
           path: out
-      - name: Create the draft without publishing it
+      - name: Attach the files, then offer the release to users
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
           (cd out && sha256sum -c SHA256SUMS)
           case $TAG in
-            *b*) set -- --prerelease --notes-file .github/release-notes-beta.md ;;
+            *b*) notes=.github/release-notes-beta.md ;;
             *)
               python3 tools/sign_release.py verify out "$TAG"
-              set -- --notes-file .github/release-notes.md
+              notes=.github/release-notes.md
               ;;
           esac
-          # An existing tag would override --target, and a rerun would add a second draft.
-          git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" >tags
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' >releases
-          if grep -Eq "refs/tags/$TAG\$" tags || grep -Fxq "$TAG" releases; then
-            echo "$TAG already exists. Delete an incomplete draft or choose a new version." >&2
-            exit 1
+          # Another run may have finished this release since the first check.
+          sh tools/release_ready.sh "$TAG"
+          # Text written by the owner stays.
+          body=$(gh release view "$TAG" --json body --jq .body)
+          if [ -z "$(printf %s "$body" | tr -d '[:space:]')" ]; then
+            gh release edit "$TAG" --notes-file "$notes"
           fi
-          gh release create "$TAG" out/* --draft --target "$GITHUB_SHA" --title "$TAG" "$@"
+          # A failed attempt may have left some files from another build.
+          gh release upload "$TAG" out/* --clobber
+          case $TAG in
+            *b*) ;;
+            *)
+              # Finishing an older version late must not replace a newer one.
+              current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) || current=v0
+              newest=$(printf '%s\n' "$current" "$TAG" | sort -V | tail -n 1)
+              latest=false
+              if [ "$newest" = "$TAG" ]; then latest=true; fi
+              gh release edit "$TAG" --prerelease=false --latest="$latest"
+              ;;
+          esac
