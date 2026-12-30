@@ -49,6 +49,7 @@ class Audio(Protocol):
         cmd: str,
         args: dict,
         valid: Callable[[], bool],
+        report: Callable[[dict], None],
     ) -> dict: ...
     async def stop(self, speaker_id: str) -> None: ...
 

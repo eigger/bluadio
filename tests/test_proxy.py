@@ -62,7 +62,7 @@ class Fake:
     async def remove(self, a, address):
         self.removed.append((a, address))
 
-    async def command(self, sid, a, address, cmd, args, valid):
+    async def command(self, sid, a, address, cmd, args, valid, report):
         assert valid()
         if cmd == "play_url":
             self.plays.append(sid)
@@ -83,7 +83,7 @@ async def lab(tmp_path):
 
     async def make():
         db = Database(tmp_path / uid())
-        db.save(Session(controller, bytes(32), "test", []))
+        db.save(Session(controller, bytes(32), "test", ["https://ha.example"]))
         fake = Fake()
         now = [0]
         events = []
@@ -444,6 +444,7 @@ async def test_slow_connect_with_renewals(lab):
     p.tick(False, False)
     assert (await p.wait_release(lid))["termination_confirmed"]
     assert p.book.request(play["request_id"])["error_code"] == "timeout"
+    assert p.speaker(grant["speaker_id"])["error_code"] == "timeout"
     assert not x.radio.plays
 
 

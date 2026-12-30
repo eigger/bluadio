@@ -118,6 +118,18 @@ S2 후속 / 7fb793f → c17036f → 2ce2c46 / Codex 구현, 별도 Codex 검토�
 - [ ] 전원 단절과 USB 제거 시 해당 경로만 정리한다. 종료 코드 0에도 출력 소멸을 감지하고 기본 출력 우회를 차단한다.
 - [ ] 서명된 릴리스 조회, CLI와 HA 업데이트, 유지보수 잠금과 롤백을 구현한다. 테스트 키로 변조·공간 부족·전원 차단을 재현한다. 실배포 키는 사용하지 않는다.
 
+### S4 재생 구현 근거 (업데이트 제외)
+
+상위 체크는 유지한다. 재생 코드와 가상 출력 시험까지 마쳤다. 실제 A2DP 확인이 남았고 서명 업데이트와 롤백은 시작하지 않았다.
+
+- 대상은 기준 커밋 3d8f784 위의 미커밋 변경이다. src/bluadio의 media.py, graph.py, player.py를 추가하고 proxy.py, runtime.py, cli.py, host.py를 연결했다. 동작 기준은 DESIGN.md의 S4 절에 있다. GitHub 후원 설정 .github/FUNDING.yml은 eigger의 다른 저장소와 같은 값으로 추가했다.
+- Claude 구현, 구현에 참여하지 않은 별도 Claude 검토자의 읽기 전용 독립 리뷰. 지적 5건을 모두 채택했다. (1) 프로세스 종료를 확인하지 못해도 임대가 해제될 수 있던 문제, (2) 곡이 끝난 직후의 음량 명령이 성공한 재생을 실패로 바꾸던 문제, (3) 아주 짧은 음원의 이벤트 순서 역전, (4) 연결 시간 초과 사유 유실, (5) 겹친 정지가 새 재생을 목록에서 지울 수 있던 문제. 각각 회귀 시험을 추가했다. 변경분 재검토에서 (1)(2)(3)(5) 해결을 확인했다. (4)는 드문 순서 하나가 남아 추가로 수정하고 회귀 시험으로 확인했다. 이 마지막 수정은 자체 검토다.
+- WSL2 Ubuntu 26.04 x86_64, Python 3.14.7에서 ruff check ., ruff format --check ., mypy src, pytest -q 94 passed. sh tools/build-linux.sh와 python tools/install_smoke.py dist/bluadio 통과.
+- python tools/audio_smoke.py <압축 해제 경로> 통과, 약 32초. MPV 0.41.0, PipeWire 1.6.2, WirePlumber 0.5.13을 독립 D-Bus에서 실행했다. PipeWire 도구는 Ubuntu 공식 deb 6개를 ~/bluadio-audio-lab에 풀어 사용했고 시스템에는 설치하지 않았다. 짧은 WAV·MP3·Opus·FLAC, 출처 거부와 401·403·404, 재생목록 4종의 외부 요청 0회, 없는 스피커, 모니터에서 측정한 음량·음소거·일시정지, 음원 중단, 재생 중 출력 제거 시 다른 출력 무음과 무관한 재생 유지, 중간 출력 경로, 서비스 SIGKILL 후 MPV 잔류 0개, 자연 종료 후 임대 해제를 확인했다. 별도 수동 시험에서 22초 일시정지 후 재개도 확인했다.
+- 첫 시도에서 WirePlumber가 대상이 잠시 준비되지 않은 사이 스트림을 제거했다. node.linger=true로 변경해 재검증했다.
+- 서비스 변경분 + hass-bluadio 6e363b7로 tools/ha_proxy_smoke.py를 HA 2026.10.4에서 통과했다. 2026.6.4와 2026.12.4 환경은 찾지 못해 이번 변경으로 다시 실행하지 않았다.
+- 미검증 범위는 실제 Bluetooth 스피커와 A2DP 끝음 보존, 동글 제거, 두 어댑터 동시 출력, 구버전 MPV·WirePlumber, ARM64다. 가상 시험의 PipeWire Device 객체는 대역이다. 다음 작업은 실기기 재생 확인 또는 S4의 서명 업데이트다.
+
 ## S5. 통합 전후 테스트
 
 - [ ] 격리 환경에서 ruff check ., ruff format --check ., mypy src, python -m pytest -q, python -m pip check, python -m build를 실행한다. 생성한 wheel을 새 환경에 설치하고 CLI를 실행한다.

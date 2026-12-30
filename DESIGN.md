@@ -265,3 +265,13 @@ CONTRIBUTING.md는 로컬 개발과 가상 오디오 시험, SECURITY.md는 비�
 - 연결·페어링 호출 직전에 현재 부팅 ID와 임대를 기록한다. D-Bus 응답을 확인하지 못한 채 서비스가 재시작하거나 취소가 겹치면 같은 부팅에서 즉시 인계하지 않는다. GET /v1/leases/{lease_id}에서 draining과 termination_confirmed=false를 구분한다. 일시적으로 연결이 없다는 신호만으로 미확인 작업을 해제하지 않는다. 프록시의 실제 재부팅 후에도 출력·연결 정리 확인이 필요하다.
 - 생성 기록 없는 DELETE /v1/leases/{lease_id}에는 등록 경로를 추정해서 채우지 않는다. 해당 ID와 기기 세대를 차단하고 확인 가능한 필드만 돌려준다. 다른 임대를 종료했다는 증거로 사용할 수 없다.
 - BlueZ 호출의 기준은 [Adapter API](https://bluez.readthedocs.io/en/latest/adapter-api/), [Device API](https://bluez.readthedocs.io/en/latest/device-api/), [Agent API](https://bluez.readthedocs.io/en/latest/agent-api/)다.
+
+### S4 재생과 출력 보호
+
+- play_url마다 새 MPV 프로세스를 하나 실행한다. 서비스가 허용 출처에서 직접 받아 표준 입력으로 넘긴다. MPV 인자와 오류에 URL을 싣지 않는다. 리디렉션은 5회 이내에서 매번 현재 허용 출처와 대조한다. MPV는 정해진 오디오 컨테이너만 열며 재생목록과 외부 참조를 열지 않는다.
+- 제어에는 상속한 소켓 쌍을 쓴다. 파일 경로가 있는 소켓을 만들지 않는다. 서비스가 강제 종료돼 연결이 닫히면 MPV도 종료한다.
+- 대상은 BlueZ 어댑터 경로, 스피커 주소, a2dp-sink 프로필이 모두 일치하는 PipeWire 노드 하나다. MPV는 일시정지 상태로 시작한다. 실제 링크가 대상에만 연결된 것을 확인하고 임대를 다시 검사한 뒤에만 소리를 낸다. 재생 중에도 그래프 변경을 구독해 대상 소멸이나 다른 출력으로의 링크를 발견하면 프로세스를 즉시 종료하고 sink_missing을 보고한다.
+- 핸즈프리를 함께 지원하는 스피커에는 WirePlumber가 장치별 중간 출력을 둘 수 있다. 같은 장치에 속하고 그 끝이 대상 노드에만 연결된 경우에만 허용한다.
+- MPV 스트림에 node.linger=true와 볼륨·대상 복원 금지 속성을 추가한다. linger는 대상이 잠시 준비되지 않았을 때 세션 관리자가 스트림을 없애지 않게 한다. 기다리는 시간은 서비스가 제한한다.
+- 자연 종료와 실패는 임대를 정리한다. lease.updated는 상태가 바뀔 때 한 번 보낸다. 마지막 error_code는 해제 후에도 상태에 남고 다음 재생을 시작할 때 지운다. volume과 muted를 생략하면 현재 값을 쓴다.
+- 처음부터 끝까지 받아야 열 수 있는 MP4(moov가 뒤에 있는 파일)는 unsupported_media로 끝난다. 실시간 속도로만 전송되는 음원은 형식 판별 때문에 시작이 몇 초 늦을 수 있다.

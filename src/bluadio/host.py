@@ -15,12 +15,16 @@ from pathlib import Path
 UNIT = "bluadio.service"
 
 
-def command(*args: str) -> str:
+def environment() -> dict[str, str]:
     env = os.environ.copy()
     if getattr(sys, "frozen", False):
         env["LD_LIBRARY_PATH"] = env.get("LD_LIBRARY_PATH_ORIG", "")
+    return env
+
+
+def command(*args: str) -> str:
     result = subprocess.run(
-        args, timeout=30, capture_output=True, text=True, check=True, env=env
+        args, timeout=30, capture_output=True, text=True, check=True, env=environment()
     )
     return result.stdout.strip()
 
@@ -40,7 +44,7 @@ def diagnostics() -> dict[str, bool]:
         "openssl": bool(shutil.which("openssl")),
         "user_systemd": check("systemctl", "--user", "show-environment"),
         "bluez": check("systemctl", "is-active", "--quiet", "bluetooth.service"),
-        "pipewire": check("pw-cli", "info", "0"),
+        "pipewire": check("pw-cli", "info", "0") and bool(shutil.which("pw-dump")),
         "wireplumber": check(
             "systemctl", "--user", "is-active", "--quiet", "wireplumber.service"
         ),

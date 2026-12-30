@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .ledger import Fault, Ledger, integer, lookup, require, signature, uuid
+from .media import allowed
 from .runtime import Database, Runtime
 from .scans import Scans
 
@@ -39,6 +40,9 @@ class Proxy:
         self.stopping: dict[str, tuple[dict, str]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
         self.connect_deadline: dict[str, float] = {}
+        self.playing: dict[str, str] = {}
+        self.announced: dict[str, str] = {}
+        self.endings: set[asyncio.Task] = set()
 
     @contextmanager
     def pending(self, lid: str) -> Iterator[None]:
@@ -139,7 +143,38 @@ class Proxy:
     def acquire(self, b: dict, controller: str) -> dict:
         lease = self.book.acquire(b, controller, self.scans.available() - self.removing)
         self.scans.pause(lease["adapter_id"])
+        self.announce(lease["lease_id"])
         return lease
+
+    def announce(self, lid: str) -> None:
+        """Quarantined leases are retried often but reported once per status."""
+        lease = self.book.get(lid)
+        if self.announced.get(lid) == lease["status"]:
+            return
+        self.announced[lid] = lease["status"]
+        self.emit(
+            "lease.updated",
+            {
+                k: lease[k]
+                for k in (
+                    "device_key",
+                    "speaker_id",
+                    "lease_id",
+                    "generation",
+                    "purpose",
+                    "adapter_id",
+                    "status",
+                    "ttl_s",
+                )
+                if k in lease
+            },
+        )
+
+    def released(self, lid: str) -> None:
+        self.book.released(lid)
+        self.playing.pop(lid, None)
+        self.announce(lid)
+        self.announced.pop(lid, None)
 
     def release(self, lease: dict) -> dict:
         lid = lease["lease_id"]
@@ -148,8 +183,9 @@ class Proxy:
             result = self.book.cancel(lid, lease["device_key"], lease["generation"])
         if result["status"] == "draining" and lid not in self.clean:
             if not self.operation(lid):
-                self.book.released(lid)
+                self.released(lid)
             else:
+                self.announce(lid)
                 for task in self.tasks.get(lid, set()) | (
                     {self.work[lid]} if lid in self.work else set()
                 ):
@@ -192,10 +228,12 @@ class Proxy:
             async with asyncio.timeout(8):
                 if not await self.radio.disconnect(lease["adapter_id"], address):
                     return
-            self.book.released(lid)
+            self.released(lid)
             if lid in self.stopping:
                 self.finish_command(*self.stopping.pop(lid), None)
-            self.speakers.pop(sid, None)
+            code = self.speakers.pop(sid, {}).get("error_code")
+            if code:
+                self.speakers[sid] = {"error_code": code}
             if lease["purpose"] == "playback":
                 self.emit("speaker.updated", self.speaker(sid))
         except Exception:
@@ -407,6 +445,7 @@ class Proxy:
                 "INSERT INTO removed VALUES(?,?,?)", (match, sid, json.dumps(result))
             )
             self.db.execute("DELETE FROM routes WHERE sid=?", (sid,))
+        self.speakers.pop(sid, None)
         self.emit("speaker.removed", {"speaker_id": sid, "route_id": match})
         if unpair and owned:
             self.removing.add(a)
@@ -462,6 +501,9 @@ class Proxy:
             require(type(args["muted"]) is bool)
         if cmd == "play_url":
             require(isinstance(args["url"], str))
+            volume = args.get("volume", 0)
+            require(type(volume) in (float, int) and 0 <= volume <= 1)
+            require(type(args.get("muted", False)) is bool)
         address = self.db.execute(
             "SELECT address FROM routes WHERE sid=?", (sid,)
         ).fetchone()[0]
@@ -476,6 +518,7 @@ class Proxy:
             self.release(lease)
         else:
             if cmd == "play_url":
+                self.playing[lid] = rid
                 for task in self.tasks.get(lid, set()):
                     if not task.cancelling():
                         task.cancel()
@@ -510,16 +553,61 @@ class Proxy:
         async with self.locks.setdefault(lease["lease_id"], asyncio.Lock()):
             await self.execute(lease, address, b)
 
+    def observe(self, lease: dict, rid: str, changes: dict) -> None:
+        """Reports from an earlier track or a closing lease change nothing."""
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        if not self.book.valid(lid) or self.playing.get(lid) != rid:
+            return
+        if changes.get("ended"):
+            task = asyncio.create_task(self.finish_playback(lease, rid, changes))
+            self.endings.add(task)
+            task.add_done_callback(self.endings.discard)
+            return
+        self.speakers.setdefault(sid, {}).update(
+            {k: v for k, v in changes.items() if k in ("volume", "muted", "playback")}
+        )
+        self.emit("speaker.updated", self.speaker(sid))
+
+    async def finish_playback(self, lease: dict, rid: str, changes: dict) -> None:
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        lock = self.locks.get(lid)
+        if not lock:
+            return
+        # Let the play command publish its own result first.
+        async with lock:
+            if self.playing.get(lid) != rid or not self.book.valid(lid):
+                return
+            self.speakers.setdefault(sid, {}).update(
+                playback="idle", error_code=changes["error_code"]
+            )
+            self.emit("speaker.updated", self.speaker(sid))
+            self.release(lease)
+
     async def execute(self, lease: dict, address: str, b: dict) -> None:
         lid = lease["lease_id"]
         sid = lease["speaker_id"]
         a = lease["adapter_id"]
         cmd = b["command"]
+        args = b["args"]
 
         def valid() -> bool:
             return self.book.valid(lid) and a in self.scans.available()
 
+        def current() -> dict:
+            return {
+                "connection": "connected",
+                "lease_id": lid,
+                "generation": lease["generation"],
+                "command_seq": b["command_seq"],
+            }
+
         try:
+            if cmd == "play_url":
+                # Reject before the radio is touched.
+                session = self.runtime.store.session()
+                allowed(args["url"], session.origins if session else [])
             await self.yield_scan(a)
             require(valid(), "lease_expired", 409)
             audio = self.runtime.audio
@@ -540,7 +628,24 @@ class Proxy:
             if cmd != "connect":
                 assert audio
                 require(valid(), "lease_expired", 409)
-                changes = await audio.command(sid, a, address, cmd, b["args"], valid)
+                if cmd == "play_url":
+                    before = self.speaker(sid)
+                    args = {
+                        "volume": before["volume"],
+                        "muted": before["muted"],
+                        **args,
+                    }
+                    state.update(current(), playback="buffering", error_code=None)
+                    self.emit("speaker.updated", self.speaker(sid))
+                changes = await audio.command(
+                    sid,
+                    a,
+                    address,
+                    cmd,
+                    args,
+                    valid,
+                    lambda changes: self.observe(lease, b["request_id"], changes),
+                )
                 require(valid(), "lease_expired", 409)
                 state.update(
                     {
@@ -549,18 +654,15 @@ class Proxy:
                         if k in ("volume", "muted", "playback")
                     }
                 )
-            state.update(
-                connection="connected",
-                lease_id=lid,
-                generation=lease["generation"],
-                command_seq=b["command_seq"],
-            )
+            state.update(current())
             self.emit("speaker.updated", self.speaker(sid))
             self.finish_command(b, sid, None)
         except asyncio.CancelledError:
             expired = self.runtime.clock() >= self.connect_deadline.get(
                 lid, float("inf")
             )
+            if expired:
+                self.speakers.setdefault(sid, {}).update(error_code="timeout")
             self.finish_command(b, sid, "timeout" if expired else "cancelled")
         except Exception as exc:
             code = (
@@ -570,6 +672,14 @@ class Proxy:
                 if isinstance(exc, TimeoutError)
                 else "playback_failed"
             )
+            # The watcher may release an overdue connect before it settles here.
+            overdue = self.runtime.clock() >= self.connect_deadline.get(
+                lid, float("inf")
+            )
+            if overdue or self.book.valid(lid):
+                self.speakers.setdefault(sid, {}).update(
+                    playback="idle", error_code=code
+                )
             self.finish_command(b, sid, code)
             self.release(lease)
         finally:

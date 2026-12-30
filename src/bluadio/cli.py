@@ -18,6 +18,7 @@ from .bluez import BlueZ
 from .discovery import addresses, advertise
 from .host import Host, diagnostics
 from .install import Installer
+from .player import Player
 from .runtime import Database, Runtime
 from .tls import server_context
 
@@ -131,8 +132,20 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         store = Database(path / "state.sqlite")
         try:
+            radio = BlueZ()
+
+            def origins() -> list[str]:
+                session = store.session()
+                return session.origins if session and session.token_hash else []
+
+            player = Player(lambda a: radio.paths.get(a), origins)
             await serve(
-                Runtime(store, time.monotonic, BlueZ()), stop, path, host, port, store
+                Runtime(store, time.monotonic, radio, player),
+                stop,
+                path,
+                host,
+                port,
+                store,
             )
         finally:
             store.db.close()

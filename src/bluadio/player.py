@@ -1,0 +1,407 @@
+"""One MPV process per playback, silent until its output link is verified."""
+
+import asyncio
+import json
+import socket
+from collections.abc import Callable
+from uuid import uuid4
+
+from .graph import Graph, Sink
+from .host import environment
+from .ledger import Fault, require
+from .media import fetch
+
+FORMATS = "mp3,wav,w64,aiff,ogg,flac,aac,mov,mp4,m4a,matroska,webm"
+OBSERVED = ("pause", "core-idle", "paused-for-cache", "volume", "mute")
+Report = Callable[[dict], None]
+EXIT = 5.0
+
+
+def arguments(fd: int, sink: str, volume: float, muted: bool) -> list[str]:
+    return [
+        "mpv",
+        "--no-config",
+        "--idle=yes",
+        "--no-terminal",
+        "--vid=no",
+        "--sid=no",
+        "--force-window=no",
+        "--load-scripts=no",
+        "--osc=no",
+        "--ytdl=no",
+        "--input-default-bindings=no",
+        "--input-media-keys=no",
+        "--resume-playback=no",
+        # Content cannot name another file, stream or playlist entry to open.
+        "--load-unsafe-playlists=no",
+        "--autoload-files=no",
+        "--access-references=no",
+        "--ordered-chapters=no",
+        "--demuxer=lavf",
+        f"--demuxer-lavf-o=format_whitelist=[{FORMATS}]",
+        "--cache=yes",
+        "--demuxer-max-bytes=8MiB",
+        "--demuxer-max-back-bytes=0",
+        "--ao=pipewire",
+        f"--audio-device=pipewire/{sink}",
+        "--audio-fallback-to-null=no",
+        "--volume-max=100",
+        f"--volume={volume * 100:.4f}",
+        f"--mute={'yes' if muted else 'no'}",
+        "--pause=yes",
+        f"--input-ipc-client=fd://{fd}",
+    ]
+
+
+def protected(token: str) -> dict[str, str]:
+    env = environment()
+    for name in ("PIPEWIRE_NODE", "PIPEWIRE_AUTOCONNECT", "PIPEWIRE_ALSA"):
+        env.pop(name, None)
+    # Linger waits out a target that is briefly unlinkable. Without it the session
+    # manager destroys the stream. Our own time limit still ends the wait.
+    env["PIPEWIRE_PROPS"] = (
+        "{ node.dont-fallback=true node.linger=true "
+        "node.dont-reconnect=true node.dont-move=true node.follow-default-target=false state.restore-props=false"
+        f' state.restore-target=false bluadio.playback="{token}" }}'
+    )
+    return env
+
+
+class Playback:
+    def __init__(
+        self,
+        adapter: str,
+        address: str,
+        args: dict,
+        origins: Callable[[], list[str]],
+        valid: Callable[[], bool],
+        report: Report,
+    ):
+        self.adapter = adapter
+        self.address = address
+        self.args = args
+        self.origins = origins
+        self.valid = valid
+        self.report = report
+        self.token = str(uuid4())
+        self.graph = Graph()
+        self.sink: Sink | None = None
+        self.process: asyncio.subprocess.Process | None = None
+        self.writer: asyncio.StreamWriter | None = None
+        self.replies: dict[int, asyncio.Future] = {}
+        self.sequence = 0
+        self.values: dict = {
+            "pause": True,
+            "paused-for-cache": False,
+            "volume": args["volume"] * 100,
+            "mute": args["muted"],
+        }
+        self.sent: dict = {}
+        self.found = asyncio.Event()
+        self.linked = asyncio.Event()
+        self.unlinked = asyncio.Event()
+        self.loaded = asyncio.Event()
+        self.moving = asyncio.Event()
+        self.ended = False
+        self.closed = False
+        self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.task = asyncio.create_task(self.run())
+
+    def snapshot(self) -> dict:
+        v = self.values
+        return {
+            "playback": "paused"
+            if v["pause"]
+            else "buffering"
+            if v["paused-for-cache"]
+            else "playing",
+            "volume": round(v["volume"] / 100, 4),
+            "muted": v["mute"],
+        }
+
+    def inspect(self) -> None:
+        """Called for every graph change, before any later change is read."""
+        if not self.sink:
+            self.sink = self.graph.sink(self.adapter, self.address)
+            if self.sink:
+                self.found.set()
+            return
+        require(self.graph.present(self.sink), "sink_missing")
+        if self.ended:
+            return
+        if self.graph.linked(self.token, self.sink):
+            self.linked.set()
+            self.unlinked.clear()
+        elif self.linked.is_set():
+            self.unlinked.set()
+
+    def finish(self) -> None:
+        """The track is over. Its own report follows, so late commands are moot."""
+        self.ended = True
+        for reply in self.replies.values():
+            if not reply.done():
+                reply.set_result("success")
+
+    async def call(self, *command: object) -> None:
+        if self.ended:
+            return
+        require(self.writer, "playback_failed")
+        assert self.writer
+        self.sequence += 1
+        rid = self.sequence
+        reply = self.replies[rid] = asyncio.get_running_loop().create_future()
+        try:
+            self.writer.write(
+                json.dumps({"command": command, "request_id": rid}).encode() + b"\n"
+            )
+            async with asyncio.timeout(3):
+                require(await reply == "success", "playback_failed")
+        except ConnectionError:
+            raise Fault("playback_failed") from None
+        finally:
+            self.replies.pop(rid, None)
+
+    async def events(self, reader: asyncio.StreamReader) -> None:
+        while line := await reader.readline():
+            message = json.loads(line)
+            if "error" in message:
+                reply = self.replies.get(message.get("request_id"))
+                if reply and not reply.done():
+                    reply.set_result(message["error"])
+                continue
+            event = message.get("event")
+            if event == "file-loaded":
+                self.loaded.set()
+            elif event == "property-change" and message.get("data") is not None:
+                self.values[message["name"]] = message["data"]
+                if message["name"] == "core-idle" and not message["data"]:
+                    self.moving.set()
+                self.publish()
+            elif event == "end-file":
+                self.finish()
+                if message.get("reason") == "eof":
+                    return
+                raise Fault(
+                    "playback_failed" if self.loaded.is_set() else "unsupported_media"
+                )
+        raise Fault("playback_failed")
+
+    def publish(self) -> None:
+        current = self.snapshot()
+        if self.ready.done() and not self.closed and current != self.sent:
+            self.sent = current
+            self.report(current)
+
+    async def feed(self) -> None:
+        assert self.process and self.process.stdin
+        pipe = self.process.stdin
+
+        async def write(chunk: bytes) -> None:
+            try:
+                pipe.write(chunk)
+                await pipe.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                # MPV closed its input. Its own event carries the reason.
+                await asyncio.Event().wait()
+
+        await fetch(self.args["url"], self.origins, write)
+        pipe.close()
+
+    async def conduct(self) -> None:
+        for name in OBSERVED:
+            await self.call("observe_property", 1, name)
+        await self.call("loadfile", "fd://0")
+        async with asyncio.timeout(25):
+            await self.loaded.wait()
+        try:
+            async with asyncio.timeout(5):
+                await self.linked.wait()
+        except TimeoutError:
+            raise Fault("sink_missing") from None
+        require(self.valid(), "lease_expired")
+        await self.call("set_property", "pause", False)
+        async with asyncio.timeout(10):
+            await self.moving.wait()
+        self.start()
+        while True:
+            await self.unlinked.wait()
+            # Normal completion also unlinks, just before its end-file event.
+            await asyncio.sleep(1)
+            require(not self.unlinked.is_set() or self.ended, "sink_missing")
+
+    def start(self) -> None:
+        if not self.ready.done():
+            self.sent = self.snapshot()
+            self.ready.set_result(self.sent)
+
+    async def play(self) -> None:
+        monitor = asyncio.create_task(self.graph.monitor(self.inspect))
+        tasks: set[asyncio.Task] = {monitor}
+        try:
+            found = asyncio.create_task(self.found.wait())
+            tasks.add(found)
+            await asyncio.wait(tasks, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            if monitor.done():
+                monitor.result()
+            require(self.sink, "sink_missing")
+            assert self.sink
+            require(self.valid(), "lease_expired")
+            reader = await self.spawn(self.sink.name)
+            events = asyncio.create_task(self.events(reader))
+            tasks = {
+                monitor,
+                events,
+                asyncio.create_task(self.feed()),
+                asyncio.create_task(self.conduct()),
+            }
+            pending = tasks
+            while True:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                if monitor in done:
+                    monitor.result()
+                failed = next((t for t in done if t.exception()), None)
+                if failed or events in done:
+                    # A removed sink can end MPV with exit code 0. Let the graph
+                    # report it first, and let the radio play its last buffer.
+                    await asyncio.wait({monitor}, timeout=0.5)
+                    if monitor.done():
+                        monitor.result()
+                    if failed:
+                        failed.result()
+                    return
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def spawn(self, sink: str) -> asyncio.StreamReader:
+        ours, theirs = socket.socketpair()
+        try:
+            with theirs:
+                # MPV quits when this private connection closes, even after a crash.
+                self.process = await asyncio.create_subprocess_exec(
+                    *arguments(
+                        theirs.fileno(), sink, self.args["volume"], self.args["muted"]
+                    ),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    pass_fds=[theirs.fileno()],
+                    env=protected(self.token),
+                    cwd="/",
+                )
+            reader, self.writer = await asyncio.open_connection(sock=ours)
+        except BaseException:
+            ours.close()
+            raise
+        return reader
+
+    async def kill(self) -> None:
+        if self.writer:
+            self.writer.close()
+        if self.process:
+            if self.process.returncode is None:
+                self.process.kill()
+            await self.process.wait()
+
+    async def run(self) -> None:
+        code = None
+        try:
+            await self.play()
+        except Fault as exc:
+            code = exc.code
+        except TimeoutError:
+            code = "timeout"
+        except Exception:
+            code = "playback_failed"
+        finally:
+            self.finish()
+            await self.kill()
+            if self.closed:
+                self.ready.cancel()
+        if self.closed:
+            return
+        if not self.ready.done():
+            if code:
+                self.ready.set_exception(Fault(code))
+                return
+            # Shorter than one observation interval, but played to its end.
+            self.values["pause"] = False
+            self.start()
+        self.report({"playback": "idle", "ended": True, "error_code": code})
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.task.cancel()
+        await asyncio.wait({self.task}, timeout=EXIT)
+        if not self.task.done():
+            raise TimeoutError
+        self.ready.cancel()
+        # Cancelling may have interrupted the task's own wait for the process.
+        async with asyncio.timeout(EXIT):
+            await self.kill()
+
+
+class Player:
+    """Audio backend. Only outputs whose routing can be verified may sound."""
+
+    def __init__(
+        self,
+        locate: Callable[[str], str | None],
+        origins: Callable[[], list[str]],
+    ):
+        self.locate = locate
+        self.origins = origins
+        self.active: dict[str, Playback] = {}
+
+    async def command(
+        self,
+        sid: str,
+        adapter: str,
+        address: str,
+        cmd: str,
+        args: dict,
+        valid: Callable[[], bool],
+        report: Report,
+    ) -> dict:
+        if cmd == "play_url":
+            await self.stop(sid)
+            path = self.locate(adapter)
+            if not path:
+                raise Fault("sink_missing")
+            require(valid(), "lease_expired")
+            current = self.active[sid] = Playback(
+                path, address, args, self.origins, valid, report
+            )
+            try:
+                return await current.ready
+            except BaseException:
+                await self.stop(sid)
+                raise
+        playback = self.active.get(sid)
+        if cmd in ("pause", "resume"):
+            if not playback:
+                raise Fault("playback_failed")
+            await playback.call("set_property", "pause", cmd == "pause")
+            if playback.ended:
+                return {}
+            playback.values["pause"] = cmd == "pause"
+            return playback.snapshot()
+        if cmd == "volume_set":
+            if playback:
+                await playback.call("set_property", "volume", args["volume"] * 100)
+            return {"volume": args["volume"]}
+        if playback:
+            await playback.call("set_property", "mute", args["muted"])
+        return {"muted": args["muted"]}
+
+    async def stop(self, speaker_id: str) -> None:
+        """Returns only after the process has gone. Otherwise the lease stays."""
+        playback = self.active.get(speaker_id)
+        if playback:
+            await playback.close()
+            if self.active.get(speaker_id) is playback:
+                del self.active[speaker_id]
