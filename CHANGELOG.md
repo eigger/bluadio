@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.0 · 2026-12-30 · API v1
+
+- Report normal track completion for automatic queue advance. Integration 0.3.0 can pause music for speech and restore it afterwards.
+- Add Flat, Voice and Bass sound modes. Older clients keep the original playback behavior.
 - Report failed seeks without releasing the playback lease. Notify clients when seeking becomes available or unavailable.
 
 ## 0.4.0 · 2026-12-30 · API v1
