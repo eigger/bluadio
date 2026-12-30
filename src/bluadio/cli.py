@@ -14,6 +14,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .api import Control
+from .bluez import BlueZ
 from .discovery import addresses, advertise
 from .host import Host, diagnostics
 from .install import Installer
@@ -130,7 +131,9 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         store = Database(path / "state.sqlite")
         try:
-            await serve(Runtime(store, time.monotonic), stop, path, host, port, store)
+            await serve(
+                Runtime(store, time.monotonic, BlueZ()), stop, path, host, port, store
+            )
         finally:
             store.db.close()
 

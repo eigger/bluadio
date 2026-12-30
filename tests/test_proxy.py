@@ -1,0 +1,321 @@
+import asyncio
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from bluadio.ledger import Fault
+from bluadio.proxy import Proxy
+from bluadio.runtime import Database, Runtime, Session
+from bluadio.scans import device_key
+
+
+def uid():
+    return str(uuid4())
+
+
+class Fake:
+    def __init__(self):
+        self.available = ["onboard", "usb"]
+        self.started = []
+        self.pairs = []
+        self.connections = []
+        self.removed = []
+        self.confirm = True
+        self.new = True
+        self.plays = []
+        self.gate = asyncio.Event()
+        self.gate.set()
+
+    async def adapters(self):
+        return [
+            {
+                "adapter_id": a,
+                "available": True,
+                "transport": a,
+                "capacity": 1,
+                "name": a,
+            }
+            for a in self.available
+        ]
+
+    async def scan(self, a, observe):
+        self.started.append(a)
+        observe({"name": "Room", "address": "12:34:56:78:90:AB", "sink": True})
+        await asyncio.Event().wait()
+
+    async def pair(self, a, address, valid):
+        assert valid()
+        self.pairs.append((a, address))
+        await self.gate.wait()
+        return self.new
+
+    async def connect(self, a, address, valid):
+        assert valid()
+        self.connections.append((a, address))
+        await self.gate.wait()
+
+    async def disconnect(self, a, address):
+        return self.confirm
+
+    async def remove(self, a, address):
+        self.removed.append((a, address))
+
+    async def command(self, sid, a, address, cmd, args, valid):
+        assert valid()
+        if cmd == "play_url":
+            self.plays.append(sid)
+            return {"playback": "playing"}
+        return {}
+
+    async def stop(self, sid):
+        pass
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+async def lab(tmp_path):
+    systems = []
+    controller = uid()
+
+    async def make():
+        db = Database(tmp_path / uid())
+        db.save(Session(controller, bytes(32), "test", []))
+        fake = Fake()
+        now = [0]
+        events = []
+        rt = Runtime(db, lambda: now[0], fake, fake)
+        p = Proxy(rt, lambda k, d: events.append((k, d)))
+        await p.refresh()
+        systems.append(p)
+        return SimpleNamespace(
+            p=p, radio=fake, clock=now, events=events, controller=controller, db=db
+        )
+
+    yield make
+    for p in systems:
+        await p.stop()
+        p.db.close()
+
+
+def lease(x, gen=1, **extra):
+    return dict(
+        {
+            "request_id": uid(),
+            "controller_id": x.controller,
+            "device_key": device_key(bytes(32), "12:34:56:78:90:AB"),
+            "speaker_id": uid(),
+            "adapter_id": "onboard",
+            "bridge_id": x.db.identity(),
+            "purpose": "pair",
+            "lease_id": uid(),
+            "generation": gen,
+        },
+        **extra,
+    )
+
+
+async def candidate(x):
+    scan = x.p.scans.start({"onboard"})
+    await asyncio.sleep(0)
+    return x.p.scans.result(scan)["candidates"][0]
+
+
+async def submit(x, grant):
+    c = await candidate(x)
+    x.p.acquire(grant, x.controller)
+    b = {k: grant[k] for k in ("lease_id", "generation", "device_key", "speaker_id")}
+    b.update(
+        request_id=uid(),
+        scan_id=c["scan_id"],
+        candidate_id=c["candidate_id"],
+        name_revision=1,
+        display_name=" 방 ",
+    )
+    result = x.p.pair(b, None)
+    assert x.p.pair(b, None) == result
+    return b, result["job_id"]
+
+
+async def register(x, sid=None):
+    grant = lease(x, speaker_id=sid or uid())
+    b, j = await submit(x, grant)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.job(j)["status"] == "succeeded"
+    assert (await x.p.wait_release(grant["lease_id"]))["termination_confirmed"]
+    return lease(
+        x,
+        2,
+        speaker_id=grant["speaker_id"],
+        purpose="playback",
+        route_id=x.p.job(j)["route_id"],
+    )
+
+
+def command(grant, n=1, cmd="play_url"):
+    return {
+        "lease_id": grant["lease_id"],
+        "generation": grant["generation"],
+        "request_id": uid(),
+        "command_seq": n,
+        "command": cmd,
+        "args": {"url": "https://ha.example/secret-url"} if cmd == "play_url" else {},
+    }
+
+
+async def test_discovery(lab):
+    x = await lab()
+    p = x.p
+    p.tick(True, False)
+    assert not p.scans.tasks
+    p.tick(True, True)
+    x.clock[0] = 4
+    p.tick(True, True)
+    c = await candidate(x)
+    assert sorted(x.radio.started) == ["onboard", "usb"]
+    assert len(p.state()["candidates"]) == 3
+    assert "12:34:56" not in json.dumps(p.state())
+    p.tick(False, True)
+    assert p.state()["candidates"] == [c]
+    x.clock[0] += 600
+    p.tick(False, False)
+    assert not p.state()["candidates"]
+    assert not x.radio.connections and not x.radio.pairs and not x.radio.plays
+
+
+async def test_tombstone_busy_renew(lab):
+    x = await lab()
+    p = x.p
+    grant = lease(x)
+    p.book.cancel(grant["lease_id"], grant["device_key"], 1)
+    with pytest.raises(Fault):
+        p.acquire(grant, x.controller)
+    current = lease(x, 2)
+    p.acquire(current, x.controller)
+    rejected = lease(x, 3, device_key="af" * 32)
+    with pytest.raises(Fault, match="busy"):
+        p.acquire(rejected, x.controller)
+    x.clock[0] = 5
+    assert p.book.renew(current["lease_id"], current)["ttl_s"] == 15
+    x.clock[0] = 20
+    with pytest.raises(Fault):
+        p.book.renew(current["lease_id"], current)
+    p.tick(False, False)
+    with pytest.raises(Fault, match="busy"):
+        p.acquire(rejected, x.controller)
+    with pytest.raises(Fault, match="stale_generation"):
+        p.acquire(lease(x, 2), x.controller)
+
+
+async def test_route_retry_and_delete(lab):
+    x = await lab()
+    grant = await register(x)
+    sid = grant["speaker_id"]
+    assert x.p.speaker(sid)["name"] == "방"
+    assert len(x.radio.pairs) == 1
+    with pytest.raises(Fault, match="route_mismatch"):
+        x.p.edit(sid, uid(), {})
+    assert (
+        x.p.edit(sid, grant["route_id"], {"name_revision": 2, "display_name": None})[
+            "name"
+        ]
+        == "Room"
+    )
+    result = await x.p.delete(sid, grant["route_id"], True)
+    assert result == await x.p.delete(sid, grant["route_id"], True)
+    assert len(x.radio.removed) == 1
+    with pytest.raises(Fault):
+        x.p.acquire(grant, x.controller)
+
+
+async def test_existing_bond(lab):
+    x = await lab()
+    x.radio.new = False
+    grant = await register(x)
+    await x.p.delete(grant["speaker_id"], grant["route_id"], True)
+    assert not x.radio.removed
+
+
+async def test_wrong_candidate_expiry(lab):
+    x = await lab()
+    c = await candidate(x)
+    grant = lease(x, adapter_id="usb")
+    x.p.acquire(grant, x.controller)
+    with pytest.raises(Fault, match="candidate_expired"):
+        x.p.pair(
+            dict(
+                grant,
+                scan_id=c["scan_id"],
+                candidate_id=c["candidate_id"],
+                request_id=uid(),
+            ),
+            None,
+        )
+    assert not x.radio.pairs
+
+
+async def test_replay_and_restart(lab):
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    p.acquire(grant, x.controller)
+    sid = grant["speaker_id"]
+    b = command(grant)
+    receipt = p.command(sid, b)
+    await p.work[grant["lease_id"]]
+    assert receipt == p.command(sid, b)
+    with pytest.raises(Fault, match="request_conflict"):
+        p.command(sid, dict(b, command="stop"))
+    with pytest.raises(Fault, match="stale_command"):
+        p.command(sid, command(grant))
+    assert x.radio.plays == [sid]
+    assert "secret-url" not in "".join(x.db.db.iterdump())
+    restarted = Proxy(p.runtime, lambda *a: None)
+    assert restarted.book.get(grant["lease_id"])["status"] == "draining"
+    assert restarted.command(sid, b) == receipt
+    await restarted.stop()
+    assert x.radio.plays == [sid]
+
+
+async def test_cancel_connect(lab):
+    x = await lab()
+    grant = await register(x)
+    p = x.p
+    p.acquire(grant, x.controller)
+    sid = grant["speaker_id"]
+    x.radio.gate.clear()
+    p.command(sid, command(grant))
+    await asyncio.sleep(0)
+    assert len(x.radio.connections) == 1
+    x.radio.confirm = False
+    p.command(sid, command(grant, 3, "stop"))
+    assert (await p.wait_release(grant["lease_id"]))["status"] == "draining"
+    with pytest.raises(Fault):
+        p.command(sid, command(grant, 2))
+    with pytest.raises(Fault, match="busy"):
+        p.acquire(lease(x, 3, speaker_id=sid), x.controller)
+    x.radio.confirm = True
+    p.tick(False, False)
+    assert (await p.wait_release(grant["lease_id"]))["termination_confirmed"]
+    assert not x.radio.plays
+
+
+async def test_three_proxies(lab):
+    nodes = [await lab() for _ in range(3)]
+    sid = uid()
+    leases = [await register(x, sid) for x in nodes]
+    assert len({grant["device_key"] for grant in leases}) == 1
+    owner = nodes[0]
+    active = leases[0]
+    owner.p.acquire(active, owner.controller)
+    for x in nodes[1:]:
+        with pytest.raises(Fault):
+            x.p.acquire(active, x.controller)
+        with pytest.raises(Fault):
+            x.p.command(sid, command(active))
+    owner.p.command(sid, command(active))
+    await owner.p.work[active["lease_id"]]
+    assert [len(x.radio.plays) for x in nodes] == [1, 0, 0]

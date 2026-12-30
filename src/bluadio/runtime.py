@@ -1,4 +1,4 @@
-import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -19,6 +19,7 @@ class Session:
 
 
 class Store(Protocol):
+    def accepts(self, controller: str, secret: bytes) -> bool: ...
     def session(self) -> Session | None: ...
     def save(self, session: Session) -> None: ...
     def discovery(self, enabled: bool | None = None) -> bool: ...
@@ -26,15 +27,29 @@ class Store(Protocol):
 
 
 class Bluetooth(Protocol):
-    async def scan(self, adapter_id: str, duration: float) -> list[dict]: ...
-    async def pair(self, adapter_id: str, candidate_id: str) -> None: ...
-    async def connect(self, adapter_id: str, speaker_id: str) -> None: ...
+    async def adapters(self) -> list[dict]: ...
+    async def scan(self, adapter: str, observe: Callable[[dict], None]) -> None: ...
+    async def pair(
+        self, adapter: str, address: str, valid: Callable[[], bool]
+    ) -> bool: ...
+    async def connect(
+        self, adapter: str, address: str, valid: Callable[[], bool]
+    ) -> None: ...
+    async def disconnect(self, adapter: str, address: str) -> bool: ...
+    async def remove(self, adapter: str, address: str) -> None: ...
+    async def close(self) -> None: ...
 
 
 class Audio(Protocol):
-    async def play(
-        self, speaker_id: str, node: str, source: asyncio.StreamReader
-    ) -> None: ...
+    async def command(
+        self,
+        sid: str,
+        adapter: str,
+        address: str,
+        cmd: str,
+        args: dict,
+        valid: Callable[[], bool],
+    ) -> dict: ...
     async def stop(self, speaker_id: str) -> None: ...
 
 
@@ -78,7 +93,7 @@ class Database:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 2:
+                if version > 3:
                     raise RuntimeError(
                         "Newer database schema. Restore the matching service version."
                     )
@@ -95,7 +110,18 @@ class Database:
                     self.db.execute(
                         "CREATE TABLE session(id INTEGER PRIMARY KEY CHECK(id=1),controller TEXT NOT NULL,secret BLOB NOT NULL,token_hash TEXT NOT NULL,origins TEXT NOT NULL)"
                     )
-                    self.db.execute("PRAGMA user_version=2")
+                if version < 3:
+                    for sql in (
+                        "CREATE TABLE routes(sid TEXT PRIMARY KEY, device TEXT UNIQUE NOT NULL, body TEXT NOT NULL, address TEXT NOT NULL, owned INTEGER NOT NULL)",
+                        "CREATE TABLE removed(route TEXT PRIMARY KEY,sid TEXT NOT NULL,result TEXT NOT NULL)",
+                        "CREATE TABLE generations(device TEXT PRIMARY KEY, high INTEGER NOT NULL)",
+                        "CREATE TABLE operations(lid TEXT PRIMARY KEY, address TEXT NOT NULL, sequence INTEGER NOT NULL, rid TEXT NOT NULL)",
+                        "CREATE TABLE leases(id TEXT PRIMARY KEY, status TEXT NOT NULL,body TEXT NOT NULL)",
+                        "CREATE TABLE requests(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, job TEXT UNIQUE)",
+                        "ALTER TABLE identity ADD COLUMN owner_hash TEXT",
+                    ):
+                        self.db.execute(sql)
+                    self.db.execute("PRAGMA user_version=3")
         except BaseException:
             self.db.close()
             raise
@@ -111,8 +137,29 @@ class Database:
         ).fetchone()
         return Session(row[0], row[1], row[2], json.loads(row[3])) if row else None
 
+    def accepts(self, controller: str, secret: bytes) -> bool:
+        owner = self.db.execute(
+            "SELECT owner_hash FROM identity WHERE id=1"
+        ).fetchone()[0]
+        return (
+            owner is None
+            or owner == hashlib.sha256(controller.encode() + secret).hexdigest()
+        )
+
     def save(self, session: Session) -> None:
         with self.db:
+            if not self.accepts(session.controller, session.secret):
+                raise RuntimeError(
+                    "Controller mismatch. Restore the original credentials."
+                )
+            self.db.execute(
+                "UPDATE identity SET owner_hash=? WHERE id=1",
+                (
+                    hashlib.sha256(
+                        session.controller.encode() + session.secret
+                    ).hexdigest(),
+                ),
+            )
             result = self.db.execute(
                 """INSERT INTO session VALUES(1,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, origins=excluded.origins

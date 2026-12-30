@@ -11,7 +11,9 @@ from uuid import UUID, uuid4
 from aiohttp import web
 from yarl import URL
 
-from .runtime import Runtime, Session
+from .ledger import Fault, require
+from .proxy import Proxy
+from .runtime import Database, Runtime, Session
 
 
 def origins(values: object) -> list[str]:
@@ -53,6 +55,13 @@ class Control:
         self.enabled = runtime.store.discovery()
         self.seq = 0
         self.epoch = str(uuid4())
+        self.queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
+        self.background: list[asyncio.Task] = []
+        self.proxy = (
+            Proxy(runtime, self.emit)
+            if runtime.bluetooth and isinstance(runtime.store, Database)
+            else None
+        )
 
     def issue(self) -> str:
         code = secrets.token_urlsafe(12)
@@ -82,9 +91,13 @@ class Control:
         self.attempts -= 1
         if not secrets.compare_digest(self.code_hash, digest(code)):
             return error(401, "unauthorized")
-        if self.session and (
-            self.session.controller != controller
-            or not secrets.compare_digest(self.session.secret, secret)
+        if (
+            not self.runtime.store.accepts(controller, secret)
+            or self.session
+            and (
+                self.session.controller != controller
+                or not secrets.compare_digest(self.session.secret, secret)
+            )
         ):
             return error(403, "forbidden")
         self.attempts = 0
@@ -116,6 +129,8 @@ class Control:
         await self.disconnect_clients()
 
     async def disconnect_clients(self) -> None:
+        if self.proxy:
+            await self.proxy.stop()
         await asyncio.gather(*(ws.close(code=1008) for ws in tuple(self.clients)))
 
     def state(self) -> dict:
@@ -133,6 +148,7 @@ class Control:
             "candidates": [],
             "leases": [],
             "maintenance": False,
+            **(self.proxy.state() if self.proxy else {}),
         }
 
     def event(self, kind: str, data: dict) -> dict:
@@ -171,12 +187,9 @@ class Control:
                 return error(422, "invalid_argument")
             if enabled != self.enabled:
                 self.enabled = self.runtime.store.discovery(enabled)
-                self.seq += 1
-                event = self.event("discovery.settings", {"enabled": enabled})
-                await asyncio.gather(
-                    *(ws.send_json(event) for ws in tuple(self.clients)),
-                    return_exceptions=True,
-                )
+                self.emit("discovery.settings", {"enabled": enabled})
+                if self.proxy:
+                    self.proxy.tick(enabled, bool(self.clients))
             return web.json_response({"enabled": enabled})
         ws = web.WebSocketResponse(heartbeat=30, timeout=2)
         await ws.prepare(r)
@@ -184,13 +197,143 @@ class Control:
             await ws.close(code=1008)
             return ws
         self.clients.add(ws)
+        queue: asyncio.Queue = asyncio.Queue(128)
+        self.queues[ws] = queue
+        queue.put_nowait(self.event("snapshot", self.state()))
+        sender = asyncio.create_task(self.send(ws, queue))
         try:
-            await ws.send_json(self.event("snapshot", self.state()))
             async for _ in ws:
                 await ws.close(code=1008)
         finally:
             self.clients.discard(ws)
+            self.queues.pop(ws, None)
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
         return ws
+
+    def emit(self, kind: str, data: dict) -> None:
+        self.seq += 1
+        msg = self.event(kind, data)
+        for ws, q in tuple(self.queues.items()):
+            if q.full():
+                del self.queues[ws]
+                asyncio.create_task(ws.close(code=1013))
+            else:
+                q.put_nowait(msg)
+
+    async def send(self, ws: web.WebSocketResponse, queue: asyncio.Queue) -> None:
+        try:
+            while True:
+                await ws.send_json(await queue.get())
+        except (ConnectionError, RuntimeError):
+            await ws.close()
+
+    async def start(self, app: web.Application) -> None:
+        if self.proxy:
+            self.background = [
+                asyncio.create_task(self.proxy.monitor()),
+                asyncio.create_task(self.watch()),
+            ]
+
+    async def watch(self) -> None:
+        assert self.proxy
+        while True:
+            self.proxy.tick(
+                self.enabled,
+                bool(self.clients and self.session and self.session.token_hash),
+            )
+            await asyncio.sleep(0.2)
+
+    async def shutdown(self, app: web.Application) -> None:
+        for task in self.background:
+            task.cancel()
+        await asyncio.gather(*self.background, return_exceptions=True)
+        await self.close(app)
+        if self.proxy:
+            await self.proxy.radio.close()
+
+    async def service(self, r: web.Request) -> web.Response:
+        if not self.authorized(r):
+            return error(401, "unauthorized")
+        p = self.proxy
+        if not p:
+            return error(409, "adapter_unavailable")
+        b: dict = {}
+        try:
+            if r.method in ("POST", "PUT", "PATCH"):
+                data = await r.json()
+                require(isinstance(data, dict))
+                b = data
+            if not self.authorized(r) or not self.session:
+                return error(401, "unauthorized")
+            p.tick(self.enabled, bool(self.clients))
+            resource = r.path.split("/")[2]
+            method = r.method
+            ident = r.match_info.get("id", "")
+            match = r.headers.get("If-Match")
+            if match:
+                require(
+                    len(match) == 38 and match[0] == match[-1] == '"',
+                    "route_mismatch",
+                    412,
+                )
+                match = match[1:-1]
+            if resource == "requests":
+                result = p.book.request(ident)
+                if not result:
+                    raise Fault("not_found", 404)
+                return web.json_response(result)
+            if resource == "scans":
+                if method == "POST":
+                    available = p.scans.available() - p.busy()
+                    if "adapter_id" in b:
+                        available &= {b["adapter_id"]}
+                    return web.json_response(
+                        {"scan_id": p.scans.start(available)}, status=202
+                    )
+                if method == "GET":
+                    return web.json_response(p.scans.result(ident))
+                p.scans.cancel(ident)
+                return web.Response(status=204)
+            if resource == "leases":
+                if method == "POST":
+                    return web.json_response(
+                        p.acquire(b, self.session.controller), status=201
+                    )
+                if method == "GET":
+                    return web.json_response(p.book.get(ident))
+                if method == "PUT":
+                    return web.json_response(p.book.renew(ident, b))
+                lease = p.book.cancel(
+                    ident, r.query["device_key"], int(r.query["generation"])
+                )
+                p.release(lease)
+                result = await p.wait_release(ident)
+                return web.json_response(
+                    result, status=202 if result["status"] == "draining" else 200
+                )
+            if resource == "pairings":
+                if method == "POST":
+                    return web.json_response(p.pair(b, match), status=202)
+                result = p.job(ident)
+                if method == "DELETE" and result["status"] == "pending":
+                    lid = result["lease_id"]
+                    p.release(p.book.get(lid))
+                    await p.wait_release(lid)
+                return web.json_response(p.job(ident))
+            if method == "POST":
+                return web.json_response(p.command(ident, b), status=202)
+            if method == "PATCH":
+                return web.json_response(p.edit(ident, match, b))
+            unpair = r.query.get("unpair", "false")
+            require(unpair in ("true", "false"))
+            return web.json_response(await p.delete(ident, match, unpair == "true"))
+        except (ValueError, KeyError, TypeError, Fault) as exc:
+            fault = exc if isinstance(exc, Fault) else Fault("invalid_argument", 422)
+            payload = {"error_code": fault.code, "retryable": False}
+            if isinstance(b.get("request_id"), str) and len(b["request_id"]) == 36:
+                payload["request_id"] = b["request_id"]
+            return web.json_response(payload, status=fault.status)
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=8192)
@@ -200,7 +343,17 @@ class Control:
         app.router.add_get("/v1/state", self.handle, allow_head=False)
         app.router.add_get("/v1/events", self.handle, allow_head=False)
         app.router.add_delete("/v1/session", self.handle)
-        app.on_shutdown.append(self.close)
+        for name in ("scans", "pairings", "leases"):
+            app.router.add_post("/v1/" + name, self.service)
+            app.router.add_get("/v1/" + name + "/{id}", self.service, allow_head=False)
+            app.router.add_delete("/v1/" + name + "/{id}", self.service)
+        app.router.add_put("/v1/leases/{id}", self.service)
+        app.router.add_get("/v1/requests/{id}", self.service, allow_head=False)
+        app.router.add_post("/v1/speakers/{id}/commands", self.service)
+        app.router.add_delete("/v1/speakers/{id}", self.service)
+        app.router.add_patch("/v1/speakers/{id}", self.service)
+        app.on_startup.append(self.start)
+        app.on_shutdown.append(self.shutdown)
         return app
 
 
