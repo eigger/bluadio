@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import time
 from dataclasses import replace
+from datetime import datetime
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -770,8 +771,45 @@ async def test_every_registered_controller_may_update(tmp_path, keys, old):
                 {"request_id": RID},
             )
             await s.api.updates.task
+            await s.api.updates.poll()
+            assert (await call("POST", "update/check", "", {}))[0] == 401
+            assert (await call("POST", "update/check", token, {"url": "x"}))[0] == 422
         await server.close()
         s.db.db.close()
+
+
+async def test_check_on_request_keeps_last_result(tmp_path, keys):
+    async with Feed(keys[0][0]) as feed:
+        lab = Lab(tmp_path, Trust(feed.url, (keys[0][1],)))
+        s = Service(lab)
+        m = s.api.updates
+        assert m.public()["checked_at"] is None and 5 <= m.next_check <= 30
+        # Without a result, a failure is retried soon.
+        files, feed.files = feed.files, {}
+        report = await m.refresh()
+        assert report["check_error"] == "download_failed"
+        assert report["checked_at"] is None and m.next_check == 600
+        feed.files = files
+        count = len(feed.requests)
+        first, second = await asyncio.gather(m.refresh(), m.refresh())
+        assert first == second and len(feed.requests) == count + 2
+        assert first["latest_version"] == "2.0.0" and first["check_error"] is None
+        assert datetime.fromisoformat(first["checked_at"]).tzinfo
+        assert m.next_check == 6 * 3600
+        assert s.events[-1] == ("update.updated", first)
+        # A later failure keeps the version and the time it was confirmed.
+        feed.files = {}
+        s.clock[0] = 100.0
+        failed = await m.refresh()
+        assert failed == dict(first, check_error="download_failed")
+        assert s.events[-1] == ("update.updated", failed)
+        assert m.next_check == 100 + 6 * 3600
+        # Nothing is fetched while an update is running.
+        count = len(feed.requests)
+        s.api.proxy.maintenance = True
+        assert await m.refresh() == failed and len(feed.requests) == count
+        await m.close()
+    s.db.db.close()
 
 
 def test_public_shape_matches_contract(lab):
@@ -781,6 +819,8 @@ def test_public_shape_matches_contract(lab):
     s = Service(lab)
     expected = fixture["http"]["GET /v1/update"]["response"]
     assert s.api.updates.public().keys() == expected.keys()
+    checked = fixture["http"]["POST /v1/update/check"]["response"]
+    assert checked.keys() == expected.keys()
     s.db.db.close()
 
 
@@ -939,6 +979,7 @@ async def test_every_status_is_announced(tmp_path, keys):
         lab.updater.apply()
         await s.api.updates.poll()
         assert [e[1]["status"] for e in s.events] == [
+            "idle",  # The release check.
             "pending",
             "installing",
             "succeeded",

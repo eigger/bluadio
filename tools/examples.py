@@ -182,20 +182,20 @@ add(
     "requests/{request_id}",
     {"kind": "command", "status": "succeeded", "lease_id": lease, "error_code": None},
 )
-add(
-    "GET",
-    "update",
-    {
-        "installed_version": state["service_version"],
-        "deployment": "standalone",
-        "latest_version": None,
-        "supported_api_majors": [1],
-        "release_url": None,
-        "request_id": None,
-        "status": "idle",
-        "error_code": None,
-    },
-)
+report = {
+    "installed_version": state["service_version"],
+    "deployment": "standalone",
+    "latest_version": None,
+    "supported_api_majors": [1],
+    "release_url": None,
+    "request_id": None,
+    "status": "idle",
+    "error_code": None,
+    "checked_at": None,
+    "check_error": None,
+}
+add("GET", "update", report)
+add("POST", "update/check", report, 200, {})
 add(
     "POST",
     "update",

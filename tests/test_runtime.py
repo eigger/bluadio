@@ -17,7 +17,7 @@ def test_examples():
             Path("DESIGN.md").read_text(encoding="utf8"),
         )
     )
-    assert len(paths) == 22
+    assert len(paths) == 23
     assert paths == data["http"].keys()
     assert data["events"][0]["data"] == data["http"]["GET /v1/state"]["response"]
     assert [e["seq"] for e in data["gap"]] == [0, 2]

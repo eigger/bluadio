@@ -5,6 +5,7 @@ import random
 import sqlite3
 import subprocess
 from collections.abc import Callable
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from .ledger import Fault, require, signature, uuid
@@ -12,7 +13,9 @@ from .proxy import Proxy
 from .release import Offer
 from .update import FINAL, Updater
 
-DAY = 86400.0
+CHECK_INTERVAL = 6 * 3600.0
+# Without any result yet, for example while the network starts, retry sooner.
+FIRST_RETRY = 600.0
 # A finished result stays visible this long, then the status is idle again.
 SHOWN = 600.0
 
@@ -25,10 +28,13 @@ class Maintenance:
         self.proxy = proxy
         self.emit = emit
         self.offer: Offer | None = None
+        self.checked_at: str | None = None
+        self.check_error: str | None = None
+        self.checking: asyncio.Task[Offer] | None = None
         self.task: asyncio.Task | None = None
         self.job: dict | None = None
         self.status = ""
-        self.next_check = proxy.runtime.clock() + random.uniform(60, 600)
+        self.next_check = proxy.runtime.clock() + random.uniform(5, 30)
         self.next_launch = proxy.runtime.clock() + 120
         updater.interrupted()
         job = updater.job()
@@ -79,12 +85,41 @@ class Maintenance:
             "request_id": job["request_id"] if job else None,
             "status": job["status"] if job and shown else "idle",
             "error_code": job["error_code"] if job else None,
+            "checked_at": self.checked_at,
+            "check_error": self.check_error,
         }
 
     async def check(self) -> Offer:
-        self.next_check = self.proxy.runtime.clock() + DAY
-        self.offer = await self.updater.check()
-        return self.offer
+        """Callers that arrive during a check share its result."""
+        if not self.checking or self.checking.done():
+            self.checking = asyncio.create_task(self.fetch())
+        return await asyncio.shield(self.checking)
+
+    async def fetch(self) -> Offer:
+        self.next_check = self.proxy.runtime.clock() + CHECK_INTERVAL
+        try:
+            offer = await self.updater.check()
+        except (Fault, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            # Keep the last known offer and the time it was confirmed.
+            self.check_error = exc.code if isinstance(exc, Fault) else "check_failed"
+            if not self.offer:
+                self.next_check = self.proxy.runtime.clock() + FIRST_RETRY
+            self.emit("update.updated", self.public())
+            raise
+        self.offer = offer
+        self.checked_at = datetime.now(UTC).isoformat(timespec="seconds")
+        self.check_error = None
+        self.emit("update.updated", self.public())
+        return offer
+
+    async def refresh(self) -> dict:
+        """A failed check is part of the report, not a failed request."""
+        if not self.proxy.maintenance:
+            try:
+                await self.check()
+            except (Fault, RuntimeError, OSError, subprocess.SubprocessError):
+                pass
+        return self.public()
 
     def request(self, body: dict) -> dict:
         """An authenticated remote request can only pick the offered version."""
@@ -192,9 +227,7 @@ class Maintenance:
                     and not self.proxy.maintenance
                     and self.proxy.runtime.clock() >= self.next_check
                 ):
-                    before = self.offer
-                    if await self.check() != before:
-                        self.emit("update.updated", self.public())
+                    await self.check()
             except (
                 Fault,
                 RuntimeError,
@@ -207,6 +240,7 @@ class Maintenance:
             await asyncio.sleep(1)
 
     async def close(self) -> None:
-        if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        for task in (self.checking, self.task):
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
