@@ -22,7 +22,9 @@ Run `uv run --locked python tools/audio_smoke.py --memory` separately on the tar
 
 On Linux ARM64 run `sh tools/build-linux.sh` and `.venv/bin/python tools/package_smoke.py`. The test deletes the temporary key and archive. A development build uses a synthetic stable manifest version to exercise parsing. It cannot pass the candidate tag check. Never distribute these files.
 
-The manual ARM64 package workflow runs both tests and uploads the archive as a workflow artifact. From main with a tag it can also create a draft. A beta tag makes an unsigned prerelease with `.github/release-notes-beta.md`. A stable tag uses `.github/release-notes.md` and is signed without a separate approval. The key is available only to jobs on main. Publishing stays a separate manual step.
+To release, merge the version, `uv.lock`, `CHANGELOG.md` and `.github/release-notes.md` to main. Then publish a GitHub release with a new tag such as `v0.6.0` on main. Publishing starts the Release workflow, which runs both tests, signs a stable version and attaches the files. Leave the description empty to use the notes from the repository.
+
+The release is marked as a pre-release until its files are attached, so users keep getting the previous version. A stable tag then becomes the latest release. A beta tag such as `v0.6.0b1` is not signed and stays a pre-release. After a failure, rerun the failed jobs or run the workflow from main with the tag. A tag cannot be moved or deleted, so fix a wrong version with a new one. The signing key is available only to jobs on main. Run the workflow without a tag for a trial build of any branch.
 
 The owner runs `sh tools/new-key.sh` once to create the signing key and commits the `tools/trust.json` it writes. A stable version cannot be packed without that file. Build one locally with `BLUADIO_TRUST=tools/trust.json sh tools/build-linux.sh`.
 

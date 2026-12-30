@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 · 2026-12-30 · API v1
+
 - Check for updates every 6 hours instead of every 24, and within 30 seconds of starting. Home Assistant no longer shows **Unknown** for up to 10 minutes after an update.
 - Add `POST /v1/update/check`, so a refresh in Home Assistant checks for a new release at once. Report when the last check succeeded and whether the latest one failed. A failed check keeps the last result.
 

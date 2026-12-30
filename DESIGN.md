@@ -225,7 +225,7 @@ logs, monitor, history, debug는 읽기 전용이다. Bluetooth 주소는 마지
 |---|---|
 | .github/workflows/ci.yml | PR, 실제 기본 브랜치 push, 수동, 주간 실행. Ruff 검사·포맷, mypy, pytest, 지원 Python 하한과 최신 지원 조합, 최소 의존성, pip check와 wheel 설치 시험 |
 | .github/workflows/audio.yml | PR·기본 브랜치·수동. 격리된 D-Bus, PipeWire와 가짜 출력에서 B05·B06 검증. 전용 장치 작업은 신뢰한 커밋만 수동 실행하며 공개 PR 코드를 직접 실행하지 않는다. |
-| .github/workflows/release.yml | 승인된 후보 SHA로 수동 실행. 태그와 패키지 버전 검증, 지원 아키텍처별 번들 생성·설치 시험, 보호된 서명 작업과 draft 첨부를 분리한다. 서명 작업은 main에서만 실행한다. 공개는 후보 검수 후 별도 단계다. |
+| .github/workflows/release.yml | GitHub에서 릴리스를 게시하면 시작한다. 태그가 main의 커밋인지, 패키지 버전과 맞는지 확인하고 번들 생성·설치 시험, 보호된 서명, 파일 첨부를 분리한다. 태그를 비우고 수동 실행하면 시험 빌드만 한다. |
 | .github/dependabot.yml | GitHub Actions와 Python 의존성을 주 단위로 확인한다. 런타임 변경은 실제 설치와 오디오 회귀 검사를 거친다. |
 | .github/workflows/dependabot-auto-merge.yml | main 대상 Dependabot PR의 patch·minor 갱신만 필수 검사 통과 후 스쿼시 병합을 예약한다. PR 코드를 내려받거나 실행하지 않는다. |
 
@@ -236,7 +236,8 @@ logs, monitor, history, debug는 읽기 전용이다. Bluetooth 주소는 마지
 release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 크기·SHA-256을 기록한다. 설치기는 사전 신뢰된 공개키로 서명과 자산 해시를 검증한 후에만 압축을 푼다. 첫 설치기의 출처와 서명 검증 경로, 키 교체와 폐기 절차를 별도로 문서화한다. 같은 다운로드 위치의 체크섬만으로 출처를 신뢰하지 않는다. 서명 키는 빌드 job과 번들에 포함하지 않는다.
 
 - 키는 소유자가 자기 컴퓨터에서 tools/new-key.sh로 한 번 만든다. 개인키는 ~/.config/bluadio-release/signing.key와 GitHub의 release 환경 비밀(RELEASE_KEY)에만 둔다. 소유자는 별도 오프라인 사본을 보관한다. 공개키와 업데이트 주소는 tools/trust.json으로 커밋한다.
-- release 환경은 main만 허용한다. 소유자 결정으로 실행마다 받던 승인은 없앴다(2026-12-30). 워크플로를 실행할 수 있으면 서명까지 진행된다. 서명 작업은 tools/sign_release.py로 파일 목록, 태그, 체크섬과 install.sh가 커밋의 원본과 같은지 확인한 뒤 서명한다. 외부 패키지를 설치하거나 빌드한 프로그램을 실행하지 않는다. draft 작업은 키 없이 공개키로 다시 확인한다. 서명은 main의 이 커밋을 이 저장소의 워크플로가 빌드했다는 뜻이다. 공개는 초안을 확인한 뒤 따로 한다. 빌드 환경이 침해돼 프로그램 자체가 바뀐 경우는 서명 작업에서 알아낼 수 없다. GitHub 기본값에서는 관리자가 환경 규칙을 건너뛸 수 있으므로 release 환경 설정에서 Allow administrators to bypass를 끈다.
+- release 환경은 main만 허용한다. 소유자 결정으로 실행마다 받던 승인은 없앴다(2026-12-30). 워크플로를 실행할 수 있으면 서명까지 진행된다. 서명 작업은 tools/sign_release.py로 파일 목록, 태그, 체크섬과 install.sh가 커밋의 원본과 같은지 확인한 뒤 서명한다. 외부 패키지를 설치하거나 빌드한 프로그램을 실행하지 않는다. 첨부 작업은 키 없이 공개키로 다시 확인한다. 서명은 main에 있는 태그 커밋을 이 저장소의 워크플로가 빌드했다는 뜻이다. 빌드 환경이 침해돼 프로그램 자체가 바뀐 경우는 서명 작업에서 알아낼 수 없다. GitHub 기본값에서는 관리자가 환경 규칙을 건너뛸 수 있으므로 release 환경 설정에서 Allow administrators to bypass를 끈다.
+- 배포는 릴리스 게시로 시작한다(2026-12-30, 소유자 결정). release 이벤트는 태그에서 실행되므로 키를 쓸 수 없다. 이 이벤트는 릴리스를 prerelease로 돌려 releases/latest가 이전 버전을 가리키게 하고, main에서 같은 워크플로를 시작하는 일만 한다. 서명한 파일을 모두 첨부한 뒤에 최신 정식판으로 바꾼다. 실패하면 prerelease로 남아 기존 설치와 업데이트에 영향이 없다. 실패한 작업을 다시 실행하거나 main에서 태그를 지정해 수동 실행하면 이어진다. 이미 배포한 파일은 바꾸지 않는다. 릴리스 설명이 비어 있으면 저장소의 릴리스 노트를 넣는다.
 - 정식 빌드에만 trust.json을 넣는다. 업데이트 주소는 releases/latest/download이고, 첨부하는 install.sh는 자기 버전의 주소를 쓴다.
 - release.json의 glibc는 빌드한 시스템의 버전으로 적는다. 그보다 오래된 시스템은 설치와 업데이트를 거절한다.
 - 키가 유출되면 release 환경의 비밀을 지우고 새 서명을 멈춘다. 새 키를 추가한 버전을 기존 키로 배포하면 공격자도 같은 일을 할 수 있으므로, 새 키로 만든 설치 스크립트를 공지하고 재설치를 안내한다. 키를 잃어버린 경우도 재설치가 필요하다.
