@@ -1124,7 +1124,7 @@ async def test_reconnect_defer_cancel_flapping_and_lookup_failure(tmp_path):
                     "device_key": DEV_KEY,
                     "adapter_id": ADAPTER_ID,
                     "enabled_features": ["battery"],
-                    "reconnect_policy": "auto",
+                    "reconnect_policy": "off",
                 },
                 headers=headers,
                 ssl=pin,
@@ -1143,6 +1143,18 @@ async def test_reconnect_defer_cancel_flapping_and_lookup_failure(tmp_path):
 
             # 1. Adapter busy defers reconnect without calling connect_device
             svc.proxy.local.add(ADAPTER_ID)
+            r_auto = await client.put(
+                server.make_url(f"/v1/devices/{did}/config"),
+                json={
+                    "request_id": str(uuid4()),
+                    "config_revision": 2,
+                    "enabled_features": ["battery"],
+                    "reconnect_policy": "auto",
+                },
+                headers=headers,
+                ssl=pin,
+            )
+            assert r_auto.status == 200
             svc.devices.tick()
             await asyncio.sleep(0.05)
             assert svc.devices.get_device(did)["reconnect_state"] == "deferred_busy"
@@ -1983,7 +1995,7 @@ async def test_review_p1_reconnect_battery_and_p2_checks(tmp_path):
                     "device_key": DEV_KEY,
                     "adapter_id": ADAPTER_ID,
                     "enabled_features": ["audio_output", "battery"],
-                    "reconnect_policy": "auto",
+                    "reconnect_policy": "off",
                 },
                 headers=headers,
                 ssl=pin,
@@ -2046,7 +2058,7 @@ async def test_review_p1_reconnect_battery_and_p2_checks(tmp_path):
                     "request_id": noop_rid,
                     "config_revision": 1,
                     "enabled_features": ["audio_output", "battery"],
-                    "reconnect_policy": "auto",
+                    "reconnect_policy": "off",
                 },
                 headers=headers,
                 ssl=pin,
@@ -2062,6 +2074,7 @@ async def test_review_p1_reconnect_battery_and_p2_checks(tmp_path):
 
             # P1-5: Backoff timer preserved across brief deferred_busy
             rec = svc.devices._records[did]
+            rec.reconnect_policy = "auto"
             rec.reconnect_state = "scheduled"
             rec.reconnect_failures = 2
             rec.next_attempt_at = now[0] + 20.0
@@ -2080,6 +2093,7 @@ async def test_review_p1_reconnect_battery_and_p2_checks(tmp_path):
             now[0] += 30.0
             svc.devices.tick()
             assert not svc.devices._reconnect_tasks
+            rec.reconnect_policy = "off"
             svc.session = saved_session
 
             # P2-7: Contract fixture key parity
@@ -2260,7 +2274,7 @@ async def test_disconnect_blocks_tick_reconnect_during_cancel_wait(tmp_path):
                     "device_key": DEV_KEY,
                     "adapter_id": ADAPTER_ID,
                     "enabled_features": ["battery"],
-                    "reconnect_policy": "auto",
+                    "reconnect_policy": "off",
                 },
                 headers=headers,
                 ssl=pin,
@@ -2296,6 +2310,7 @@ async def test_disconnect_blocks_tick_reconnect_during_cancel_wait(tmp_path):
                     raise
 
             radio.connect_device = slow_connect  # type: ignore[method-assign]
+            svc.devices._records[did].reconnect_policy = "auto"
             svc.devices.tick()
             await asyncio.wait_for(reconnect_started.wait(), 1)
             assert connect_calls == 1
