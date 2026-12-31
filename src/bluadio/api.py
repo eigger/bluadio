@@ -348,7 +348,7 @@ class Control:
         if self.ble:
             capabilities.append("ble_proxy")
         if self.devices:
-            capabilities.extend(["bluetooth_devices", "battery"])
+            capabilities.extend(["bluetooth_devices", "battery", "avrcp"])
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,

@@ -11,6 +11,7 @@ from pathlib import Path
 from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
 
+from .avrcp import AVRCP_MAX_RAW, MPRIS_TO_COMMAND, normalize_volume
 from .ledger import Fault, require
 
 BLUEZ = "org.bluez"
@@ -18,10 +19,18 @@ DBUS = "org.freedesktop.DBus"
 ADAPTER = BLUEZ + ".Adapter1"
 DEVICE = BLUEZ + ".Device1"
 MEDIA = BLUEZ + ".MediaTransport1"
+MEDIA_IFACE = BLUEZ + ".Media1"
 BATTERY = BLUEZ + ".Battery1"
+MPRIS_PLAYER = "org.mpris.MediaPlayer2.Player"
+MPRIS_PATH = "/org/bluadio/mpris"
 SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"
 SINK = "0000110b-0000-1000-8000-00805f9b34fb"
 BATTERY_SERVICE = "0000180f-0000-1000-8000-00805f9b34fb"
+AVRCP_UUIDS = (
+    "0000110c-0000-1000-8000-00805f9b34fb",
+    "0000110e-0000-1000-8000-00805f9b34fb",
+    "0000110f-0000-1000-8000-00805f9b34fb",
+)
 AGENT = "/org/bluadio/agent"
 SEARCH = 12
 LIMIT = 32  # For the search and Pair. Ending them must fit in the 55 s job.
@@ -83,6 +92,9 @@ class BlueZ:
         self.devices: dict[str, dict] = {}
         self._device_seqs: dict[str, int] = {}
         self.batteries: dict[str, dict] = {}
+        self.volumes: dict[str, dict] = {}
+        self.avrcp_adapters: set[str] = set()
+        self.avrcp_uncertain: set[str] = set()
         self._signal_seq: int = 0
         self._device_observer: Callable[[dict], None] | None = None
         self.observers: dict[str, Callable[[dict], None]] = {}
@@ -189,6 +201,9 @@ class BlueZ:
                     self.end_delay(path)
                 self.batteries.clear()
                 self._device_seqs.clear()
+                self.volumes.clear()
+                self.avrcp_adapters.clear()
+                self.avrcp_uncertain.clear()
                 self.owner = owner
                 if had_owner:
                     self._signal_seq += 1
@@ -286,6 +301,101 @@ class BlueZ:
                         "signal_seq": seq,
                     }
                 )
+
+    def _record_volume(
+        self,
+        path: str,
+        values: dict,
+        invalid=(),
+        *,
+        from_snapshot: bool = False,
+        snapshot_seq: int = 0,
+    ) -> None:
+        prev = self.volumes.get(path)
+        if prev is None:
+            if str(values.get("UUID", "")).lower() != SOURCE or not values.get(
+                "Device"
+            ):
+                return
+            device_path = str(values["Device"])
+        else:
+            device_path = str(values.get("Device") or prev["device"])
+        if from_snapshot and prev is not None and prev["seq"] > snapshot_seq:
+            return
+        if "Volume" in values:
+            raw_val = values["Volume"]
+            if type(raw_val) is not int or not 0 <= raw_val <= AVRCP_MAX_RAW:
+                # Ignore malformed/out-of-range readings without wiping prior valid state.
+                return
+            raw: int | None = raw_val
+            available = True
+        elif "Volume" in invalid:
+            raw = None
+            available = False
+        elif from_snapshot:
+            raw = None
+            available = False
+        else:
+            return
+        if from_snapshot:
+            seq = snapshot_seq
+        else:
+            self._signal_seq += 1
+            seq = self._signal_seq
+        changed = prev is None or (
+            prev["raw_volume"],
+            prev["available"],
+        ) != (raw, available)
+        self.volumes[path] = {
+            "device": device_path,
+            "raw_volume": raw,
+            "available": available,
+            "seq": seq,
+        }
+        if not from_snapshot and changed:
+            ident = self._device_identity(device_path)
+            if ident:
+                aid, addr = ident
+                self._notify_device(
+                    {
+                        "type": "avrcp_volume_changed",
+                        "adapter_id": aid,
+                        "address": addr,
+                        "raw_volume": raw,
+                        "volume": normalize_volume(raw) if raw is not None else None,
+                        "available": available,
+                        "signal_seq": seq,
+                    }
+                )
+
+    def avrcp_volume_snapshot(self, adapter_id: str, address: str) -> dict | None:
+        root = self.paths.get(adapter_id)
+        if not root:
+            return None
+        target = address.upper()
+        matches: list[tuple[bool, int, str, dict]] = []
+        for t_path, row in self.volumes.items():
+            if not row["device"]:
+                continue
+            info = self.devices.get(row["device"], {})
+            if (
+                info.get("Adapter") == root
+                and str(info.get("Address", "")).upper() == target
+            ):
+                matches.append((bool(row["available"]), int(row["seq"]), t_path, row))
+        if not matches:
+            return None
+        # Prefer active transport with highest sequence; otherwise newest tombstone.
+        matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, seq, t_path, row = matches[0]
+        raw = row["raw_volume"]
+        return {
+            "transport": t_path,
+            "raw_volume": raw,
+            "volume": normalize_volume(raw) if raw is not None else None,
+            "available": bool(row["available"]),
+            "signal_seq": seq,
+        }
 
     def _emit_device_changed(self, path: str, seq: int) -> None:
         ident = self._device_identity(path)
@@ -417,12 +527,68 @@ class BlueZ:
                 "org.bluez.Error.Rejected",
                 "Only approved Just Works pairing is supported.",
             )
+        if (
+            message.message_type == MessageType.METHOD_CALL
+            and message.path == MPRIS_PATH
+            and message.interface == "org.freedesktop.DBus.Properties"
+        ):
+            props_map = {
+                "CanPlay": Variant("b", True),
+                "CanPause": Variant("b", True),
+                "CanGoNext": Variant("b", True),
+                "CanGoPrevious": Variant("b", True),
+                "CanControl": Variant("b", True),
+                "PlaybackStatus": Variant("s", "Stopped"),
+            }
+            if message.member == "GetAll":
+                return Message.new_method_return(message, "a{sv}", [props_map])
+            if message.member == "Get" and len(message.body) == 2:
+                val = props_map.get(message.body[1])
+                if val is not None:
+                    return Message.new_method_return(message, "v", [val])
+                return Message.new_error(
+                    message,
+                    "org.freedesktop.DBus.Error.InvalidArgs",
+                    "Unknown MPRIS property.",
+                )
+        if (
+            message.message_type == MessageType.METHOD_CALL
+            and message.path == MPRIS_PATH
+            and message.interface == MPRIS_PLAYER
+        ):
+            if not self.avrcp_adapters:
+                return Message.new_error(
+                    message,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    "AVRCP player is not active.",
+                )
+            mapped = MPRIS_TO_COMMAND.get(message.member or "")
+            if mapped:
+                self._signal_seq += 1
+                self._notify_device(
+                    {
+                        "type": "avrcp_command",
+                        "command": mapped,
+                        "device_path": None,
+                        # Standard MPRIS calls carry no verified device path.
+                        "verified_source": False,
+                        "signal_seq": self._signal_seq,
+                    }
+                )
+                return Message.new_method_return(message)
+            return Message.new_error(
+                message,
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                "Unsupported MPRIS command.",
+            )
         if message.message_type != MessageType.SIGNAL:
             return None
         if message.member == "InterfacesAdded":
             path, interfaces = message.body
             if MEDIA in interfaces:
-                self.observe_delay(path, props(interfaces[MEDIA]), snapshot=True)
+                media_props = props(interfaces[MEDIA])
+                self.observe_delay(path, media_props, snapshot=True)
+                self._record_volume(path, media_props)
             if DEVICE in interfaces:
                 self.update(path, props(interfaces[DEVICE]))
                 self._signal_seq += 1
@@ -435,7 +601,9 @@ class BlueZ:
             and message.body[0] == MEDIA
             and message.path
         ):
-            self.observe_delay(message.path, props(message.body[1]), message.body[2])
+            media_props = props(message.body[1])
+            self.observe_delay(message.path, media_props, message.body[2])
+            self._record_volume(message.path, media_props, message.body[2])
         elif (
             message.member == "PropertiesChanged"
             and message.body[0] == BATTERY
@@ -449,14 +617,24 @@ class BlueZ:
         ):
             delta = props(message.body[1])
             self.update(message.path, delta)
-            if delta.get("Connected") is False and message.path in self.batteries:
-                self._signal_seq += 1
-                self.batteries[message.path] = {
-                    "percentage": None,
-                    "source": None,
-                    "available": False,
-                    "seq": self._signal_seq,
-                }
+            if delta.get("Connected") is False:
+                if message.path in self.batteries:
+                    self._signal_seq += 1
+                    self.batteries[message.path] = {
+                        "percentage": None,
+                        "source": None,
+                        "available": False,
+                        "seq": self._signal_seq,
+                    }
+                for vpath, vrow in list(self.volumes.items()):
+                    if vrow["device"] == message.path:
+                        self._signal_seq += 1
+                        self.volumes[vpath] = {
+                            "device": message.path,
+                            "raw_volume": None,
+                            "available": False,
+                            "seq": self._signal_seq,
+                        }
             if any(k in delta for k in DEVICE_NOTED):
                 self._signal_seq += 1
                 self._device_seqs[message.path] = self._signal_seq
@@ -465,6 +643,40 @@ class BlueZ:
             path, removed = message.body
             if MEDIA in removed:
                 self.end_delay(path)
+                prev_vol = self.volumes.get(path)
+                self._signal_seq += 1
+                dev_path = prev_vol["device"] if prev_vol else ""
+                # Always write a tombstone so in-flight snapshots cannot resurrect volume.
+                self.volumes[path] = {
+                    "device": dev_path,
+                    "raw_volume": None,
+                    "available": False,
+                    "seq": self._signal_seq,
+                }
+                if (
+                    prev_vol is not None
+                    and dev_path
+                    and (prev_vol["available"] or prev_vol["raw_volume"] is not None)
+                ):
+                    other_active = any(
+                        p != path and r["device"] == dev_path and r["available"]
+                        for p, r in self.volumes.items()
+                    )
+                    if not other_active:
+                        ident = self._device_identity(dev_path)
+                        if ident:
+                            aid, addr = ident
+                            self._notify_device(
+                                {
+                                    "type": "avrcp_volume_changed",
+                                    "adapter_id": aid,
+                                    "address": addr,
+                                    "raw_volume": None,
+                                    "volume": None,
+                                    "available": False,
+                                    "signal_seq": self._signal_seq,
+                                }
+                            )
             if BATTERY in removed:
                 prev_bat = self.batteries.get(path)
                 self._signal_seq += 1
@@ -495,6 +707,10 @@ class BlueZ:
             if DEVICE in removed:
                 ident = self._device_identity(path)
                 self.batteries.pop(path, None)
+                for vpath in [
+                    p for p, r in self.volumes.items() if r["device"] == path
+                ]:
+                    self.volumes.pop(vpath, None)
                 self.devices.pop(path, None)
                 if ident:
                     aid, addr = ident
@@ -625,6 +841,13 @@ class BlueZ:
                 }
             )
         for path, interfaces in objects.items():
+            if MEDIA in interfaces:
+                self._record_volume(
+                    path,
+                    props(interfaces[MEDIA]),
+                    from_snapshot=True,
+                    snapshot_seq=snap_seq,
+                )
             if BATTERY in interfaces:
                 self._record_battery(
                     path,
@@ -632,6 +855,33 @@ class BlueZ:
                     from_snapshot=True,
                     snapshot_seq=snap_seq,
                 )
+        for path in list(self.volumes):
+            if (
+                MEDIA not in objects.get(path, {})
+                and self.volumes[path]["seq"] <= snap_seq
+            ):
+                prev_vol = self.volumes[path]
+                self.volumes[path] = {
+                    "device": prev_vol["device"],
+                    "raw_volume": None,
+                    "available": False,
+                    "seq": snap_seq,
+                }
+                if prev_vol["available"] or prev_vol["raw_volume"] is not None:
+                    ident = self._device_identity(prev_vol["device"])
+                    if ident:
+                        aid, addr = ident
+                        self._notify_device(
+                            {
+                                "type": "avrcp_volume_changed",
+                                "adapter_id": aid,
+                                "address": addr,
+                                "raw_volume": None,
+                                "volume": None,
+                                "available": False,
+                                "signal_seq": snap_seq,
+                            }
+                        )
         for path in list(self.batteries):
             if (
                 BATTERY not in objects.get(path, {})
@@ -727,6 +977,28 @@ class BlueZ:
                         "available": False,
                         "seq": snap_seq,
                     }
+                for mpath, mobj in objects.items():
+                    if MEDIA in mobj:
+                        mprops = props(mobj[MEDIA])
+                        if mprops.get("Device") == remote:
+                            self._record_volume(
+                                mpath,
+                                mprops,
+                                from_snapshot=True,
+                                snapshot_seq=snap_seq,
+                            )
+                for vpath, vrow in list(self.volumes.items()):
+                    if (
+                        vrow["device"] == remote
+                        and MEDIA not in objects.get(vpath, {})
+                        and vrow["seq"] <= snap_seq
+                    ):
+                        self.volumes[vpath] = {
+                            "device": remote,
+                            "raw_volume": None,
+                            "available": False,
+                            "seq": snap_seq,
+                        }
                 bat = self.batteries.get(remote)
                 return {
                     "paired": bool(d.get("Paired")),
@@ -1190,6 +1462,101 @@ class BlueZ:
         path, _ = await self.device(adapter_id, target)
         require(can_remove(), "shared_device", 409)
         await self.call(adapter_path, ADAPTER, "RemoveDevice", "o", [path])
+
+    async def register_avrcp_player(self, adapter_id: str) -> bool:
+        """Register Bluadio's MPRIS player on adapter Media1 if supported."""
+        await self.open()
+        adapter_path = self.paths.get(adapter_id)
+        if not adapter_path:
+            raise Fault("adapter_unavailable", 409)
+        if adapter_path in self.avrcp_adapters:
+            return True
+        if not self.bus or not self.bus.connected:
+            raise Fault("adapter_unavailable", 409)
+        owner_before = self.owner
+        # Mark uncertain before awaiting so cancellation/timeout still attempts cleanup.
+        self.avrcp_uncertain.add(adapter_path)
+        msg = Message(
+            destination=owner_before or BLUEZ,
+            path=adapter_path,
+            interface=MEDIA_IFACE,
+            member="RegisterPlayer",
+            signature="oa{sv}",
+            body=[
+                MPRIS_PATH,
+                {
+                    "CanControl": Variant("b", True),
+                    "PlaybackStatus": Variant("s", "Stopped"),
+                },
+            ],
+        )
+        async with asyncio.timeout(5):
+            reply = await self.bus.call(msg)
+        if not reply:
+            raise TimeoutError
+        if self.owner != owner_before:
+            # BlueZ restarted while in flight; do not mark registered on the new owner.
+            return False
+        if reply.message_type != MessageType.METHOD_RETURN:
+            if reply.error_name in (
+                "org.freedesktop.DBus.Error.UnknownInterface",
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                "org.bluez.Error.NotSupported",
+            ):
+                self.avrcp_uncertain.discard(adapter_path)
+                return False
+            if reply.error_name == "org.bluez.Error.AlreadyExists":
+                self.avrcp_uncertain.discard(adapter_path)
+                self.avrcp_adapters.add(adapter_path)
+                return True
+            self.avrcp_uncertain.discard(adapter_path)
+            raise Fault("avrcp_unavailable", 409)
+        self.avrcp_uncertain.discard(adapter_path)
+        self.avrcp_adapters.add(adapter_path)
+        return True
+
+    async def unregister_avrcp_player(self, adapter_id: str) -> None:
+        """Unregister Bluadio's MPRIS player when no device uses AVRCP on adapter."""
+        adapter_path = self.paths.get(adapter_id)
+        if not adapter_path or (
+            adapter_path not in self.avrcp_adapters
+            and adapter_path not in self.avrcp_uncertain
+        ):
+            return
+        if not self.bus or not self.bus.connected:
+            return
+        msg = Message(
+            destination=self.owner or BLUEZ,
+            path=adapter_path,
+            interface=MEDIA_IFACE,
+            member="UnregisterPlayer",
+            signature="o",
+            body=[MPRIS_PATH],
+        )
+        try:
+            async with asyncio.timeout(5):
+                reply = await self.bus.call(msg)
+        except TimeoutError:
+            # Keep uncertain so a later cleanup can retry.
+            self.avrcp_adapters.discard(adapter_path)
+            self.avrcp_uncertain.add(adapter_path)
+            return
+        if reply and (
+            reply.message_type == MessageType.METHOD_RETURN
+            or reply.error_name
+            in (
+                "org.bluez.Error.DoesNotExist",
+                "org.bluez.Error.InvalidArguments",
+                "org.freedesktop.DBus.Error.UnknownObject",
+                "org.freedesktop.DBus.Error.UnknownInterface",
+                "org.freedesktop.DBus.Error.UnknownMethod",
+            )
+        ):
+            self.avrcp_adapters.discard(adapter_path)
+            self.avrcp_uncertain.discard(adapter_path)
+        else:
+            self.avrcp_adapters.discard(adapter_path)
+            self.avrcp_uncertain.add(adapter_path)
 
     async def close(self) -> None:
         if self.bus:

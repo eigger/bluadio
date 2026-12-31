@@ -1185,7 +1185,8 @@
   "devices": {
     "capabilities": [
       "bluetooth_devices",
-      "battery"
+      "battery",
+      "avrcp"
     ],
     "http": {
       "POST /v1/scans (devices)": {
@@ -1217,10 +1218,12 @@
               "connection_epoch": "00000000-0000-4000-8000-000000000021",
               "profiles": {
                 "audio_output": "connected",
-                "battery": "available"
+                "battery": "available",
+                "avrcp": "connected"
               },
               "capabilities": [
                 "audio_output",
+                "avrcp",
                 "battery"
               ],
               "enabled_features": [
@@ -1230,6 +1233,18 @@
               "reconnect_policy": "off",
               "reconnect_state": "idle",
               "input_allowlist": [],
+              "media_input_source": "avrcp",
+              "input_attribution": "unknown",
+              "input_attribution_reason": "awaiting_verification",
+              "avrcp_volume": {
+                "volume": 0.5039,
+                "raw_volume": 64,
+                "muted": null,
+                "available": true,
+                "write_enabled": false,
+                "volume_axis": "mpv",
+                "connection_epoch": "00000000-0000-4000-8000-000000000021"
+              },
               "battery": {
                 "percentage": 80,
                 "source": "bluez_battery1",
@@ -1257,10 +1272,12 @@
           "connection_epoch": "00000000-0000-4000-8000-000000000021",
           "profiles": {
             "audio_output": "connected",
-            "battery": "available"
+            "battery": "available",
+            "avrcp": "connected"
           },
           "capabilities": [
             "audio_output",
+            "avrcp",
             "battery"
           ],
           "enabled_features": [
@@ -1270,6 +1287,18 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "media_input_source": "avrcp",
+          "input_attribution": "unknown",
+          "input_attribution_reason": "awaiting_verification",
+          "avrcp_volume": {
+            "volume": 0.5039,
+            "raw_volume": 64,
+            "muted": null,
+            "available": true,
+            "write_enabled": false,
+            "volume_axis": "mpv",
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
           "battery": {
             "percentage": 80,
             "source": "bluez_battery1",
@@ -1326,10 +1355,12 @@
           "connection_epoch": "00000000-0000-4000-8000-000000000021",
           "profiles": {
             "audio_output": "connected",
-            "battery": "available"
+            "battery": "available",
+            "avrcp": "connected"
           },
           "capabilities": [
             "audio_output",
+            "avrcp",
             "battery"
           ],
           "enabled_features": [
@@ -1339,6 +1370,18 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "media_input_source": "avrcp",
+          "input_attribution": "unknown",
+          "input_attribution_reason": "awaiting_verification",
+          "avrcp_volume": {
+            "volume": 0.5039,
+            "raw_volume": 64,
+            "muted": null,
+            "available": true,
+            "write_enabled": false,
+            "volume_axis": "mpv",
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
           "battery": {
             "percentage": 80,
             "source": "bluez_battery1",
@@ -1366,10 +1409,12 @@
           "connection_epoch": null,
           "profiles": {
             "audio_output": "disconnected",
-            "battery": "unavailable"
+            "battery": "unavailable",
+            "avrcp": "disconnected"
           },
           "capabilities": [
             "audio_output",
+            "avrcp",
             "battery"
           ],
           "enabled_features": [
@@ -1379,6 +1424,18 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "media_input_source": "avrcp",
+          "input_attribution": "unknown",
+          "input_attribution_reason": "disconnected",
+          "avrcp_volume": {
+            "volume": null,
+            "raw_volume": null,
+            "muted": null,
+            "available": false,
+            "write_enabled": false,
+            "volume_axis": "mpv",
+            "connection_epoch": null
+          },
           "battery": {
             "percentage": null,
             "source": null,
@@ -1412,10 +1469,12 @@
           "connection_epoch": "00000000-0000-4000-8000-000000000021",
           "profiles": {
             "audio_output": "connected",
-            "battery": "available"
+            "battery": "available",
+            "avrcp": "connected"
           },
           "capabilities": [
             "audio_output",
+            "avrcp",
             "battery"
           ],
           "enabled_features": [
@@ -1425,6 +1484,18 @@
           "reconnect_policy": "auto",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "media_input_source": "avrcp",
+          "input_attribution": "unknown",
+          "input_attribution_reason": "awaiting_verification",
+          "avrcp_volume": {
+            "volume": 0.5039,
+            "raw_volume": 64,
+            "muted": null,
+            "available": true,
+            "write_enabled": false,
+            "volume_axis": "mpv",
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
           "battery": {
             "percentage": 80,
             "source": "bluez_battery1",
@@ -1482,10 +1553,12 @@
           "connection_epoch": "00000000-0000-4000-8000-000000000021",
           "profiles": {
             "audio_output": "connected",
-            "battery": "available"
+            "battery": "available",
+            "avrcp": "connected"
           },
           "capabilities": [
             "audio_output",
+            "avrcp",
             "battery"
           ],
           "enabled_features": [
@@ -1495,6 +1568,18 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "media_input_source": "avrcp",
+          "input_attribution": "unknown",
+          "input_attribution_reason": "awaiting_verification",
+          "avrcp_volume": {
+            "volume": 0.5039,
+            "raw_volume": 64,
+            "muted": null,
+            "available": true,
+            "write_enabled": false,
+            "volume_axis": "mpv",
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
           "battery": {
             "percentage": 80,
             "source": "bluez_battery1",
@@ -1546,10 +1631,12 @@
           "connection_epoch": "00000000-0000-4000-8000-000000000021",
           "profiles": {
             "audio_output": "connected",
-            "battery": "available"
+            "battery": "available",
+            "avrcp": "connected"
           },
           "capabilities": [
             "audio_output",
+            "avrcp",
             "battery"
           ],
           "enabled_features": [
@@ -1559,6 +1646,18 @@
           "reconnect_policy": "auto",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "media_input_source": "avrcp",
+          "input_attribution": "unknown",
+          "input_attribution_reason": "awaiting_verification",
+          "avrcp_volume": {
+            "volume": 0.5039,
+            "raw_volume": 64,
+            "muted": null,
+            "available": true,
+            "write_enabled": false,
+            "volume_axis": "mpv",
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
           "battery": {
             "percentage": 80,
             "source": "bluez_battery1",
@@ -1576,6 +1675,34 @@
           "device_id": "00000000-0000-4000-8000-000000000020",
           "connection_epoch": "00000000-0000-4000-8000-000000000021",
           "reason": "link_lost"
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 7,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "avrcp.command",
+        "data": {
+          "command": "play_pause",
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "input_attribution": "verified"
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 8,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "avrcp.volume_changed",
+        "data": {
+          "volume": 0.5512,
+          "raw_volume": 70,
+          "muted": false,
+          "available": true,
+          "write_enabled": false,
+          "volume_axis": "mpv",
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "source": "bluez_media_transport1",
+          "echo": false
         }
       }
     ],
@@ -1609,7 +1736,7 @@
         "response": {
           "error_code": "unsupported_feature",
           "retryable": false,
-          "recovery": "Supported features in this build: audio_output, battery."
+          "recovery": "Supported features in this build: audio_output, battery, avrcp."
         }
       },
       {
@@ -1639,6 +1766,14 @@
         "response": {
           "error_code": "outcome_unknown",
           "retryable": false
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "volume_axis_locked",
+          "retryable": false,
+          "recovery": "Absolute volume write is disabled until verified on hardware and effective volume preservation is confirmed."
         }
       },
       {

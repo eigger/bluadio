@@ -10,7 +10,7 @@ from functools import partial
 from typing import Any, cast
 from uuid import uuid4
 
-from .bluez import BATTERY_SERVICE, SINK
+from .bluez import AVRCP_UUIDS, BATTERY_SERVICE, SINK
 from .ledger import Fault, require
 from .runtime import Bluetooth, Session
 
@@ -87,6 +87,8 @@ class Scans:
             detected.append("audio_output")
         if obs.get("battery") or BATTERY_SERVICE in uuids:
             detected.append("battery")
+        if any(u in AVRCP_UUIDS for u in uuids):
+            detected.append("avrcp")
         for sid, s in matching:
             scope = s.get("scope", "audio")
             if scope == "audio" and not is_audio:

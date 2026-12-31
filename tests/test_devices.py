@@ -262,6 +262,16 @@ class FakeDeviceRadio:
             return None
         return dict(d)
 
+    async def register_avrcp_player(self, adapter_id: str) -> bool:
+        self.calls.append(("register_avrcp_player", adapter_id))
+        return True
+
+    async def unregister_avrcp_player(self, adapter_id: str) -> None:
+        self.calls.append(("unregister_avrcp_player", adapter_id))
+
+    def avrcp_volume_snapshot(self, adapter_id: str, address: str) -> dict | None:
+        return None
+
     async def close(self) -> None:
         pass
 

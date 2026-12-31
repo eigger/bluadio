@@ -541,6 +541,22 @@ M1–M5 검증 기록
   - **P2**: `_DeviceRecord.state_seq` 및 `BlueZ._device_seqs`를 추가해 `inspect_device()`/`adapters()`/`sync()` 대기 중 라이브 상태 신호가 도착한 경우 오래된 스냅샷의 `connected=True` 덮어쓰기를 폐기(`test_sync_discards_stale_snapshot_after_live_disconnect`).
 - 미검증 범위: `hass-bluadio` `H-D1`·`H-D2` 연동 및 양쪽 `v1.json` 동기화, 실제 BlueZ·실기기 동작.
 
+### S-D3 · S-D4 진행 기록 (PR 2, 독립 리뷰 `APPROVE` · 실기기/H-D3·H-D4 미완료)
+
+- 브랜치 `feat/bluetooth-avrcp-d3-d4` (기준 `692fe89`, `feat/bluetooth-devices-d1-d2` 위 스택 PR). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 3건, P2 5건, P3 5건) → 2차 최종 확인 **`APPROVE`** 판정.
+- 변경 범위: AVRCP 명령 발신 판정·`MediaTransport1.Volume` 상태 머신([avrcp.py](src/bluadio/avrcp.py)), `DeviceBackend` 확장([runtime.py](src/bluadio/runtime.py)), `Media1.RegisterPlayer`/`UnregisterPlayer`·MPRIS `Properties`·`Volume` 신호 및 tombstone([bluez.py](src/bluadio/bluez.py)), 어댑터별 참조 카운트·이벤트·`media_input_source` 연동([devices.py](src/bluadio/devices.py), [scans.py](src/bluadio/scans.py), [api.py](src/bluadio/api.py)), `tests/fixtures/v1.json` 동기화, `tests/test_avrcp.py` 및 `tests/test_avrcp_bluez.py` 추가. **절대 볼륨 쓰기는 검증 전까지 기본 비활성(`write_enabled=False`, `volume_axis="mpv"`)으로 유지한다.**
+- 독립 리뷰 주요 수정:
+  - **P1 #1**: `BlueZ.avrcp_uncertain`·`DeviceManager._avrcp_dirty`를 `RegisterPlayer` 대기 전에 기록하고, BlueZ `owner` 변경 가드 및 취소/타임아웃 후 `UnregisterPlayer` 재시도를 보장해 `/org/bluadio/mpris` 잔류(절전 방해) 차단.
+  - **P1 #2**: 볼륨 전용 쓰기 뒤 물리 음소거 변경 및 음소거 전용 쓰기 뒤 물리 볼륨 변경을 반향으로 삼키지 않도록 분기 분리, 전송 무효화 시 `pending_echo`/`target_*` 초기화.
+  - **P1 #3**: 미추적 전송의 `InterfacesRemoved(MEDIA)`에서도 tombstone을 기록해 진행 중 스냅샷 부활 차단.
+  - **P2/P3**: 다중 전송 활성·최신 `seq` 우선 선택 및 `InterfacesRemoved(DEVICE)` 볼륨 정리, 비정상/범위 초과 `Volume` 무시, 등록/연결 시 초기 볼륨 스냅샷 조회 및 `capabilities_changed` 발행, `v1.json` `unsupported_feature` 문구 동기화, `MPRIS` 비활성 시 호출 거절 및 `Properties` `Get`/`GetAll` 응답, `quantize_volume()` 비유한값 거절.
+- 최종 검증 결과 (`bluadio-check-tmp:latest`, Python 3.14.11, non-root `nobody`, `bluadio` shim):
+  - `ruff format --check .`: **76 files already formatted**
+  - `ruff check .`: **All checks passed**
+  - `mypy --platform linux src`: **Success: no issues found in 26 source files**
+  - `pytest -p no:cacheprovider -q`: **492 passed in 30.13s** (0 failed)
+- 미검증 범위(비차단 메모 포함): 실제 BlueZ에서의 `session_player_conflict` 판별과 실제 `Media1` 지원 여부에 따른 `capabilities` 게이팅, `hass-bluadio` `H-D3`·`H-D4` 연동 및 `v1.json` 동기화, 실기기 AVRCP·절전·절대 볼륨 동작.
+
 ### D1–D9 추가 회귀 시험
 
 - [ ] D1–D2 — 재생 중 다른 장치의 재연결 예약, 사용자의 연결 해제, 반복 단절과 BlueZ 조회 실패를 각각 재현한다. 이전 연결의 배터리 보고가 늦게 도착해도 새 연결의 0%를 보존한다.
