@@ -302,71 +302,168 @@ class BlueZ:
                     }
                 )
 
+    def _select_volume(self, device_path: str) -> tuple[str, dict] | None:
+        selected: tuple[int, str, dict] | None = None
+        for t_path, row in self.volumes.items():
+            if (
+                row["device"] == device_path
+                and row.get("active", True)
+                and row["available"]
+            ):
+                key = (int(row["seq"]), t_path)
+                if selected is None or key > (selected[0], selected[1]):
+                    selected = (key[0], key[1], row)
+        if selected is None:
+            return None
+        return selected[1], selected[2]
+
+    def _emit_volume_transition(
+        self,
+        device_path: str,
+        before: tuple[str, dict] | None,
+        seq: int,
+    ) -> None:
+        after = self._select_volume(device_path)
+        before_path = before[0] if before is not None else None
+        before_state = (
+            (True, before[1]["raw_volume"]) if before is not None else (False, None)
+        )
+        if after is not None:
+            after_path, after_row = after
+            if after_path != before_path and int(after_row["seq"]) < seq:
+                after_row["seq"] = seq
+            raw: int | None = after_row["raw_volume"]
+            avail = True
+            emit_seq = int(after_row["seq"])
+            after_state: tuple[bool, int | None] = (True, raw)
+        else:
+            raw = None
+            avail = False
+            emit_seq = seq
+            after_state = (False, None)
+        if after_state == before_state:
+            return
+        ident = self._device_identity(device_path)
+        if ident:
+            aid, addr = ident
+            self._notify_device(
+                {
+                    "type": "avrcp_volume_changed",
+                    "adapter_id": aid,
+                    "address": addr,
+                    "raw_volume": raw,
+                    "volume": normalize_volume(raw) if raw is not None else None,
+                    "available": avail,
+                    "signal_seq": emit_seq,
+                }
+            )
+
     def _record_volume(
         self,
         path: str,
         values: dict,
         invalid=(),
         *,
+        from_added: bool = False,
         from_snapshot: bool = False,
         snapshot_seq: int = 0,
     ) -> None:
         prev = self.volumes.get(path)
-        if prev is None:
-            if str(values.get("UUID", "")).lower() != SOURCE or not values.get(
-                "Device"
-            ):
+        if from_snapshot and prev is not None and prev["seq"] > snapshot_seq:
+            return
+        require_identity = (
+            from_added or from_snapshot or prev is None or not prev.get("active", True)
+        )
+        if require_identity:
+            valid_source = str(values.get("UUID", "")).lower() == SOURCE and bool(
+                values.get("Device")
+            )
+            if not valid_source:
+                if prev is not None and (from_added or from_snapshot):
+                    prev_dev = prev["device"]
+                    before = self._select_volume(prev_dev) if prev_dev else None
+                    if from_snapshot:
+                        tomb_seq = snapshot_seq
+                    else:
+                        self._signal_seq += 1
+                        tomb_seq = self._signal_seq
+                    self.volumes[path] = {
+                        "device": prev_dev,
+                        "raw_volume": None,
+                        "available": False,
+                        "seq": tomb_seq,
+                        "active": False,
+                    }
+                    if prev_dev:
+                        self._emit_volume_transition(prev_dev, before, tomb_seq)
                 return
             device_path = str(values["Device"])
         else:
+            assert prev is not None
+            if "UUID" in values and str(values["UUID"]).lower() != SOURCE:
+                prev_dev = prev["device"]
+                before = self._select_volume(prev_dev) if prev_dev else None
+                self._signal_seq += 1
+                tomb_seq = self._signal_seq
+                self.volumes[path] = {
+                    "device": prev_dev,
+                    "raw_volume": None,
+                    "available": False,
+                    "seq": tomb_seq,
+                    "active": False,
+                }
+                if prev_dev:
+                    self._emit_volume_transition(prev_dev, before, tomb_seq)
+                return
             device_path = str(values.get("Device") or prev["device"])
-        if from_snapshot and prev is not None and prev["seq"] > snapshot_seq:
-            return
         if "Volume" in values:
             raw_val = values["Volume"]
             if type(raw_val) is not int or not 0 <= raw_val <= AVRCP_MAX_RAW:
-                # Ignore malformed/out-of-range readings without wiping prior valid state.
-                return
-            raw: int | None = raw_val
-            available = True
+                if from_added or from_snapshot:
+                    raw: int | None = None
+                    available = False
+                else:
+                    # Ignore malformed/out-of-range readings without wiping prior valid state.
+                    return
+            else:
+                raw = raw_val
+                available = True
         elif "Volume" in invalid:
             raw = None
             available = False
-        elif from_snapshot:
+        elif from_added or from_snapshot:
             raw = None
             available = False
         else:
             return
+        prev_dev_changed = (
+            not from_snapshot
+            and prev is not None
+            and bool(prev["device"])
+            and prev["device"] != device_path
+        )
+        before_old = (
+            self._select_volume(prev["device"])
+            if prev_dev_changed and prev is not None
+            else None
+        )
+        before = self._select_volume(device_path) if not from_snapshot else None
         if from_snapshot:
             seq = snapshot_seq
         else:
             self._signal_seq += 1
             seq = self._signal_seq
-        changed = prev is None or (
-            prev["raw_volume"],
-            prev["available"],
-        ) != (raw, available)
         self.volumes[path] = {
             "device": device_path,
             "raw_volume": raw,
             "available": available,
             "seq": seq,
+            "active": True,
         }
-        if not from_snapshot and changed:
-            ident = self._device_identity(device_path)
-            if ident:
-                aid, addr = ident
-                self._notify_device(
-                    {
-                        "type": "avrcp_volume_changed",
-                        "adapter_id": aid,
-                        "address": addr,
-                        "raw_volume": raw,
-                        "volume": normalize_volume(raw) if raw is not None else None,
-                        "available": available,
-                        "signal_seq": seq,
-                    }
-                )
+        if not from_snapshot:
+            if prev_dev_changed and prev is not None:
+                self._emit_volume_transition(prev["device"], before_old, seq)
+            self._emit_volume_transition(device_path, before, seq)
 
     def avrcp_volume_snapshot(self, adapter_id: str, address: str) -> dict | None:
         root = self.paths.get(adapter_id)
@@ -382,7 +479,14 @@ class BlueZ:
                 info.get("Adapter") == root
                 and str(info.get("Address", "")).upper() == target
             ):
-                matches.append((bool(row["available"]), int(row["seq"]), t_path, row))
+                matches.append(
+                    (
+                        bool(row.get("active", True) and row["available"]),
+                        int(row["seq"]),
+                        t_path,
+                        row,
+                    )
+                )
         if not matches:
             return None
         # Prefer active transport with highest sequence; otherwise newest tombstone.
@@ -588,7 +692,7 @@ class BlueZ:
             if MEDIA in interfaces:
                 media_props = props(interfaces[MEDIA])
                 self.observe_delay(path, media_props, snapshot=True)
-                self._record_volume(path, media_props)
+                self._record_volume(path, media_props, from_added=True)
             if DEVICE in interfaces:
                 self.update(path, props(interfaces[DEVICE]))
                 self._signal_seq += 1
@@ -634,6 +738,7 @@ class BlueZ:
                             "raw_volume": None,
                             "available": False,
                             "seq": self._signal_seq,
+                            "active": vrow.get("active", True),
                         }
             if any(k in delta for k in DEVICE_NOTED):
                 self._signal_seq += 1
@@ -644,39 +749,20 @@ class BlueZ:
             if MEDIA in removed:
                 self.end_delay(path)
                 prev_vol = self.volumes.get(path)
-                self._signal_seq += 1
                 dev_path = prev_vol["device"] if prev_vol else ""
+                before = self._select_volume(dev_path) if dev_path else None
+                self._signal_seq += 1
+                seq = self._signal_seq
                 # Always write a tombstone so in-flight snapshots cannot resurrect volume.
                 self.volumes[path] = {
                     "device": dev_path,
                     "raw_volume": None,
                     "available": False,
-                    "seq": self._signal_seq,
+                    "seq": seq,
+                    "active": False,
                 }
-                if (
-                    prev_vol is not None
-                    and dev_path
-                    and (prev_vol["available"] or prev_vol["raw_volume"] is not None)
-                ):
-                    other_active = any(
-                        p != path and r["device"] == dev_path and r["available"]
-                        for p, r in self.volumes.items()
-                    )
-                    if not other_active:
-                        ident = self._device_identity(dev_path)
-                        if ident:
-                            aid, addr = ident
-                            self._notify_device(
-                                {
-                                    "type": "avrcp_volume_changed",
-                                    "adapter_id": aid,
-                                    "address": addr,
-                                    "raw_volume": None,
-                                    "volume": None,
-                                    "available": False,
-                                    "signal_seq": self._signal_seq,
-                                }
-                            )
+                if dev_path:
+                    self._emit_volume_transition(dev_path, before, seq)
             if BATTERY in removed:
                 prev_bat = self.batteries.get(path)
                 self._signal_seq += 1
@@ -855,33 +941,25 @@ class BlueZ:
                     from_snapshot=True,
                     snapshot_seq=snap_seq,
                 )
+        affected_before: dict[str, tuple[str, dict] | None] = {}
         for path in list(self.volumes):
             if (
                 MEDIA not in objects.get(path, {})
                 and self.volumes[path]["seq"] <= snap_seq
             ):
                 prev_vol = self.volumes[path]
+                dev_path = prev_vol["device"]
+                if dev_path and dev_path not in affected_before:
+                    affected_before[dev_path] = self._select_volume(dev_path)
                 self.volumes[path] = {
-                    "device": prev_vol["device"],
+                    "device": dev_path,
                     "raw_volume": None,
                     "available": False,
                     "seq": snap_seq,
+                    "active": False,
                 }
-                if prev_vol["available"] or prev_vol["raw_volume"] is not None:
-                    ident = self._device_identity(prev_vol["device"])
-                    if ident:
-                        aid, addr = ident
-                        self._notify_device(
-                            {
-                                "type": "avrcp_volume_changed",
-                                "adapter_id": aid,
-                                "address": addr,
-                                "raw_volume": None,
-                                "volume": None,
-                                "available": False,
-                                "signal_seq": snap_seq,
-                            }
-                        )
+        for dev_path, before in affected_before.items():
+            self._emit_volume_transition(dev_path, before, snap_seq)
         for path in list(self.batteries):
             if (
                 BATTERY not in objects.get(path, {})
@@ -998,6 +1076,7 @@ class BlueZ:
                             "raw_volume": None,
                             "available": False,
                             "seq": snap_seq,
+                            "active": False,
                         }
                 bat = self.batteries.get(remote)
                 return {
