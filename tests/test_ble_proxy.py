@@ -42,6 +42,7 @@ class FakeBleBackend:
         self.connected_state = False
         self.is_discovering_calls = []
         self.discovering_state = False
+        self.session_id = 1
         self.writes = []
         self.reads = []
         self.notify_starts = []
@@ -64,6 +65,9 @@ class FakeBleBackend:
 
     def supported_scan_modes(self, adapter_id):
         return ["active"]
+
+    def scan_session(self):
+        return self.session_id
 
     async def start_scan(self, adapter_id, mode, observe):
         self.scan_starts.append((adapter_id, mode))
@@ -2504,6 +2508,70 @@ async def test_r19_proxy_scan_stop_timeout_blocks_restart_until_recovered(tmp_pa
         assert "bt-adapter1" not in service.ble.scan_uncertain
         assert len(start_calls) == 2
         assert "bt-adapter1" in service.ble.scanning
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r20_proxy_resyncs_scan_on_backend_session_change_and_respects_off(
+    tmp_path,
+):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": 1,
+                "approved_devices": [],
+            }
+        },
+    }
+    try:
+        r_on = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_on.status == 200
+        assert len(ble_backend.scan_starts) == 1
+        assert service.ble.state()["adapters"][0]["scan_mode"] == "active"
+
+        # Simulate backend session reset (BlueZ restart or D-Bus reconnect).
+        ble_backend.session_id += 1
+        ble_backend.observers.clear()
+        assert service.ble.state()["adapters"][0]["scan_mode"] == "none"
+
+        # Recovery starts scan exactly once without calling stop_scan on the new session.
+        await service.ble.refresh_adapters()
+        assert len(ble_backend.scan_starts) == 2
+        assert len(ble_backend.scan_stops) == 0
+        assert service.ble.state()["adapters"][0]["scan_mode"] == "active"
+
+        for _ in range(3):
+            await service.ble.refresh_adapters()
+        assert len(ble_backend.scan_starts) == 2
+
+        # OFF state must NOT start scan on subsequent backend session resets.
+        r_off = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": False, "adapters": {}},
+        )
+        assert r_off.status == 200
+        ble_backend.session_id += 1
+        for _ in range(3):
+            await service.ble.refresh_adapters()
+        await service.ble._reconcile_scans()
+        assert len(ble_backend.scan_starts) == 2
+        assert service.ble.scanning == set()
     finally:
         await client.close()
         await server.close()

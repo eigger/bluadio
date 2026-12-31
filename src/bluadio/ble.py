@@ -114,6 +114,8 @@ class BleProxy:
         self.scan_seq: int = 0
         self.scan_tokens: dict[str, int] = {}
         self.scan_generations: dict[str, int] = {}
+        self.scan_backend_sessions: dict[str, int] = {}
+        self.backend_session: int = backend.scan_session()
         self.starting_scans: dict[str, int] = {}
         self.scan_uncertain: set[str] = set()
         self.dropped: dict[str, int] = {}
@@ -314,7 +316,13 @@ class BleProxy:
                     "le_supported": bool(info.get("le_supported")),
                     "role": role,
                     "ble_enabled": ble_active,
-                    "scan_mode": cfg["scan_mode"] if aid in self.scanning else "none",
+                    "scan_mode": cfg["scan_mode"]
+                    if (
+                        aid in self.scanning
+                        and self.scan_backend_sessions.get(aid)
+                        == self.backend.scan_session()
+                    )
+                    else "none",
                     "supported_scan_modes": list(
                         info.get("supported_scan_modes")
                         or self.backend.supported_scan_modes(aid)
@@ -393,6 +401,7 @@ class BleProxy:
                 self.adapter_errors[aid] = "adapter_unavailable"
                 await self._cleanup_adapter(aid, emit_error=True)
             return
+        await self._sync_backend_session()
         new_map = {a["adapter_id"]: a for a in listed}
         removed = set(self.adapter_info) - set(new_map)
         self.adapter_info = new_map
@@ -417,6 +426,22 @@ class BleProxy:
             if aid in new_map and new_map[aid].get("available"):
                 await self._check_quarantined_handle(h, aid, q["address"])
         await self._reconcile_scans()
+
+    async def _sync_backend_session(self) -> None:
+        current_session = self.backend.scan_session()
+        if current_session == self.backend_session:
+            return
+        self.backend_session = current_session
+        for aid in list(self.scanning | self.scan_uncertain):
+            async with self._scan_lock(aid):
+                if self.scan_backend_sessions.get(aid) != current_session:
+                    self.scanning.discard(aid)
+                    self.scan_generations.pop(aid, None)
+                    self.scan_tokens.pop(aid, None)
+                    self.scan_backend_sessions.pop(aid, None)
+                    self.scan_uncertain.discard(aid)
+                    if self.adapter_errors.get(aid) == "outcome_unknown":
+                        self.adapter_errors.pop(aid, None)
 
     def _scan_lock(self, adapter_id: str) -> asyncio.Lock:
         lock = self.scan_locks.get(adapter_id)
@@ -475,9 +500,16 @@ class BleProxy:
                 and self.scan_generations.get(adapter_id, 0) > max_gen
             ):
                 return
+            prev_sess = self.scan_backend_sessions.get(adapter_id)
             self.scanning.discard(adapter_id)
             self.scan_generations.pop(adapter_id, None)
             self.scan_tokens.pop(adapter_id, None)
+            self.scan_backend_sessions.pop(adapter_id, None)
+            if prev_sess is not None and prev_sess != self.backend.scan_session():
+                self.scan_uncertain.discard(adapter_id)
+                if self.adapter_errors.get(adapter_id) == "outcome_unknown":
+                    self.adapter_errors.pop(adapter_id, None)
+                return
             if await self._backend_stop_scan(adapter_id):
                 self.scan_uncertain.discard(adapter_id)
                 if self.adapter_errors.get(adapter_id) == "outcome_unknown":
@@ -491,6 +523,7 @@ class BleProxy:
         try:
             async with self._scan_lock(adapter_id):
                 gen = self.generation
+                sess = self.backend.scan_session()
                 if adapter_id in self.scanning or adapter_id in self.scan_uncertain:
                     return
                 if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
@@ -571,6 +604,10 @@ class BleProxy:
                             adapter_id,
                         )
                     return
+                # If the backend session reset while awaiting start_scan, do not stop
+                # the new session or claim the stale start is active.
+                if self.backend.scan_session() != sess:
+                    return
                 # Re-validate after awaiting start_scan while holding the per-adapter lock
                 # so no newer session can have started on this adapter yet.
                 if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
@@ -581,6 +618,7 @@ class BleProxy:
                 self.scanning.add(adapter_id)
                 self.scan_generations[adapter_id] = gen
                 self.scan_tokens[adapter_id] = token
+                self.scan_backend_sessions[adapter_id] = sess
                 self.adapter_errors.pop(adapter_id, None)
         finally:
             remaining = self.starting_scans.get(adapter_id, 1) - 1
@@ -590,6 +628,7 @@ class BleProxy:
                 self.starting_scans[adapter_id] = remaining
 
     async def _reconcile_scans(self) -> None:
+        await self._sync_backend_session()
         want: dict[str, str] = {}
         if (
             self.enabled

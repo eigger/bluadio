@@ -939,3 +939,229 @@ async def test_r19_bluez_scan_uncertain_start_stop_and_external_protection(
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+async def test_r20_bluez_restart_and_dbus_reconnect_recover_scan_and_connections(
+    tmp_path, monkeypatch
+):
+    from bluadio.ble import BleProxy
+    from bluadio.runtime import Database
+
+    daemon = await asyncio.create_subprocess_exec(
+        "dbus-daemon",
+        "--session",
+        "--nofork",
+        "--print-address=1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    server = None
+    db = Database(tmp_path / "r20.sqlite")
+    ble = BleBlueZ()
+    proxy = BleProxy("bridge-r20", db, ble, lambda: 100.0)
+    try:
+        address = (await asyncio.wait_for(daemon.stdout.readline(), 2)).decode().strip()
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+
+        adapter_mac = "AA:BB:CC:DD:EE:20"
+        adapter_path = "/org/bluez/hci0"
+        aid = _adapter_id(adapter_mac)
+        dev_addr = "11:22:33:44:55:20"
+        dev_path = adapter_path + "/dev_11_22_33_44_55_20"
+
+        def make_server_state():
+            adapter_props = {
+                "Address": Variant("s", adapter_mac),
+                "Name": Variant("s", "hci0"),
+                "Powered": Variant("b", True),
+                "Discovering": Variant("b", False),
+                "Roles": Variant("as", ["central"]),
+            }
+            dev_props = {
+                "Adapter": Variant("o", adapter_path),
+                "Address": Variant("s", dev_addr),
+                "AddressType": Variant("s", "public"),
+                "RSSI": Variant("n", -60),
+                "Paired": Variant("b", False),
+                "Connected": Variant("b", False),
+                "ServicesResolved": Variant("b", False),
+            }
+            objects = {
+                adapter_path: {ADAPTER: adapter_props},
+                dev_path: {DEVICE: dev_props},
+            }
+            calls = {"start": 0, "stop": 0}
+
+            def handle(msg):
+                if msg.message_type != MessageType.METHOD_CALL:
+                    return None
+                if msg.member == "GetManagedObjects":
+                    return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+                if msg.member == "SetDiscoveryFilter":
+                    return Message.new_method_return(msg)
+                if msg.member == "StartDiscovery":
+                    calls["start"] += 1
+                    adapter_props["Discovering"] = Variant("b", True)
+                    return Message.new_method_return(msg)
+                if msg.member == "StopDiscovery":
+                    calls["stop"] += 1
+                    adapter_props["Discovering"] = Variant("b", False)
+                    return Message.new_method_return(msg)
+                if msg.member == "Connect":
+                    dev_props["Connected"] = Variant("b", True)
+                    dev_props["ServicesResolved"] = Variant("b", True)
+                    return Message.new_method_return(msg)
+                if msg.member == "Disconnect":
+                    dev_props["Connected"] = Variant("b", False)
+                    return Message.new_method_return(msg)
+                return Message.new_method_return(msg)
+
+            return adapter_props, dev_props, calls, handle
+
+        # Start BlueZ server #1
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+        owner1 = server.unique_name
+        _ap1, _dp1, calls1, handle1 = make_server_state()
+        server.add_message_handler(handle1)
+
+        cfg_on = {
+            "enabled": True,
+            "adapters": {
+                aid: {
+                    "role": "dual",
+                    "scan_mode": "active",
+                    "connect_enabled": True,
+                    "max_slots": 1,
+                    "approved_devices": [
+                        {"address": dev_addr, "address_type": "public"}
+                    ],
+                }
+            },
+        }
+        await proxy.apply_config(cfg_on)
+        assert calls1["start"] == 1
+        assert aid in ble.scanning
+        assert aid in proxy.scanning
+        assert proxy.state()["adapters"][0]["scan_mode"] == "active"
+
+        await proxy.connect(
+            {
+                "request_id": "00000000-0000-4000-8000-000000000021",
+                "adapter_id": aid,
+                "address": dev_addr,
+                "address_type": "public",
+            }
+        )
+        assert len(proxy.connections) == 1
+        assert proxy.state()["adapters"][0]["slots_free"] == 0
+
+        # Scenario A: BlueZ restart (owner1 -> owner2)
+        sess_before = ble.scan_session()
+        server.disconnect()
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+        owner2 = server.unique_name
+        assert owner2 != owner1
+        ap2, dp2, calls2, handle2 = make_server_state()
+        server.add_message_handler(handle2)
+
+        await proxy.refresh_adapters()
+        assert ble.scan_session() > sess_before
+        assert not proxy.connections
+        assert proxy.state()["adapters"][0]["slots_free"] == 1
+        assert calls2["start"] == 1
+        assert aid in ble.scanning
+        assert aid in proxy.scanning
+        assert aid in ble.observers
+        assert proxy.state()["adapters"][0]["scan_mode"] == "active"
+
+        # Repeated refreshes must NOT duplicate StartDiscovery.
+        for _ in range(3):
+            await proxy.refresh_adapters()
+        assert calls2["start"] == 1
+
+        # Advertisement resumes on server #2.
+        proxy.last_ad_at.pop(aid, None)
+        server.send(
+            Message.new_signal(
+                dev_path,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                "sa{sv}as",
+                [DEVICE, {"RSSI": Variant("n", -55)}, []],
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert aid in proxy.last_ad_at
+
+        # New GATT connection succeeds on freed slot.
+        await proxy.connect(
+            {
+                "request_id": "00000000-0000-4000-8000-000000000022",
+                "adapter_id": aid,
+                "address": dev_addr,
+                "address_type": "public",
+            }
+        )
+        assert len(proxy.connections) == 1
+        assert proxy.state()["adapters"][0]["slots_free"] == 0
+
+        # Scenario B: D-Bus reconnect (same BlueZ owner2, Connected=True survives)
+        sess_before_rec = ble.scan_session()
+        ble.bus.disconnect()
+        ap2["Discovering"] = Variant("b", False)
+        await proxy.refresh_adapters()
+        assert ble.scan_session() > sess_before_rec
+        assert calls2["start"] == 2
+        assert aid in ble.scanning
+        assert aid in proxy.scanning
+        assert aid in ble.observers
+        assert len(proxy.connections) == 1
+        assert proxy.state()["adapters"][0]["slots_free"] == 0
+
+        for _ in range(3):
+            await proxy.refresh_adapters()
+        assert calls2["start"] == 2
+
+        proxy.last_ad_at.pop(aid, None)
+        server.send(
+            Message.new_signal(
+                dev_path,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                "sa{sv}as",
+                [DEVICE, {"RSSI": Variant("n", -52)}, []],
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert aid in proxy.last_ad_at
+
+        # D-Bus reconnect where GATT device disconnected while bus was down.
+        ble.bus.disconnect()
+        ap2["Discovering"] = Variant("b", False)
+        dp2["Connected"] = Variant("b", False)
+        await proxy.refresh_adapters()
+        assert not proxy.connections
+        assert proxy.state()["adapters"][0]["slots_free"] == 1
+        assert calls2["start"] == 3
+
+        # Scenario C: OFF state must NOT start scan after BlueZ restart.
+        await proxy.apply_config({"enabled": False, "adapters": {}})
+        server.disconnect()
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+        _ap3, _dp3, calls3, handle3 = make_server_state()
+        server.add_message_handler(handle3)
+
+        for _ in range(3):
+            await proxy.refresh_adapters()
+        await proxy._reconcile_scans()
+        assert calls3["start"] == 0
+        assert proxy.scanning == set()
+    finally:
+        await proxy.stop()
+        db.db.close()
+        if server:
+            server.disconnect()
+        daemon.terminate()
+        await daemon.wait()

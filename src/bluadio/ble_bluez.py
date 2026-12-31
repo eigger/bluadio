@@ -150,10 +150,31 @@ class BleBlueZ:
         self.owned_connections: set[tuple[str, str]] = set()
         self.gatt_cache: dict[tuple[str, str], dict] = {}
         self.gatt_objects: dict[str, dict[str, dict]] = {}
+        self._session_id: int = 1
+        self._reconcile_after_reconnect: bool = False
+        self._connecting: set[tuple[str, str]] = set()
+
+    def scan_session(self) -> int:
+        return self._session_id
+
+    def _reset_connections_on_bluez_restart(self) -> None:
+        self.owned_connections.clear()
+        self.gatt_cache.clear()
+        self.notify_cbs.clear()
+        self.notify_cbs_by_path.clear()
+        self.notify_paths.clear()
+        self.services_changed_cbs.clear()
+        cbs = list(self.disconnect_cbs.values())
+        self.disconnect_cbs.clear()
+        for cb in cbs:
+            cb()
 
     async def open(self) -> None:
         async with self.lock:
+            prev_owner = self.owner
+            bus_reconnected = False
             if not self.bus or not self.bus.connected:
+                bus_reconnected = self.bus is not None
                 self.bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
                 self.bus.add_message_handler(self.handle)
                 self.owner = ""
@@ -169,11 +190,24 @@ class BleBlueZ:
                     ["type='signal',sender='org.bluez'"],
                     DBUS,
                 )
+                await self.call(
+                    "/org/freedesktop/DBus",
+                    DBUS,
+                    "AddMatch",
+                    "s",
+                    [
+                        "type='signal',sender='org.freedesktop.DBus',"
+                        "interface='org.freedesktop.DBus',"
+                        "member='NameOwnerChanged',arg0='org.bluez'"
+                    ],
+                    DBUS,
+                )
             owner = (
                 await self.call(
                     "/org/freedesktop/DBus", DBUS, "GetNameOwner", "s", [BLUEZ], DBUS
                 )
             )[0]
+            owner_changed = bool(prev_owner and owner != prev_owner)
             if owner != self.owner:
                 self.agent = False
                 self.allowed_agent.clear()
@@ -181,6 +215,13 @@ class BleBlueZ:
                 self.scan_uncertain.clear()
                 self.observers.clear()
                 self.owner = owner
+            if bus_reconnected or owner_changed:
+                self._session_id += 1
+            if owner_changed:
+                self._reconcile_after_reconnect = False
+                self._reset_connections_on_bluez_restart()
+            elif bus_reconnected:
+                self._reconcile_after_reconnect = True
 
     async def call(
         self,
@@ -293,9 +334,45 @@ class BleBlueZ:
                     "error_code": None if d.get("Powered") else "powered_off",
                 }
             )
+        if self._reconcile_after_reconnect:
+            self._reconcile_after_reconnect = False
+            live_connected: set[tuple[str, str]] = set()
+            for d in self.devices.values():
+                if d.get("Connected"):
+                    dev_aid = self.adapters_by_path.get(d.get("Adapter", ""))
+                    dev_addr = str(d.get("Address", "")).upper()
+                    if dev_aid and dev_addr:
+                        live_connected.add((dev_aid, dev_addr))
+            for key in list(self.disconnect_cbs):
+                if key not in live_connected and key not in self._connecting:
+                    self.owned_connections.discard(key)
+                    self.gatt_cache.pop(key, None)
+                    self.services_changed_cbs.pop(key, None)
+                    if cb := self.disconnect_cbs.pop(key, None):
+                        cb()
         return result
 
     def handle(self, message: Message) -> Message | None:
+        if (
+            message.message_type == MessageType.SIGNAL
+            and message.sender == "org.freedesktop.DBus"
+            and message.interface == DBUS
+            and message.member == "NameOwnerChanged"
+            and len(message.body) == 3
+            and message.body[0] == BLUEZ
+        ):
+            _, old_owner, new_owner = message.body
+            if old_owner and old_owner == self.owner and new_owner != old_owner:
+                self.agent = False
+                self.allowed_agent.clear()
+                self.scanning.clear()
+                self.scan_uncertain.clear()
+                self.observers.clear()
+                self.owner = str(new_owner or "")
+                self._session_id += 1
+                self._reconcile_after_reconnect = False
+                self._reset_connections_on_bluez_restart()
+            return None
         if not self.owner or message.sender != self.owner:
             return None
         if (
@@ -621,6 +698,7 @@ class BleBlueZ:
         self.disconnect_cbs[(adapter_id, target)] = on_disconnect
         self.services_changed_cbs[(adapter_id, target)] = on_services_changed
         self.owned_connections.add((adapter_id, target))
+        self._connecting.add((adapter_id, target))
         try:
             await self.call(dev_path, DEVICE, "Connect", limit=max(1.0, timeout_s))
             deadline = self.clock() + max(1.0, timeout_s)
@@ -655,6 +733,8 @@ class BleBlueZ:
             self.disconnect_cbs.pop((adapter_id, target), None)
             self.services_changed_cbs.pop((adapter_id, target), None)
             raise
+        finally:
+            self._connecting.discard((adapter_id, target))
 
     async def disconnect(self, adapter_id: str, address: str) -> bool:
         target = address.upper()

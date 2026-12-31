@@ -459,4 +459,7 @@ M1–M5 검증 기록
   - R19: `BleBlueZ`와 `BleProxy`에 검색 결과 불명 상태(`scan_uncertain`)와 읽기 전용 `is_discovering()`을 추가했다. `StartDiscovery` 응답 유실(`TimeoutError`/`CancelledError`) 또는 `StopDiscovery` 시간 초과·실패 시 불명 상태로 기록해 `StartDiscovery` 반복을 차단하고(`outcome_unknown`), 서비스가 소유하거나 불명 상태인 BLE 세션에 한해 옵션 OFF 시 `StopDiscovery`로 정리한다(외부 앱·Classic 오디오 검색은 0회 호출). `"No discovery started"` 응답 및 읽기 전용 `Discovering=False` 관측 시 복구되며 BlueZ 재시작·버스 재연결 시 상태를 초기화한다(`test_r19_bluez_scan_uncertain_start_stop_and_external_protection`, `test_r19_proxy_scan_start_timeout_off_and_recovery`, `test_r19_proxy_scan_stop_timeout_blocks_restart_until_recovered`).
   - `hass-bluadio` PR #41은 사용자 승인에 따라 squash 병합(`09e1c73835d7507320592f1b6e25e4fc85206d3c`)했다.
   - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **446 passed in 25.62s**.
-- [ ] **7차 독립 리뷰 대기**: R19 수정분에 대한 별도 세션 재검토가 남아 있다.
+- [x] **7차 독립 리뷰 개선(PR #40, R20)**:
+  - R20: `BleBackend.scan_session() -> int`를 추가하고 `BleBlueZ`가 `NameOwnerChanged`(BlueZ 재시작) 및 D-Bus 버스 재연결 시 `_session_id`를 증가시키도록 수정했다. BlueZ owner 변경 시 기존 GATT 연결·슬롯을 정리하고, 같은 owner의 D-Bus 재연결 시에는 `adapters()`에서 `Connected=True`인 연결만 유지하고 끊어진 연결만 정리한다. `BleProxy`는 `_sync_backend_session()`·`scan_backend_sessions`로 양쪽 상태를 동기화해 활성 어댑터 검색을 정확히 한 번 복구하고 OFF 상태에서는 시작하지 않으며, 세션 불일치 시 `state()`가 `scan_mode="none"`을 반환한다(`test_r20_bluez_restart_and_dbus_reconnect_recover_scan_and_connections`, `test_r20_proxy_resyncs_scan_on_backend_session_change_and_respects_off`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **448 passed in 25.45s**.
+- [ ] **8차 독립 리뷰 대기**: R20 수정분에 대한 별도 세션 재검토가 남아 있다.
