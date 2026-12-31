@@ -416,3 +416,18 @@ M1–M5 검증 기록
 - [x] 구현에 참여하지 않은 별도 에이전트가 cab4ce1를 독립 리뷰했다. 병합을 막을 결함은 없었다. 두 아키텍처의 파일이 뒤바뀌어도 서명하는 문제를 실제 빌드로 재현하고, 서명 전에 프로그램의 CPU 종류를 확인하도록 고쳐 회귀 시험을 추가했다. 수정 후 시험 빌드의 두 파일은 통과하고 뒤바꾼 파일은 거절된다. 이 수정은 자체 검토만 했다.
 - [ ] 서명 키를 쓰는 전체 흐름과 0.9.0에서의 실제 업데이트를 다음 릴리스에서 확인한다.
 - [ ] x86_64 실기기 또는 USB 동글을 연결한 가상 머신에서 설치, 페어링, 재생, 업데이트, 제거를 확인한다.
+
+## BLE 프록시 선택 기능 구현과 병행 검증
+
+- [x] 현행 코드 확인. Classic 검색은 단일 관찰자와 `bredr` 필터를 사용하며 기존 HA 통합에는 원격 BLE 스캐너 등록이 없다.
+- [x] Linux Docker에서 `python -m pytest -q tests/test_bluez.py tests/test_audio.py` 69건 통과. macOS 최초 실행은 Linux boot_id 부재로 19건 실패했다. 현행 오디오 회귀 검사만 해당한다.
+- [x] HA 2026.8.0 / habluetooth 6.26.5 및 HA 2026.10.4 / 7.1.2에서 임시 pytest 각 1건 통과. 테스트용 HA Bluetooth 관리자에 비연결 원격 스캐너를 등록하고 `test_play_and_lost_response`의 모의 `play_url` 응답을 보류한 동안 제조사 값 0~999의 광고를 순차 주입했다. 마지막 값 999, 연결 가능 목록 제외, 기존 재생 제어 단언 및 해제를 확인했다. Bluetooth 저장소와 매처는 모의 객체다. 실제 음향·무선·GATT·네트워크는 포함하지 않는다.
+- [x] Raspberry Pi 3 Model B Rev 1.2, Linux 6.18.34+rpt-rpi-v8, BlueZ 5.82에서 내장 UART 컨트롤러 하나의 BR/EDR·LE 활성화와 동시 지원 비트를 확인했다.
+- [x] 동일 어댑터 단기 실측. BLE 검색 후 이중 모드 스피커 표시 이름이 바뀌어 사용자가 동일 기기임을 확인했다. 승인한 A2DP 프로필에 연결하고 해당 PipeWire 노드 일련번호에만 pw-play로 저음량 440Hz 시험음을 보냈다. 2초 후 BlueZ D-Bus에서 Transport=le, DuplicateData=true로 검색했다. 10.79초간 출력 노드 running 10/10회, 장치 경로 24개에서 RSSI 변경 62건을 관측했다. 광고 원문·누락률, 청감, 장시간 안정성, 실제 Bluadio 경유 재생은 미검증이다.
+- [ ] - [x] 동일 컨트롤러에서 세 기능의 단기 병행 확인. HA 관측값의 connectable=false만으로 기기 연결 가능 여부를 판단하지 않고 실제 주소·제조사 코드와 btmon의 ADV_IND를 확인했다. 위 시험과 같은 재생·검색 중 별도 승인 BLE 기기에 연결했다. 검색 시작 후 12.22초 구간에서 연결 시점과 반복 관측 5회 모두 출력 running, 표준 GATT 특성 읽기 5/5회 성공(각 2바이트), 반복 구간에 RSSI 변경 39건을 관측했다. 종료 후 검색 꺼짐, 연결 0개, 기존 페어링 2개 유지 확인. 쓰기·알림·페어링은 시험하지 않았다.
+- [x] 별도 BlueZ 세션(`src/bluadio/ble_bluez.py`)과 광고 전송(`/v1/ble/events`, 분리 큐 256/256) → 승인·원자적 슬롯(1)·GATT 및 범위 제한 Agent(`src/bluadio/ble.py`) → 재시작·유지보수·동글 분리·토큰 폐기·15초 연결 단절 유예·과부하 복구까지 구현했다. `tests/fixtures/v1.json` 계약을 `hass-bluadio`와 바이트 단위로 일치시켰다. DB 스키마를 v5→v6(`ble_config`, `ble_bonds`)로 확장했고 신규·기존 설치 모두 기본 꺼짐이다.
+- [x] Linux Docker(`bluadio-check-tmp:latest`, Python 3.14.11, non-root `tester` 사용자)에서 `ruff format --check .`, `ruff check .`, `mypy src`, `python -m pytest -q`를 실행해 425건 전체 통과했다(`tests/test_ble_bluez.py` 실제 사설 `dbus-daemon` 동시 Classic/BLE 필터 병합·Agent·GATT·공유 해제 보호, `tests/test_ble_proxy.py` 승인·슬롯·멱등 쓰기·MTU·타임아웃·bond 보존·과부하·프라이버시·재생 중 켜기/끄기·유예 만료·동글 제거·유지보수 포함).
+- [x] ‘Bluetooth 프록시 사용’ 기본 꺼짐, 재생 중 켜기·끄기, 유지보수/동글 분리/토큰 폐기/15초 유예 만료, 기존 출력과 임대 보존을 모의/사설 D-Bus 환경에서 확인했다.
+- [x] 설치·옵트인·어댑터 역할·승인·비활성화·복구·업데이트·제거 안내를 `README.md`, `README.ko.md`, `INSTALL.md`, `INSTALL.ko.md`에 반영했다.
+- [ ] **조합별 안정성 시험 (미검증)**: 승인된 실기기 환경(SSH 키 없음, 본 작업 범위 외)에서 A2DP 단독 기준선, BLE 단독 기준선, 별도 광고 송신기와 GATT 대상, 허용치, 60분 이상 병행 시험, 2.4GHz Wi-Fi 부하, 실제 음향 및 누락률·최대 공백·GATT 지연 실측이 남아 있다.
+- [ ] **독립 리뷰 대기**: 구현에 참여하지 않은 별도 Codex 세션에서 변경분 및 검증 근거를 독립 검토해야 한다.

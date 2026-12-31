@@ -15,6 +15,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .api import Control
+from .ble_bluez import BleBlueZ
 from .bluez import BlueZ
 from .discovery import addresses, advertise
 from .graph import Graph, snapshot, wired_outputs
@@ -190,6 +191,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
         store = Database(path / "state.sqlite")
         try:
             radio = BlueZ()
+            ble_radio = BleBlueZ()
 
             def origins() -> list[str]:
                 session = store.session()
@@ -236,6 +238,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                     options,
                     output_delay=radio.output_delay,
                     quiet=quiet,
+                    ble=ble_radio,
                 ),
                 stop,
                 path,

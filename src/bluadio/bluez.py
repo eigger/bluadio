@@ -83,6 +83,7 @@ class BlueZ:
         self.listed = False  # BlueZ has answered, even if it had no adapter.
         self.trace: Callable[[str, dict], None] | None = None
         self.repeated = ("", "")
+        self.shared: Callable[[str, str], bool] | None = None
 
     async def call(
         self,
@@ -297,12 +298,21 @@ class BlueZ:
             or d.get("AddressType") == "random"
         ):
             return
+        is_sink = SINK in d.get("UUIDs", [])
+        is_audio = (d.get("Class", 0) & 0x1F00) == 0x400
+        if (
+            not is_sink
+            and not is_audio
+            and (d.get("ServiceData") or d.get("ManufacturerData"))
+        ):
+            # Ignore pure BLE advertisements when observing Classic audio devices.
+            return
         observe(
             {
                 "address": d["Address"],
                 "name": d.get("Name"),
-                "sink": SINK in d.get("UUIDs", []),
-                "audio": (d.get("Class", 0) & 0x1F00) == 0x400,
+                "sink": is_sink,
+                "audio": is_audio,
                 "rssi": delta["RSSI"],
             }
         )
@@ -630,6 +640,9 @@ class BlueZ:
                         raise
                 path, d = await self.device(adapter, address)
             if d.get("Connected"):
+                # Never drop the whole link when a BLE proxy session shares it.
+                if self.shared and self.shared(adapter, address):
+                    return False
                 await self.call(path, DEVICE, "Disconnect")
                 _, d = await self.device(adapter, address)
             return d.get("Connected") is False

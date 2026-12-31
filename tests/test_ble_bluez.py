@@ -1,0 +1,399 @@
+"""Tests for the separate BlueZ D-Bus BLE client, filter merging, Agent1, and GATT."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+from dbus_fast import Message, MessageType, Variant
+from dbus_fast.aio import MessageBus
+
+from bluadio.ble_bluez import (
+    BLE_AGENT,
+    GATT_CHAR,
+    GATT_DESC,
+    GATT_SERVICE,
+    BleBlueZ,
+    _adapter_id,
+)
+from bluadio.bluez import ADAPTER, BLUEZ, DEVICE, SINK, BlueZ
+from bluadio.ledger import Fault
+
+
+def test_scoped_ble_agent():
+    ble = BleBlueZ()
+    ble.owner = ":1.9"
+    ble.allowed_agent["/org/bluez/hci0/dev_11_22_33_44_55_66"] = lambda: True
+
+    def req(path, member="RequestAuthorization", sender=":1.9"):
+        msg = Message(
+            path=BLE_AGENT,
+            interface="org.bluez.Agent1",
+            member=member,
+            sender=sender,
+            signature="o",
+            body=[path],
+            serial=1,
+        )
+        return ble.handle(msg)
+
+    assert (
+        req("/org/bluez/hci0/dev_11_22_33_44_55_66").message_type
+        == MessageType.METHOD_RETURN
+    )
+    assert (
+        req("/org/bluez/hci0/dev_11_22_33_44_55_66", "RequestConfirmation").message_type
+        == MessageType.METHOD_RETURN
+    )
+    assert (
+        req("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF").message_type == MessageType.ERROR
+    )
+    assert (
+        req("/org/bluez/hci0/dev_11_22_33_44_55_66", "RequestPinCode").message_type
+        == MessageType.ERROR
+    )
+    assert req("/org/bluez/hci0/dev_11_22_33_44_55_66", sender=":1.8") is None
+    ble.allowed_agent["/org/bluez/hci0/dev_11_22_33_44_55_66"] = lambda: False
+    assert (
+        req("/org/bluez/hci0/dev_11_22_33_44_55_66").message_type == MessageType.ERROR
+    )
+
+
+async def test_shared_device_disconnect_skips_whole_disconnect():
+    radio = BlueZ()
+    radio.shared = lambda adapter, addr: True
+    radio.device = AsyncMock(
+        return_value=("/org/bluez/hci0/dev_11_22_33_44_55_66", {"Connected": True})
+    )
+    radio.call = AsyncMock(return_value=[])
+    ok = await radio.disconnect("bt-demo", "11:22:33:44:55:66")
+    assert ok is False
+    # Only DisconnectProfile(SINK) was called; whole-device Disconnect was blocked.
+    assert [c.args[2] for c in radio.call.call_args_list] == ["DisconnectProfile"]
+
+
+async def test_separate_dbus_coexistence_and_gatt(monkeypatch):
+    daemon = await asyncio.create_subprocess_exec(
+        "dbus-daemon",
+        "--session",
+        "--nofork",
+        "--print-address=1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    classic = BlueZ()
+    ble = BleBlueZ()
+    server = None
+    classic_task = None
+    try:
+        address = (await asyncio.wait_for(daemon.stdout.readline(), 2)).decode().strip()
+        assert address.startswith("unix:")
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+
+        adapter_path = "/org/bluez/hci0"
+        adapter_mac = "02:00:00:00:00:01"
+        aid = _adapter_id(adapter_mac)
+        ble_dev = adapter_path + "/dev_11_22_33_44_55_66"
+        speaker_dev = adapter_path + "/dev_AA_BB_CC_DD_EE_FF"
+        svc_path = ble_dev + "/service0010"
+        char_path = svc_path + "/char0012"
+        desc_path = char_path + "/desc0013"
+
+        ble_props = {
+            "Adapter": Variant("o", adapter_path),
+            "Address": Variant("s", "11:22:33:44:55:66"),
+            "AddressType": Variant("s", "public"),
+            "Name": Variant("s", "BTHome Sensor"),
+            "RSSI": Variant("n", -58),
+            "TxPower": Variant("n", 0),
+            "UUIDs": Variant("as", ["0000fcd2-0000-1000-8000-00805f9b34fb"]),
+            "ServiceData": Variant(
+                "a{sv}",
+                {
+                    "0000fcd2-0000-1000-8000-00805f9b34fb": Variant(
+                        "ay", b"\x40\x01\x02"
+                    )
+                },
+            ),
+            "ManufacturerData": Variant("a{qv}", {0x004C: Variant("ay", b"\x02\x15")}),
+            "Paired": Variant("b", False),
+            "Connected": Variant("b", False),
+            "ServicesResolved": Variant("b", False),
+        }
+        speaker_props = {
+            "Adapter": Variant("o", adapter_path),
+            "Address": Variant("s", "AA:BB:CC:DD:EE:FF"),
+            "AddressType": Variant("s", "public"),
+            "Name": Variant("s", "Desk Speaker"),
+            "RSSI": Variant("n", -42),
+            "Class": Variant("u", 0x240404),
+            "UUIDs": Variant("as", [SINK]),
+            "Paired": Variant("b", True),
+            "Connected": Variant("b", False),
+        }
+        objects = {
+            adapter_path: {
+                ADAPTER: {
+                    "Address": Variant("s", adapter_mac),
+                    "Name": Variant("s", "hci0"),
+                    "Powered": Variant("b", True),
+                    "Roles": Variant("as", ["central", "peripheral"]),
+                    "UUIDs": Variant("as", [SINK]),
+                }
+            },
+            ble_dev: {DEVICE: ble_props},
+            speaker_dev: {DEVICE: speaker_props},
+            svc_path: {
+                GATT_SERVICE: {
+                    "UUID": Variant("s", "0000180f-0000-1000-8000-00805f9b34fb"),
+                    "Device": Variant("o", ble_dev),
+                    "Primary": Variant("b", True),
+                }
+            },
+            char_path: {
+                GATT_CHAR: {
+                    "UUID": Variant("s", "00002a19-0000-1000-8000-00805f9b34fb"),
+                    "Service": Variant("o", svc_path),
+                    "Flags": Variant(
+                        "as", ["read", "write", "write-without-response", "notify"]
+                    ),
+                    "MTU": Variant("q", 247),
+                }
+            },
+            desc_path: {
+                GATT_DESC: {
+                    "UUID": Variant("s", "00002902-0000-1000-8000-00805f9b34fb"),
+                    "Characteristic": Variant("o", char_path),
+                }
+            },
+        }
+        filters = {}
+        active_discoveries = set()
+        stopped_senders = []
+        writes = []
+        registered_agents = []
+        removed = []
+
+        def handle(msg):
+            if msg.message_type != MessageType.METHOD_CALL:
+                return None
+            if msg.member == "GetManagedObjects":
+                return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "SetDiscoveryFilter":
+                filters[msg.sender] = {k: v.value for k, v in msg.body[0].items()}
+                return Message.new_method_return(msg)
+            if msg.member == "StartDiscovery":
+                active_discoveries.add(msg.sender)
+                return Message.new_method_return(msg)
+            if msg.member == "StopDiscovery":
+                active_discoveries.discard(msg.sender)
+                stopped_senders.append(msg.sender)
+                return Message.new_method_return(msg)
+            if msg.member == "RegisterAgent":
+                registered_agents.append(msg.body[0])
+                return Message.new_method_return(msg)
+            if msg.member == "Connect" and msg.path == ble_dev:
+                ble_props["Connected"] = Variant("b", True)
+                ble_props["ServicesResolved"] = Variant("b", True)
+                return Message.new_method_return(msg)
+            if msg.member == "Disconnect" and msg.path == ble_dev:
+                ble_props["Connected"] = Variant("b", False)
+                return Message.new_method_return(msg)
+            if msg.member == "ReadValue":
+                return Message.new_method_return(msg, "ay", [b"\x64"])
+            if msg.member == "WriteValue":
+                opts = {k: v.value for k, v in msg.body[1].items()}
+                writes.append((msg.path, bytes(msg.body[0]), opts))
+                return Message.new_method_return(msg)
+            if msg.member in ("StartNotify", "StopNotify"):
+                return Message.new_method_return(msg)
+            if msg.member == "Pair" and msg.path == ble_dev:
+                ble_props["Paired"] = Variant("b", True)
+                return Message.new_method_return(msg)
+            if msg.member == "RemoveDevice":
+                removed.append(msg.body[0])
+                return Message.new_method_return(msg)
+            return Message.new_method_return(msg)
+
+        server.add_message_handler(handle)
+
+        # Open Classic and BLE on separate D-Bus connections.
+        assert await classic.adapters()
+        assert await ble.adapters()
+        assert classic.bus is not ble.bus
+        assert classic.bus.unique_name != ble.bus.unique_name
+        assert ble.supported_scan_modes(aid) == ["active"]
+
+        classic_obs = []
+        ble_obs = []
+        classic_task = asyncio.create_task(classic.scan(aid, classic_obs.append))
+        await asyncio.sleep(0.05)
+        await ble.start_scan(aid, "active", ble_obs.append)
+        await asyncio.sleep(0.05)
+
+        # Separate discovery filters coexist without overwriting each other.
+        assert filters[classic.bus.unique_name]["Transport"] == "bredr"
+        assert filters[ble.bus.unique_name]["Transport"] == "le"
+        assert filters[ble.bus.unique_name]["DuplicateData"] is True
+        assert len(active_discoveries) == 2
+
+        # Send a BLE advertisement update + dual-mode speaker name change.
+        server.send(
+            Message.new_signal(
+                ble_dev,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                "sa{sv}as",
+                [DEVICE, {"RSSI": Variant("n", -50)}, []],
+            )
+        )
+        server.send(
+            Message.new_signal(
+                speaker_dev,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                "sa{sv}as",
+                [
+                    DEVICE,
+                    {
+                        "Name": Variant("s", "Desk Speaker LE"),
+                        "RSSI": Variant("n", -40),
+                    },
+                    [],
+                ],
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        assert any(o["address"] == "11:22:33:44:55:66" for o in ble_obs)
+        bthome = next(o for o in ble_obs if o["address"] == "11:22:33:44:55:66")
+        assert (
+            bthome["service_data"]["0000fcd2-0000-1000-8000-00805f9b34fb"] == "400102"
+        )
+        assert bthome["manufacturer_data"]["76"] == "0215"
+        assert bthome["raw"] is None
+        # Classic observer ignores non-sink BLE-only device.
+        assert all(o["address"] != "11:22:33:44:55:66" for o in classic_obs)
+
+        # Stopping BLE discovery leaves Classic discovery active.
+        await ble.stop_scan(aid)
+        await asyncio.sleep(0.05)
+        assert classic.bus.unique_name in active_discoveries
+        assert ble.bus.unique_name not in active_discoveries
+
+        # Unsupported passive scan mode is rejected.
+        with pytest.raises(Fault) as exc:
+            await ble.start_scan(aid, "passive", ble_obs.append)
+        assert exc.value.code == "unsupported_scan_mode"
+
+        # Dual-mode device cannot be opened via general Connect.
+        with pytest.raises(Fault) as exc:
+            await ble.connect(
+                aid,
+                "AA:BB:CC:DD:EE:FF",
+                "public",
+                5.0,
+                False,
+                lambda: None,
+                lambda: None,
+            )
+        assert exc.value.code == "dual_mode_unsupported"
+
+        # Full GATT lifecycle on LE-only device.
+        sc_events = []
+        notifs = []
+        info = await ble.connect(
+            aid,
+            "11:22:33:44:55:66",
+            "public",
+            5.0,
+            False,
+            lambda: None,
+            lambda: sc_events.append(True),
+        )
+        assert info["mtu"] == 247
+        assert info["services_resolved"] is True
+
+        tree = await ble.services(aid, "11:22:33:44:55:66")
+        assert len(tree) == 1
+        ch = tree[0]["characteristics"][0]
+        desc = ch["descriptors"][0]
+        assert (
+            await ble.read(aid, "11:22:33:44:55:66", characteristic_handle=ch["handle"])
+            == b"\x64"
+        )
+        assert (
+            await ble.read(aid, "11:22:33:44:55:66", descriptor_handle=desc["handle"])
+            == b"\x64"
+        )
+
+        await ble.write(
+            aid, "11:22:33:44:55:66", b"\x01", True, characteristic_handle=ch["handle"]
+        )
+        await ble.write(
+            aid, "11:22:33:44:55:66", b"\x02", False, characteristic_handle=ch["handle"]
+        )
+        await ble.write(
+            aid,
+            "11:22:33:44:55:66",
+            b"\x01\x00",
+            True,
+            descriptor_handle=desc["handle"],
+        )
+        assert writes[0] == (char_path, b"\x01", {"type": "request"})
+        assert writes[1] == (char_path, b"\x02", {"type": "command"})
+        assert writes[2] == (desc_path, b"\x01\x00", {})
+
+        await ble.start_notify(
+            aid,
+            "11:22:33:44:55:66",
+            ch["handle"],
+            lambda uuid, data: notifs.append((uuid, data)),
+        )
+        # Clear cache temporarily; notification callback must still fire via path map.
+        ble.gatt_cache.pop((aid, "11:22:33:44:55:66"), None)
+        server.send(
+            Message.new_signal(
+                char_path,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                "sa{sv}as",
+                [GATT_CHAR, {"Value": Variant("ay", b"\x55")}, []],
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert notifs == [("00002a19-0000-1000-8000-00805f9b34fb", b"\x55")]
+
+        # ServicesChanged via InterfacesRemoved invalidates cache.
+        await ble.clear_cache(aid, "11:22:33:44:55:66")
+        server.send(
+            Message.new_signal(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                "oas",
+                [desc_path, [GATT_DESC]],
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert sc_events
+        assert (aid, "11:22:33:44:55:66") not in ble.gatt_cache
+
+        # Explicit pair registers scoped BLE agent and unpair removes device.
+        assert await ble.pair(aid, "11:22:33:44:55:66", lambda: True) is True
+        assert BLE_AGENT in registered_agents
+        await ble.unpair(aid, "11:22:33:44:55:66")
+        assert ble_dev in removed
+
+        await ble.disconnect(aid, "11:22:33:44:55:66")
+        assert ble.bus.unique_name in stopped_senders
+    finally:
+        if classic_task:
+            classic_task.cancel()
+            await asyncio.gather(classic_task, return_exceptions=True)
+        await ble.close()
+        await classic.close()
+        if server:
+            server.disconnect()
+        daemon.terminate()
+        await daemon.wait()

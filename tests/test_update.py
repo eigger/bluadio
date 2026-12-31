@@ -75,7 +75,7 @@ class FakeHost(Host):
                 store.execute("ALTER TABLE routes ADD COLUMN future TEXT")
                 store.execute("CREATE TABLE future(id TEXT)")
                 store.execute("PRAGMA user_version=90")
-            elif b"migrates" not in self.running and version > 5:
+            elif b"migrates" not in self.running and version > 6:
                 self.running = b"broken: newer schema"
             if b"forgets" in self.running:
                 store.execute(
@@ -199,7 +199,7 @@ def test_update_then_rollback(lab):
     lab.updater.apply()
     assert lab.updater.job()["status"] == "rolled_back"
     assert lab.host.running == program("1.0.0")
-    assert lab.rows("PRAGMA user_version") == [(5,)]
+    assert lab.rows("PRAGMA user_version") == [(6,)]
     assert lab.rows("SELECT * FROM generations") == [("device", 12)]
     assert lab.rows("SELECT id,status FROM leases") == [("closed", "released")]
     assert lab.rows("SELECT route FROM removed") == [("route",)]
@@ -274,7 +274,7 @@ def test_power_cut_at_every_step(tmp_path, monkeypatch, flags):
             assert lab.updater.previous() == "1.0.0"
         else:
             assert lab.host.running == program("1.0.0")
-            assert lab.rows("PRAGMA user_version") == [(5,)]
+            assert lab.rows("PRAGMA user_version") == [(6,)]
         if done:
             break
         cuts += 1

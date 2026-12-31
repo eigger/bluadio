@@ -62,6 +62,65 @@ class Audio(Protocol):
     async def stop(self, speaker_id: str) -> None: ...
 
 
+class BleBackend(Protocol):
+    async def adapters(self) -> list[dict]: ...
+    def supported_scan_modes(self, adapter_id: str) -> list[str]: ...
+    async def start_scan(
+        self, adapter_id: str, mode: str, observe: Callable[[dict], None]
+    ) -> None: ...
+    async def stop_scan(self, adapter_id: str) -> None: ...
+    async def connect(
+        self,
+        adapter_id: str,
+        address: str,
+        address_type: str,
+        timeout_s: float,
+        pair: bool,
+        on_disconnect: Callable[[], None],
+        on_services_changed: Callable[[], None],
+    ) -> dict: ...
+    async def disconnect(self, adapter_id: str, address: str) -> bool: ...
+    async def services(
+        self, adapter_id: str, address: str, refresh: bool = False
+    ) -> list[dict]: ...
+    async def read(
+        self,
+        adapter_id: str,
+        address: str,
+        *,
+        characteristic_handle: int | None = None,
+        descriptor_handle: int | None = None,
+    ) -> bytes: ...
+    async def write(
+        self,
+        adapter_id: str,
+        address: str,
+        value: bytes,
+        response: bool,
+        *,
+        characteristic_handle: int | None = None,
+        descriptor_handle: int | None = None,
+    ) -> None: ...
+    async def start_notify(
+        self,
+        adapter_id: str,
+        address: str,
+        characteristic_handle: int,
+        callback: Callable[[str, bytes], None],
+    ) -> None: ...
+    async def stop_notify(
+        self, adapter_id: str, address: str, characteristic_handle: int
+    ) -> None: ...
+    async def pair(
+        self, adapter_id: str, address: str, valid: Callable[[], bool]
+    ) -> bool: ...
+    async def unpair(self, adapter_id: str, address: str) -> None: ...
+    async def clear_cache(self, adapter_id: str, address: str) -> list[dict]: ...
+    async def is_paired(self, adapter_id: str, address: str) -> bool: ...
+    async def is_dual_mode(self, adapter_id: str, address: str) -> bool: ...
+    async def close(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class Runtime:
     store: Store
@@ -73,6 +132,7 @@ class Runtime:
     output_options: Callable[[str, str], list[str]] | None = None
     output_delay: Callable[[str, str], dict | None] | None = None
     quiet: Callable[[str, str], bool] | None = None
+    ble: BleBackend | None = None
 
 
 class Database:
@@ -106,7 +166,7 @@ class Database:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 5:
+                if version > 6:
                     raise RuntimeError(
                         "Newer database schema. Restore the matching service version."
                     )
@@ -146,7 +206,17 @@ class Database:
                     self.db.execute(
                         "ALTER TABLE session ADD COLUMN updates INTEGER NOT NULL DEFAULT 0"
                     )
-                    self.db.execute("PRAGMA user_version=5")
+                if version < 6:
+                    self.db.execute(
+                        "CREATE TABLE ble_config(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL DEFAULT '{}')"
+                    )
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO ble_config(id,enabled,body) VALUES(1,0,'{}')"
+                    )
+                    self.db.execute(
+                        "CREATE TABLE ble_bonds(adapter TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY(adapter, address))"
+                    )
+                    self.db.execute("PRAGMA user_version=6")
         except BaseException:
             self.db.close()
             raise
@@ -222,3 +292,40 @@ class Database:
         return self.db.execute(
             "SELECT fingerprint FROM identity WHERE id=1"
         ).fetchone()[0]
+
+    def ble_config(self) -> tuple[bool, dict]:
+        row = self.db.execute(
+            "SELECT enabled, body FROM ble_config WHERE id=1"
+        ).fetchone()
+        if not row:
+            return False, {}
+        return bool(row[0]), json.loads(row[1])
+
+    def save_ble_config(self, enabled: bool, body: dict) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT INTO ble_config(id,enabled,body) VALUES(1,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, body=excluded.body",
+                (int(enabled), json.dumps(body)),
+            )
+
+    def add_ble_bond(self, adapter: str, address: str) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO ble_bonds(adapter, address) VALUES(?,?)",
+                (adapter, address.upper()),
+            )
+
+    def has_ble_bond(self, adapter: str, address: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM ble_bonds WHERE adapter=? AND address=?",
+            (adapter, address.upper()),
+        ).fetchone()
+        return row is not None
+
+    def remove_ble_bond(self, adapter: str, address: str) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM ble_bonds WHERE adapter=? AND address=?",
+                (adapter, address.upper()),
+            )
