@@ -2095,3 +2095,230 @@ async def test_r17_connect_response_includes_service_epoch(tmp_path):
         await client.close()
         await server.close()
         db.db.close()
+
+
+async def test_r18_start_scan_in_flight_off_stops_and_clears_scanning(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": 1,
+                "approved_devices": [],
+            }
+        },
+    }
+    try:
+        scan_entered = asyncio.Event()
+        release_scan = asyncio.Event()
+        stop_scan_calls: list[str] = []
+
+        async def gated_start_scan(aid, mode, observe):
+            scan_entered.set()
+            await release_scan.wait()
+            ble_backend.observers[aid] = observe
+
+        async def tracked_stop_scan(aid):
+            stop_scan_calls.append(aid)
+            ble_backend.observers.pop(aid, None)
+
+        ble_backend.start_scan = gated_start_scan
+        ble_backend.stop_scan = tracked_stop_scan
+
+        on_task = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json=cfg_on,
+            )
+        )
+        await asyncio.wait_for(scan_entered.wait(), timeout=2.0)
+
+        off_task = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json={"enabled": False, "adapters": {}},
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not off_task.done()
+
+        release_scan.set()
+        r_on = await asyncio.wait_for(on_task, timeout=2.0)
+        r_off = await asyncio.wait_for(off_task, timeout=2.0)
+        assert r_on.status == 200
+        assert r_off.status == 200
+
+        assert service.ble.enabled is False
+        assert service.ble.scanning == set()
+        assert stop_scan_calls == ["bt-adapter1"]
+        assert service.ble.grace_task is None
+
+        for _ in range(3):
+            await service.ble.refresh_adapters()
+        assert service.ble.scanning == set()
+        assert stop_scan_calls == ["bt-adapter1"]
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r18_start_scan_in_flight_off_then_on_preserves_new_session_scan(
+    tmp_path,
+):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": 1,
+                "approved_devices": [],
+            }
+        },
+    }
+    try:
+        events: list[str] = []
+        scan_count = 0
+        scan1_entered = asyncio.Event()
+        release_scan1 = asyncio.Event()
+
+        async def sequenced_start_scan(aid, mode, observe):
+            nonlocal scan_count
+            scan_count += 1
+            num = scan_count
+            events.append(f"start_scan:{num}")
+            if num == 1:
+                scan1_entered.set()
+                await release_scan1.wait()
+            ble_backend.observers[aid] = observe
+
+        async def tracked_stop_scan(aid):
+            events.append("stop_scan")
+            ble_backend.observers.pop(aid, None)
+
+        ble_backend.start_scan = sequenced_start_scan
+        ble_backend.stop_scan = tracked_stop_scan
+
+        first_on = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json=cfg_on,
+            )
+        )
+        await asyncio.wait_for(scan1_entered.wait(), timeout=2.0)
+
+        off_task = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json={"enabled": False, "adapters": {}},
+            )
+        )
+        await asyncio.sleep(0.03)
+
+        second_on = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json=cfg_on,
+            )
+        )
+        await asyncio.sleep(0.03)
+
+        release_scan1.set()
+        r_on1 = await asyncio.wait_for(first_on, timeout=2.0)
+        r_off = await asyncio.wait_for(off_task, timeout=2.0)
+        r_on2 = await asyncio.wait_for(second_on, timeout=2.0)
+        assert r_on1.status == 200
+        assert r_off.status == 200
+        assert r_on2.status == 200
+
+        assert events == ["start_scan:1", "stop_scan", "start_scan:2"]
+        assert service.ble.enabled is True
+        assert service.ble.scanning == {"bt-adapter1"}
+        assert service.ble.scan_generations["bt-adapter1"] == service.ble.generation
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r18_start_scan_in_flight_adapter_removed_clears_scanning(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": 1,
+                "approved_devices": [],
+            }
+        },
+    }
+    try:
+        scan_entered = asyncio.Event()
+        release_scan = asyncio.Event()
+        stop_scan_calls: list[str] = []
+
+        async def gated_start_scan(aid, mode, observe):
+            scan_entered.set()
+            await release_scan.wait()
+            ble_backend.observers[aid] = observe
+
+        async def tracked_stop_scan(aid):
+            stop_scan_calls.append(aid)
+            ble_backend.observers.pop(aid, None)
+
+        ble_backend.start_scan = gated_start_scan
+        ble_backend.stop_scan = tracked_stop_scan
+
+        on_task = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json=cfg_on,
+            )
+        )
+        await asyncio.wait_for(scan_entered.wait(), timeout=2.0)
+
+        ble_backend.adapter_list = []
+        refresh_task = asyncio.create_task(service.ble.refresh_adapters())
+        await asyncio.sleep(0.05)
+        assert not refresh_task.done()
+
+        release_scan.set()
+        r_on = await asyncio.wait_for(on_task, timeout=2.0)
+        await asyncio.wait_for(refresh_task, timeout=2.0)
+        assert r_on.status == 200
+
+        assert service.ble.scanning == set()
+        assert stop_scan_calls == ["bt-adapter1"]
+        assert "bt-adapter1" not in service.ble.adapter_info
+        assert service.ble.adapter_errors.get("bt-adapter1") == "adapter_unavailable"
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()

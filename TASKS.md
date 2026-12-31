@@ -452,4 +452,7 @@ M1–M5 검증 기록
   - R16: `closing_adapters`를 추가하고 `_cleanup_adapter()`·`cleanup_all()`이 진행 중인 `closing` 태스크 완료를 기다리도록 수정했다. 슬롯 정리 시 `closing` 및 `quarantined` 핸들을 모두 보존하고, 격리 등록 시 `slots`에도 함께 보장해 결과 불명 후 재활성화해도 신규 슬롯 예약이 `409 slots_exhausted`로 거절되도록 했다(`test_r16_cleanup_all_waits_for_closing_and_preserves_quarantined_slot`).
   - R17: `BleProxy`에 프로세스 `epoch`(기본값 `Control.epoch` 전달)를 추가해 `POST /v1/ble/connections` 응답에 선택 필드 `"epoch"`를 포함시키고 `tests/fixtures/v1.json` 계약을 `hass-bluadio`와 바이트 단위로 동기화했다(`test_r17_connect_response_includes_service_epoch`).
   - Linux Docker 비-root 검증: `cmp -s` fixture 일치, `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **440 passed in 25.80s**.
-- [ ] **5차 독립 리뷰 대기**: R16–R17 수정분에 대한 별도 세션 재검토가 남아 있다.
+- [x] **5차 독립 리뷰 결함 수정(PR #40, R18)**:
+  - R18: 어댑터별 `scan_locks`, `starting_scans`, `scan_tokens`, `scan_generations`를 추가해 검색 시작/종료 수명주기와 소유권을 직렬화했다. `_start_adapter_scan()`은 `start_scan()` 응답 직후 활성화·유예·유지보수·세대·어댑터 가용성·역할·스캔 모드를 재검증하고, 무효화 시 락 안에서 즉시 `stop_scan()`을 호출하고 `scanning`에 추가하지 않는다. `_stop_adapter_scan()`은 `max_gen`으로 새 세션의 검색을 잘못 종료하지 않게 보호한다. `apply_config()`도 `config_gen`이 바뀌었으면 이전 활성화 작업을 조기 종료한다(`test_r18_start_scan_in_flight_off_stops_and_clears_scanning`, `test_r18_start_scan_in_flight_off_then_on_preserves_new_session_scan`, `test_r18_start_scan_in_flight_adapter_removed_clears_scanning`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **443 passed in 25.69s**.
+- [ ] **6차 독립 리뷰 대기**: R18 수정분에 대한 별도 세션 재검토가 남아 있다 (`hass-bluadio` PR #41은 5차 리뷰 통과).

@@ -110,6 +110,11 @@ class BleProxy:
         self.seq: int = 0
         self.adapter_info: dict[str, dict] = {}
         self.scanning: set[str] = set()
+        self.scan_locks: dict[str, asyncio.Lock] = {}
+        self.scan_seq: int = 0
+        self.scan_tokens: dict[str, int] = {}
+        self.scan_generations: dict[str, int] = {}
+        self.starting_scans: dict[str, int] = {}
         self.dropped: dict[str, int] = {}
         self.last_ad_at: dict[str, float] = {}
         self.adapter_errors: dict[str, str | None] = {}
@@ -408,6 +413,95 @@ class BleProxy:
                 await self._check_quarantined_handle(h, aid, q["address"])
         await self._reconcile_scans()
 
+    def _scan_lock(self, adapter_id: str) -> asyncio.Lock:
+        lock = self.scan_locks.get(adapter_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.scan_locks[adapter_id] = lock
+        return lock
+
+    def _scan_wanted(self, adapter_id: str, mode: str, *, expected_gen: int) -> bool:
+        if (
+            not self.enabled
+            or self.grace_expired
+            or self.is_maintenance()
+            or self.closed
+            or self.generation != expected_gen
+        ):
+            return False
+        info = self.adapter_info.get(adapter_id)
+        if not info or not info.get("available") or not info.get("le_supported"):
+            return False
+        cfg = self._adapter_cfg(adapter_id)
+        return cfg["role"] in ("ble_only", "dual") and cfg["scan_mode"] == mode
+
+    async def _stop_adapter_scan(
+        self, adapter_id: str, *, max_gen: int | None = None
+    ) -> None:
+        async with self._scan_lock(adapter_id):
+            if adapter_id not in self.scanning:
+                return
+            if (
+                max_gen is not None
+                and self.scan_generations.get(adapter_id, 0) > max_gen
+            ):
+                return
+            self.scanning.discard(adapter_id)
+            self.scan_generations.pop(adapter_id, None)
+            self.scan_tokens.pop(adapter_id, None)
+            with suppress(Exception):
+                await self.backend.stop_scan(adapter_id)
+
+    async def _start_adapter_scan(self, adapter_id: str, mode: str) -> None:
+        self.starting_scans[adapter_id] = self.starting_scans.get(adapter_id, 0) + 1
+        try:
+            async with self._scan_lock(adapter_id):
+                gen = self.generation
+                if adapter_id in self.scanning:
+                    return
+                if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                    return
+                self.scan_seq += 1
+                token = self.scan_seq
+
+                def _observer(
+                    payload: dict, adapter: str = adapter_id, tok: int = token
+                ) -> None:
+                    if self.scan_tokens.get(adapter) == tok:
+                        self._emit_ad(adapter, payload)
+
+                try:
+                    await self.backend.start_scan(adapter_id, mode, _observer)
+                except Exception:
+                    if self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                        self.adapter_errors[adapter_id] = "adapter_unavailable"
+                        self._emit_control(
+                            "ble.error",
+                            {
+                                "adapter_id": adapter_id,
+                                "error_code": "adapter_unavailable",
+                                "recoverable": True,
+                            },
+                            adapter_id,
+                        )
+                    return
+                # Re-validate after awaiting start_scan while holding the per-adapter lock
+                # so no newer session can have started on this adapter yet.
+                if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                    with suppress(Exception):
+                        await self.backend.stop_scan(adapter_id)
+                    return
+                self.scanning.add(adapter_id)
+                self.scan_generations[adapter_id] = gen
+                self.scan_tokens[adapter_id] = token
+                self.adapter_errors.pop(adapter_id, None)
+        finally:
+            remaining = self.starting_scans.get(adapter_id, 1) - 1
+            if remaining <= 0:
+                self.starting_scans.pop(adapter_id, None)
+            else:
+                self.starting_scans[adapter_id] = remaining
+
     async def _reconcile_scans(self) -> None:
         want: dict[str, str] = {}
         if (
@@ -426,30 +520,10 @@ class BleProxy:
                     want[aid] = cfg["scan_mode"]
         for aid in list(self.scanning):
             if aid not in want:
-                self.scanning.discard(aid)
-                with suppress(Exception):
-                    await self.backend.stop_scan(aid)
+                await self._stop_adapter_scan(aid, max_gen=self.generation)
         for aid, mode in want.items():
             if aid not in self.scanning:
-                try:
-
-                    def _observer(payload: dict, adapter: str = aid) -> None:
-                        self._emit_ad(adapter, payload)
-
-                    await self.backend.start_scan(aid, mode, _observer)
-                    self.scanning.add(aid)
-                    self.adapter_errors.pop(aid, None)
-                except Exception:
-                    self.adapter_errors[aid] = "adapter_unavailable"
-                    self._emit_control(
-                        "ble.error",
-                        {
-                            "adapter_id": aid,
-                            "error_code": "adapter_unavailable",
-                            "recoverable": True,
-                        },
-                        aid,
-                    )
+                await self._start_adapter_scan(aid, mode)
         if self.scanning and not self.clients and not self.grace_expired:
             self._schedule_grace()
 
@@ -507,9 +581,12 @@ class BleProxy:
             self.grace_expired = False
             if not was_enabled:
                 self.generation += 1
+            config_gen = self.generation
             await self.refresh_adapters()
+            if not self.enabled or self.generation != config_gen:
+                return self.public_config()
             # Clean up any adapter disabled, switched to audio_only, or unapproved devices.
-            for aid in set(self.scanning) | set(self.slots):
+            for aid in set(self.scanning) | set(self.starting_scans) | set(self.slots):
                 cfg = self._adapter_cfg(aid)
                 if cfg["role"] not in ("ble_only", "dual"):
                     await self._cleanup_adapter(aid, emit_error=False)
@@ -527,7 +604,7 @@ class BleProxy:
                     ):
                         await self._close_handle(h)
             await self._reconcile_scans()
-            if not self.clients:
+            if self.enabled and self.scanning and not self.clients:
                 self._schedule_grace()
         return self.public_config()
 
@@ -536,10 +613,8 @@ class BleProxy:
         await self.cleanup_all(close_sockets=False)
 
     async def _cleanup_adapter(self, adapter_id: str, *, emit_error: bool) -> None:
-        if adapter_id in self.scanning:
-            self.scanning.discard(adapter_id)
-            with suppress(Exception):
-                await self.backend.stop_scan(adapter_id)
+        if adapter_id in self.scanning or adapter_id in self.starting_scans:
+            await self._stop_adapter_scan(adapter_id, max_gen=self.generation)
         for h, c in list(self.connections.items()):
             if c["adapter_id"] == adapter_id:
                 await self._close_handle(h)
@@ -559,14 +634,13 @@ class BleProxy:
             )
 
     async def cleanup_all(self, *, close_sockets: bool) -> None:
+        cleanup_gen = self.generation
         current = asyncio.current_task()
         if self.grace_task and self.grace_task is not current:
             self.grace_task.cancel()
             self.grace_task = None
-        for aid in list(self.scanning):
-            self.scanning.discard(aid)
-            with suppress(Exception):
-                await self.backend.stop_scan(aid)
+        for aid in list(self.scanning | set(self.starting_scans)):
+            await self._stop_adapter_scan(aid, max_gen=cleanup_gen)
         for h in list(self.connections):
             await self._close_handle(h)
         # Wait for any already-running close tasks so quarantine/slot state settles.
