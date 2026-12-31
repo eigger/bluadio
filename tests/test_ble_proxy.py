@@ -3759,3 +3759,285 @@ async def test_r24_cross_store_request_id_conflict_and_close_race(tmp_path):
         await client.close()
         await server.close()
         db.db.close()
+
+
+async def test_r26_config_save_failure_preserves_db_and_fails_closed(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    approved = "11:22:33:44:55:66"
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": True,
+                "max_slots": 1,
+                "approved_devices": [{"address": approved, "address_type": "public"}],
+            }
+        },
+    }
+    try:
+        # Case A: enable & approve fails to persist -> DB and memory both stay OFF.
+        db.db.execute("PRAGMA query_only=ON")
+        r_fail = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_fail.status == 503
+        body_fail = await r_fail.json()
+        assert body_fail["error_code"] == "storage_error"
+        assert body_fail["retryable"] is True
+        assert body_fail.get("recovery")
+
+        db.db.execute("PRAGMA query_only=OFF")
+        await service.ble.refresh_adapters()
+        await service.ble._reconcile_scans()
+        assert db.ble_config() == (False, {})
+        assert service.ble.enabled is False
+        assert service.ble.config == {}
+        assert service.ble.scanning == set()
+        pub_ad = service.ble.public_config()["adapters"].get("bt-adapter1")
+        if pub_ad is not None:
+            assert pub_ad["role"] == "audio_only"
+            assert pub_ad["connect_enabled"] is False
+            assert pub_ad["approved_count"] == 0
+        assert ble_backend.scan_starts == []
+
+        # Enable normally and open a GATT connection.
+        r_on = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_on.status == 200
+        conn = await (
+            await client.post(
+                server.make_url("/v1/ble/connections"),
+                headers=headers,
+                ssl=pin,
+                json={
+                    "request_id": str(uuid4()),
+                    "adapter_id": "bt-adapter1",
+                    "address": approved,
+                    "address_type": "public",
+                },
+            )
+        ).json()
+        handle, gen = conn["connection_handle"], conn["session_generation"]
+
+        # Case B: approval revocation fails to persist -> fail closed (close handle).
+        db.db.execute("PRAGMA query_only=ON")
+        cfg_revoked = {
+            "enabled": True,
+            "adapters": {
+                "bt-adapter1": {
+                    "role": "dual",
+                    "scan_mode": "active",
+                    "connect_enabled": True,
+                    "max_slots": 1,
+                    "approved_devices": [],
+                }
+            },
+        }
+        r_rev = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_revoked,
+        )
+        assert r_rev.status == 503
+        assert (await r_rev.json())["error_code"] == "storage_error"
+        assert not service.ble.connections
+        r_write = await client.post(
+            server.make_url(f"/v1/ble/connections/{handle}/write"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "generation": gen,
+                "characteristic_handle": 18,
+                "value": "01",
+                "response": True,
+            },
+        )
+        assert r_write.status == 409
+
+        # Disable fails to persist -> fail closed in memory (stop scan & block connect).
+        r_off_fail = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": False, "adapters": {}},
+        )
+        assert r_off_fail.status == 503
+        assert (await r_off_fail.json())["error_code"] == "storage_error"
+        assert service.ble.enabled is False
+        assert service.ble.scanning == set()
+        r_blocked = await client.post(
+            server.make_url("/v1/ble/connections"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "adapter_id": "bt-adapter1",
+                "address": approved,
+                "address_type": "public",
+            },
+        )
+        assert r_blocked.status == 409
+        assert (await r_blocked.json())["error_code"] == "ble_disabled"
+
+        # Once DB is writable again, retrying disable persists cleanly.
+        db.db.execute("PRAGMA query_only=OFF")
+        r_off_ok = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": False, "adapters": {}},
+        )
+        assert r_off_ok.status == 200
+        assert db.ble_config()[0] is False
+    finally:
+        db.db.execute("PRAGMA query_only=OFF")
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r27_config_put_blocked_when_token_rotated_or_revoked_during_cleanup(
+    tmp_path,
+):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    controller = service.session.controller
+    secret_b64 = base64.b64encode(service.session.secret).decode()
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": 1,
+                "approved_devices": [],
+            }
+        },
+    }
+    try:
+        # Sub-case A: Re-enroll while PUT waits on an active cleanup task.
+        cleanup_entered = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def gated_cleanup():
+            try:
+                cleanup_entered.set()
+                await release_cleanup.wait()
+            finally:
+                if service.ble.cleanup_task is asyncio.current_task():
+                    service.ble.cleanup_task = None
+
+        service.ble.cleanup_task = asyncio.create_task(gated_cleanup())
+        await cleanup_entered.wait()
+
+        old_put_task = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json=cfg_on,
+            )
+        )
+        await asyncio.sleep(0.03)
+        assert not old_put_task.done()
+
+        # Rotate admin token via re-enrollment while PUT is waiting.
+        enroll_task = asyncio.create_task(
+            client.post(
+                server.make_url("/v1/enroll"),
+                ssl=pin,
+                json={
+                    "code": service.issue(),
+                    "controller_id": controller,
+                    "device_key_secret": secret_b64,
+                    "media_origins": ["https://ha.example"],
+                },
+            )
+        )
+        for _ in range(40):
+            r_check = await client.get(
+                server.make_url("/v1/ble/config"), headers=headers, ssl=pin
+            )
+            if r_check.status == 401:
+                break
+            await asyncio.sleep(0.01)
+        assert r_check.status == 401
+
+        release_cleanup.set()
+        r_en = await asyncio.wait_for(enroll_task, timeout=2.0)
+        assert r_en.status == 200
+        new_headers = {"Authorization": "Bearer " + (await r_en.json())["token"]}
+
+        r_old_put = await asyncio.wait_for(old_put_task, timeout=2.0)
+        assert r_old_put.status == 401
+        assert (await r_old_put.json())["error_code"] == "unauthorized"
+        assert db.ble_config()[0] is False
+        assert service.ble.enabled is False
+        assert ble_backend.scan_starts == []
+
+        # Sub-case B: Revoke session (DELETE /v1/session) while PUT waits on cleanup.
+        cleanup_entered_b = asyncio.Event()
+        release_cleanup_b = asyncio.Event()
+
+        async def gated_cleanup_b():
+            try:
+                cleanup_entered_b.set()
+                await release_cleanup_b.wait()
+            finally:
+                if service.ble.cleanup_task is asyncio.current_task():
+                    service.ble.cleanup_task = None
+
+        service.ble.cleanup_task = asyncio.create_task(gated_cleanup_b())
+        await cleanup_entered_b.wait()
+
+        old_put_b = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=new_headers,
+                ssl=pin,
+                json=cfg_on,
+            )
+        )
+        await asyncio.sleep(0.03)
+        assert not old_put_b.done()
+
+        del_task = asyncio.create_task(
+            client.delete(server.make_url("/v1/session"), headers=new_headers, ssl=pin)
+        )
+        for _ in range(40):
+            r_check_b = await client.get(
+                server.make_url("/v1/ble/config"), headers=new_headers, ssl=pin
+            )
+            if r_check_b.status == 401:
+                break
+            await asyncio.sleep(0.01)
+        assert r_check_b.status == 401
+
+        release_cleanup_b.set()
+        r_del = await asyncio.wait_for(del_task, timeout=2.0)
+        assert r_del.status == 204
+
+        r_old_put_b = await asyncio.wait_for(old_put_b, timeout=2.0)
+        assert r_old_put_b.status == 401
+        assert db.ble_config()[0] is False
+        assert service.ble.enabled is False
+        assert ble_backend.scan_starts == []
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()

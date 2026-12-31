@@ -10,9 +10,18 @@ from uuid import UUID
 
 
 class Fault(Exception):
-    def __init__(self, code: str, status: int = 409):
+    def __init__(
+        self,
+        code: str,
+        status: int = 409,
+        *,
+        retryable: bool = False,
+        recovery: str | None = None,
+    ):
         self.code = code
         self.status = status
+        self.retryable = retryable
+        self.recovery = recovery
         super().__init__(code)
 
 

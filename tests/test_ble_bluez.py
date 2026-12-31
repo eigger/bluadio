@@ -1671,3 +1671,115 @@ async def test_r22_approval_revoked_during_unpair_lookup_blocks_remove_device(tm
     finally:
         await proxy.stop()
         db.db.close()
+
+
+async def test_r28_explicit_gatt_failed_releases_slot_without_quarantine(tmp_path):
+    now = [10.0]
+    aid = "bt-0"
+    addr = "11:22:33:44:55:66"
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    ble = BleBlueZ(clock=lambda: now[0], connect_settle_s=35.0)
+    ble.paths[aid] = "/org/bluez/hci0"
+    ble.adapters_by_path["/org/bluez/hci0"] = aid
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": addr,
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": False,
+        "ServicesResolved": False,
+    }
+    fail_once = [True]
+
+    async def fake_adapters():
+        return [
+            {
+                "adapter_id": aid,
+                "name": "hci0",
+                "transport": "usb",
+                "available": True,
+                "le_supported": True,
+                "supported_scan_modes": ["active"],
+                "error_code": None,
+            }
+        ]
+
+    async def fake_lookup(a, ad, *, limit=None):
+        return dev_path, dict(dev_props)
+
+    async def fake_objects(*, limit=None):
+        return {dev_path: {DEVICE: dict(dev_props)}}
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        if member == "Connect":
+            if fail_once[0]:
+                fail_once[0] = False
+                raise Fault("gatt_failed", 409)
+            dev_props["Connected"] = True
+            dev_props["ServicesResolved"] = True
+        elif member == "Disconnect":
+            dev_props["Connected"] = False
+        return []
+
+    async def fake_start_scan(a, mode, cb):
+        ble.scanning.add(a)
+
+    async def fake_stop_scan(a):
+        ble.scanning.discard(a)
+
+    ble.adapters = fake_adapters
+    ble._lookup_device = fake_lookup
+    ble.objects = fake_objects
+    ble.call = fake_call
+    ble.start_scan = fake_start_scan
+    ble.stop_scan = fake_stop_scan
+
+    db = Database(tmp_path / "r28.sqlite")
+    proxy = BleProxy("bridge-r28", db, ble, lambda: now[0])
+    try:
+        await proxy.refresh_adapters()
+        await proxy.apply_config(
+            {
+                "enabled": True,
+                "adapters": {
+                    aid: {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [
+                            {"address": addr, "address_type": "public"}
+                        ],
+                    }
+                },
+            }
+        )
+        with pytest.raises(Fault) as err:
+            await proxy.connect(
+                {
+                    "request_id": "00000000-0000-4000-8000-000000000041",
+                    "adapter_id": aid,
+                    "address": addr,
+                    "address_type": "public",
+                }
+            )
+        assert err.value.code == "gatt_failed"
+        assert dev_props["Connected"] is False
+        assert proxy.slots == {}
+        assert proxy.quarantined == {}
+        assert ble.pending_connects == {}
+        assert ble.owned_connections == set()
+
+        # Immediate retry succeeds without waiting for connect_settle_s.
+        conn = await proxy.connect(
+            {
+                "request_id": "00000000-0000-4000-8000-000000000042",
+                "adapter_id": aid,
+                "address": addr,
+                "address_type": "public",
+            }
+        )
+        assert conn["services_resolved"] is True
+    finally:
+        await proxy.stop()
+        db.db.close()

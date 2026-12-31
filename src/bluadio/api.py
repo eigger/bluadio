@@ -367,7 +367,9 @@ class Control:
             if r.path == "/v1/ble/config":
                 if r.method == "GET":
                     return web.json_response(self.ble.public_config())
-                result = await self.ble.apply_config(b)
+                result = await self.ble.apply_config(
+                    b, authorized=lambda: self.authorized(r)
+                )
                 if self.proxy:
                     await self.proxy.refresh()
                 return web.json_response(result)
@@ -404,7 +406,9 @@ class Control:
             raise Fault("not_found", 404)
         except (ValueError, KeyError, TypeError, Fault) as exc:
             fault = exc if isinstance(exc, Fault) else Fault("invalid_argument", 422)
-            payload = {"error_code": fault.code, "retryable": False}
+            payload: dict = {"error_code": fault.code, "retryable": fault.retryable}
+            if fault.recovery:
+                payload["recovery"] = fault.recovery
             if isinstance(b.get("request_id"), str) and len(b["request_id"]) == 36:
                 payload["request_id"] = b["request_id"]
             return web.json_response(payload, status=fault.status)
@@ -552,7 +556,9 @@ class Control:
             return web.json_response(await p.delete(ident, match, unpair == "true"))
         except (ValueError, KeyError, TypeError, Fault) as exc:
             fault = exc if isinstance(exc, Fault) else Fault("invalid_argument", 422)
-            payload = {"error_code": fault.code, "retryable": False}
+            payload: dict = {"error_code": fault.code, "retryable": fault.retryable}
+            if fault.recovery:
+                payload["recovery"] = fault.recovery
             if isinstance(b.get("request_id"), str) and len(b["request_id"]) == 36:
                 payload["request_id"] = b["request_id"]
             return web.json_response(payload, status=fault.status)

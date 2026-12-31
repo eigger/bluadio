@@ -8,6 +8,7 @@ addresses, raw advertisement bytes, GATT values, or credentials.
 import asyncio
 import hashlib
 import re
+import sqlite3
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -721,7 +722,60 @@ class BleProxy:
         if self.scanning and not self.clients and not self.grace_expired:
             self._schedule_grace()
 
-    async def apply_config(self, body: dict) -> dict:
+    def _intersect_config(
+        self, prev_config: dict[str, dict], new_config: dict[str, dict]
+    ) -> dict[str, dict]:
+        """Return strictly-narrowed permissions; never enable or expand grants."""
+        narrowed: dict[str, dict] = {}
+        for aid in prev_config:
+            prev = self._adapter_cfg(aid)
+            new_raw = new_config.get(aid)
+            if not isinstance(new_raw, dict):
+                narrowed[aid] = {
+                    "role": "audio_only",
+                    "scan_mode": prev["scan_mode"],
+                    "connect_enabled": False,
+                    "max_slots": prev["max_slots"],
+                    "approved_devices": [],
+                }
+                continue
+            role = (
+                "audio_only"
+                if prev["role"] == "audio_only" or new_raw["role"] == "audio_only"
+                else prev["role"]
+            )
+            connect_enabled = bool(
+                prev["connect_enabled"] and new_raw["connect_enabled"]
+            )
+            max_slots = min(prev["max_slots"], new_raw["max_slots"])
+            new_approved = {
+                (d["address"].upper(), d.get("address_type", "public"))
+                for d in new_raw["approved_devices"]
+                if isinstance(d, dict) and isinstance(d.get("address"), str)
+            }
+            approved_devices = [
+                d
+                for d in prev["approved_devices"]
+                if isinstance(d, dict)
+                and isinstance(d.get("address"), str)
+                and (d["address"].upper(), d.get("address_type", "public"))
+                in new_approved
+            ]
+            narrowed[aid] = {
+                "role": role,
+                "scan_mode": prev["scan_mode"],
+                "connect_enabled": connect_enabled,
+                "max_slots": max_slots,
+                "approved_devices": approved_devices,
+            }
+        return narrowed
+
+    async def apply_config(
+        self,
+        body: dict,
+        *,
+        authorized: Callable[[], bool] | None = None,
+    ) -> dict:
         enabled = body.get("enabled")
         require(type(enabled) is bool)
         adapters_in = body.get("adapters", self.config)
@@ -761,16 +815,80 @@ class BleProxy:
                 "approved_devices": approved,
             }
 
-        await self._wait_cleanup()
+        def _check_auth() -> None:
+            if (
+                (authorized is not None and not authorized())
+                or not self._session_active()
+                or self.closed
+            ):
+                raise Fault("unauthorized", 401)
+
+        _check_auth()
+        while (
+            self.cleanup_task is not None
+            and not self.cleanup_task.done()
+            and self.cleanup_task is not asyncio.current_task()
+        ):
+            await self._wait_cleanup()
+        # Re-check authorization synchronously after cleanup wait before any
+        # persistence or memory state change.
+        _check_auth()
+
         was_enabled = self.enabled
-        self.enabled = bool(enabled)
+        prev_config = self.config
+        new_enabled = bool(enabled)
+
+        # Persist BEFORE enabling or expanding permissions in memory.
+        try:
+            self.store.save_ble_config(new_enabled, normalized)
+        except (sqlite3.Error, OSError):
+            # Fail closed on storage failure: apply restrictions/disable only,
+            # never enable BLE, expand grants, or clear awaiting_resync.
+            if not new_enabled:
+                self.enabled = False
+                for c in self.connections.values():
+                    c["revoked"] = True
+                self.generation += 1
+                await self.cleanup_all(close_sockets=False)
+            elif was_enabled:
+                self.config = self._intersect_config(prev_config, normalized)
+                revoked_handles: list[str] = []
+                for h, c in list(self.connections.items()):
+                    aid = c["adapter_id"]
+                    cfg_now = self._adapter_cfg(aid)
+                    still_ok = (
+                        self.enabled
+                        and cfg_now["role"] in ("ble_only", "dual")
+                        and cfg_now["connect_enabled"]
+                        and (c["address"], c["address_type"]) in self._approved_set(aid)
+                    )
+                    if not still_ok:
+                        c["revoked"] = True
+                        revoked_handles.append(h)
+                for h in revoked_handles:
+                    await self._close_handle(h)
+                for aid in (
+                    set(self.scanning) | set(self.starting_scans) | self.scan_uncertain
+                ):
+                    if self._adapter_cfg(aid)["role"] not in ("ble_only", "dual"):
+                        await self._cleanup_adapter(aid, emit_error=False)
+            raise Fault(
+                "storage_error",
+                503,
+                retryable=True,
+                recovery=(
+                    "Check disk space, permissions, and filesystem writability for the "
+                    "Bluadio state database, then retry saving the BLE configuration."
+                ),
+            ) from None
+
+        self.enabled = new_enabled
         self.config = normalized
         self.awaiting_resync = False
-        self.store.save_ble_config(self.enabled, self.config)
 
         # Synchronously revoke any existing handle whose authorization changed
         # BEFORE awaiting any backend I/O so concurrent GATT ops cannot slip through.
-        revoked_handles: list[str] = []
+        revoked_handles = []
         for h, c in list(self.connections.items()):
             aid = c["adapter_id"]
             cfg_now = self._adapter_cfg(aid)
@@ -796,7 +914,12 @@ class BleProxy:
                 self.generation += 1
             config_gen = self.generation
             await self.refresh_adapters()
-            if not self.enabled or self.generation != config_gen:
+            if (
+                not self.enabled
+                or self.generation != config_gen
+                or (authorized is not None and not authorized())
+                or not self._session_active()
+            ):
                 return self.public_config()
             # Clean up any adapter disabled, switched to audio_only, or unapproved devices.
             for aid in (
@@ -1659,9 +1782,11 @@ class BleProxy:
             raise
         except Fault as err:
             if handle is not None:
+                cur_c = self.connections.get(handle)
+                if cur_c is not None and err.code not in ("outcome_unknown", "timeout"):
+                    cur_c["connect_in_flight"] = False
                 if err.code in ("busy", "not_approved", "dual_mode_unsupported"):
                     # Do not disconnect an external or rejected device.
-                    cur_c = self.connections.get(handle)
                     if cur_c is not None:
                         cur_c["connect_started"] = False
                         cur_c["connect_in_flight"] = False
