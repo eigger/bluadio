@@ -148,8 +148,14 @@ def _is_dual_mode(d: dict) -> bool:
 class BleBlueZ:
     """Separate D-Bus connection owning only BLE discovery, GATT, and pairing."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        connect_settle_s: float = 35.0,
+    ) -> None:
         self.clock = clock
+        self.connect_settle_s = max(0.01, float(connect_settle_s))
         self.bus: MessageBus | None = None
         self.lock = asyncio.Lock()
         self.owner = ""
@@ -169,16 +175,26 @@ class BleBlueZ:
         ] = {}
         self.notify_paths: dict[tuple[str, str, int], str] = {}
         self.owned_connections: set[tuple[str, str]] = set()
+        self.pending_connects: dict[tuple[str, str], float] = {}
+        self.late_connected: set[tuple[str, str]] = set()
         self.gatt_cache: dict[tuple[str, str], dict] = {}
         self.gatt_objects: dict[str, dict[str, dict]] = {}
+        self.on_bond_lost: Callable[[str, str], None] | None = None
         self._session_id: int = 1
+        self._bluez_gen: int = 1
         self._reconcile_after_reconnect: bool = False
         self._connecting: set[tuple[str, str]] = set()
 
     def scan_session(self) -> int:
         return self._session_id
 
+    def bluez_generation(self) -> int:
+        return self._bluez_gen
+
     def _reset_connections_on_bluez_restart(self) -> None:
+        self._bluez_gen += 1
+        self.pending_connects.clear()
+        self.late_connected.clear()
         self.owned_connections.clear()
         self.gatt_cache.clear()
         self.notify_cbs.clear()
@@ -457,18 +473,36 @@ class BleBlueZ:
             if DEVICE in removed:
                 old = self.devices.pop(path, None)
                 if old:
+                    if old.get("Paired") is True and self.on_bond_lost:
+                        aid = self.adapters_by_path.get(old.get("Adapter", ""))
+                        addr = str(old.get("Address", "")).upper()
+                        if aid and addr:
+                            self.on_bond_lost(aid, addr)
                     self._notify_disconnect(old)
             if any(i in removed for i in (GATT_SERVICE, GATT_CHAR, GATT_DESC)):
                 self._invalidate_by_path(path)
         return None
 
+    def _clear_notify_tracking(self, adapter_id: str, address: str) -> None:
+        target = address.upper()
+        for key in list(self.notify_paths):
+            if key[0] == adapter_id and key[1] == target:
+                char_path = self.notify_paths.pop(key)
+                self.notify_cbs.pop((char_path, key[2]), None)
+                self.notify_cbs_by_path.pop(char_path, None)
+
     def _notify_disconnect(self, d: dict) -> None:
         aid = self.adapters_by_path.get(d.get("Adapter", ""))
         address = str(d.get("Address", "")).upper()
         if aid and address:
-            self.owned_connections.discard((aid, address))
-            self.gatt_cache.pop((aid, address), None)
-            if cb := self.disconnect_cbs.pop((aid, address), None):
+            key = (aid, address)
+            self._clear_notify_tracking(aid, address)
+            self.owned_connections.discard(key)
+            self.pending_connects.pop(key, None)
+            self.late_connected.discard(key)
+            self.gatt_cache.pop(key, None)
+            self.services_changed_cbs.pop(key, None)
+            if cb := self.disconnect_cbs.pop(key, None):
                 cb()
 
     def _invalidate_by_path(self, path: str) -> None:
@@ -512,11 +546,21 @@ class BleBlueZ:
     def _on_device_update(self, path: str, delta: dict, *, is_new: bool) -> None:
         prev = dict(self.devices.get(path, {}))
         was_connected = prev.get("Connected")
+        was_paired = prev.get("Paired")
         was_resolved = prev.get("ServicesResolved")
         d = self.devices.setdefault(path, {})
         d.update(delta)
         aid = self.adapters_by_path.get(d.get("Adapter", ""))
         address = str(d.get("Address", "")).upper()
+        if was_paired is True and delta.get("Paired") is False and aid and address:
+            if self.on_bond_lost:
+                self.on_bond_lost(aid, address)
+        if delta.get("Connected") is True and aid and address:
+            key = (aid, address)
+            if key in self.pending_connects:
+                self.pending_connects.pop(key, None)
+                self.owned_connections.add(key)
+                self.late_connected.add(key)
         if was_connected is True and delta.get("Connected") is False:
             self._notify_disconnect(d)
         if (
@@ -690,16 +734,33 @@ class BleBlueZ:
 
     async def is_connected(self, adapter_id: str, address: str) -> bool | None:
         target = address.upper()
+        key = (adapter_id, target)
+        pending_since = self.pending_connects.get(key)
         try:
             found = await self._lookup_device(adapter_id, target)
         except (Fault, TimeoutError):
             return None
+        if found is not None and found[1].get("Connected") is True:
+            if pending_since is not None:
+                self.pending_connects.pop(key, None)
+                self.owned_connections.add(key)
+                self.late_connected.add(key)
+            return True
+        if pending_since is not None:
+            if self.clock() - pending_since < self.connect_settle_s:
+                return None
+            self.pending_connects.pop(key, None)
+            self.late_connected.discard(key)
+            self.owned_connections.discard(key)
+            return False
         if found is None:
-            self.owned_connections.discard((adapter_id, target))
+            self.owned_connections.discard(key)
+            self.late_connected.discard(key)
             return False
         connected = bool(found[1].get("Connected"))
         if not connected:
-            self.owned_connections.discard((adapter_id, target))
+            self.owned_connections.discard(key)
+            self.late_connected.discard(key)
         return connected
 
     async def is_dual_mode(self, adapter_id: str, address: str) -> bool:
@@ -709,12 +770,19 @@ class BleBlueZ:
         except Fault:
             return False
 
-    async def is_paired(self, adapter_id: str, address: str) -> bool:
+    async def is_paired(self, adapter_id: str, address: str) -> bool | None:
         try:
-            _, d = await self._find_device(adapter_id, address)
-            return bool(d.get("Paired"))
-        except Fault:
+            found = await self._lookup_device(adapter_id, address)
+        except (Fault, TimeoutError):
+            return None
+        if found is None:
+            return None
+        paired = found[1].get("Paired")
+        if paired is True:
+            return True
+        if paired is False:
             return False
+        return None
 
     async def connect(
         self,
@@ -728,6 +796,7 @@ class BleBlueZ:
         valid: Callable[[], bool] | None = None,
     ) -> dict:
         target = address.upper()
+        key = (adapter_id, target)
         deadline = self.clock() + max(1.0, float(timeout_s))
 
         def _remaining() -> float:
@@ -750,20 +819,28 @@ class BleBlueZ:
         if d.get("Connected"):
             # Never hijack or later drop an existing external BLE connection.
             raise Fault("busy", 409)
+        if key in self.pending_connects:
+            raise Fault("busy", 409)
         if valid is not None and not valid():
             raise Fault("stale_handle", 409)
-        if pair and not d.get("Paired"):
-            await self.pair(
-                adapter_id, target, valid or (lambda: True), limit=_remaining()
+        bond_created = False
+        if pair and d.get("Paired") is False:
+            bond_created = bool(
+                await self.pair(
+                    adapter_id, target, valid or (lambda: True), limit=_remaining()
+                )
             )
         if valid is not None and not valid():
             raise Fault("stale_handle", 409)
-        self.disconnect_cbs[(adapter_id, target)] = on_disconnect
-        self.services_changed_cbs[(adapter_id, target)] = on_services_changed
-        self.owned_connections.add((adapter_id, target))
-        self._connecting.add((adapter_id, target))
+        self.disconnect_cbs[key] = on_disconnect
+        self.services_changed_cbs[key] = on_services_changed
+        self.owned_connections.add(key)
+        self._connecting.add(key)
+        connect_call_returned = False
         try:
             await self.call(dev_path, DEVICE, "Connect", limit=_remaining())
+            connect_call_returned = True
+            self.pending_connects.pop(key, None)
             while True:
                 if valid is not None and not valid():
                     raise Fault("stale_handle", 409)
@@ -785,9 +862,7 @@ class BleBlueZ:
             mtu = DEFAULT_MTU
             for svc in tree:
                 for ch in svc["characteristics"]:
-                    c_path = self.gatt_cache[(adapter_id, target)]["char_paths"].get(
-                        ch["handle"]
-                    )
+                    c_path = self.gatt_cache[key]["char_paths"].get(ch["handle"])
                     if c_path:
                         c_props = self.gatt_objects.get(c_path, {}).get(GATT_CHAR, {})
                         if type(c_props.get("MTU")) is int:
@@ -795,35 +870,44 @@ class BleBlueZ:
             return {
                 "mtu": mtu,
                 "paired": bool(d.get("Paired")),
+                "bond_created": bond_created,
                 "services_resolved": True,
             }
+        except (TimeoutError, asyncio.CancelledError):
+            if not connect_call_returned:
+                self.pending_connects[key] = self.clock()
+            self.disconnect_cbs.pop(key, None)
+            self.services_changed_cbs.pop(key, None)
+            raise
         except Fault as err:
             if err.code == "busy":
-                self.owned_connections.discard((adapter_id, target))
-            self.disconnect_cbs.pop((adapter_id, target), None)
-            self.services_changed_cbs.pop((adapter_id, target), None)
+                self.owned_connections.discard(key)
+            self.disconnect_cbs.pop(key, None)
+            self.services_changed_cbs.pop(key, None)
             raise
         except BaseException:
-            self.disconnect_cbs.pop((adapter_id, target), None)
-            self.services_changed_cbs.pop((adapter_id, target), None)
+            self.disconnect_cbs.pop(key, None)
+            self.services_changed_cbs.pop(key, None)
             raise
         finally:
-            self._connecting.discard((adapter_id, target))
+            self._connecting.discard(key)
 
     async def disconnect(self, adapter_id: str, address: str) -> bool:
         target = address.upper()
-        self.disconnect_cbs.pop((adapter_id, target), None)
-        self.services_changed_cbs.pop((adapter_id, target), None)
+        key = (adapter_id, target)
+        self.disconnect_cbs.pop(key, None)
+        self.services_changed_cbs.pop(key, None)
         # Stop any notifications tracked for this device.
-        for key in list(self.notify_paths):
-            if key[0] == adapter_id and key[1] == target:
-                char_path = self.notify_paths.pop(key)
-                self.notify_cbs.pop((char_path, key[2]), None)
+        for nkey in list(self.notify_paths):
+            if nkey[0] == adapter_id and nkey[1] == target:
+                char_path = self.notify_paths.pop(nkey)
+                self.notify_cbs.pop((char_path, nkey[2]), None)
                 self.notify_cbs_by_path.pop(char_path, None)
                 with suppress(Fault, TimeoutError):
                     await self.call(char_path, GATT_CHAR, "StopNotify", limit=3.0)
-        self.gatt_cache.pop((adapter_id, target), None)
-        owned = (adapter_id, target) in self.owned_connections
+        self.gatt_cache.pop(key, None)
+        owned = key in self.owned_connections
+        pending = key in self.pending_connects
         if not owned:
             # Never disconnect an external app's BLE connection.
             return True
@@ -833,13 +917,17 @@ class BleBlueZ:
             # Device state is unknown; keep ownership so the slot remains quarantined.
             return False
         if found is None:
-            self.owned_connections.discard((adapter_id, target))
+            if pending:
+                return False
+            self.owned_connections.discard(key)
+            self.late_connected.discard(key)
             return True
         dev_path, d = found
         if _is_dual_mode(d):
             # Refuse whole-device Disconnect on dual-mode devices.
-            if not bool(d.get("Connected")):
-                self.owned_connections.discard((adapter_id, target))
+            if not bool(d.get("Connected")) and not pending:
+                self.owned_connections.discard(key)
+                self.late_connected.discard(key)
                 return True
             return False
         if d.get("Connected"):
@@ -847,7 +935,16 @@ class BleBlueZ:
                 await self.call(dev_path, DEVICE, "Disconnect", limit=5.0)
             except (Fault, TimeoutError):
                 return False
-        self.owned_connections.discard((adapter_id, target))
+            self.pending_connects.pop(key, None)
+            self.late_connected.discard(key)
+            self.owned_connections.discard(key)
+            return True
+        if pending:
+            # Single immediate Connected=False after a Connect timeout does not prove
+            # the in-flight BlueZ Connect failed; keep ownership until settled.
+            return False
+        self.late_connected.discard(key)
+        self.owned_connections.discard(key)
         return True
 
     async def services(
@@ -1034,7 +1131,7 @@ class BleBlueZ:
         dev_path, d = await self._find_device(
             adapter_id, target, limit=min(10.0, call_limit)
         )
-        if d.get("Paired"):
+        if d.get("Paired") is not False:
             return False
         async with self.lock:
             if not self.agent:
@@ -1058,7 +1155,13 @@ class BleBlueZ:
     async def unpair(self, adapter_id: str, address: str) -> None:
         target = address.upper()
         adapter_path = self._adapter_path(adapter_id)
-        dev_path, _ = await self._find_device(adapter_id, target)
+        dev_path, d = await self._find_device(adapter_id, target)
+        if _is_dual_mode(d):
+            raise Fault("dual_mode_unsupported", 409)
+        if (adapter_id, target) not in self.owned_connections and d.get("Connected"):
+            raise Fault("busy", 409)
+        if d.get("Paired") is not True:
+            raise Fault("bond_not_owned", 409)
         await self.call(adapter_path, ADAPTER, "RemoveDevice", "o", [dev_path])
 
     async def clear_cache(self, adapter_id: str, address: str) -> list[dict]:

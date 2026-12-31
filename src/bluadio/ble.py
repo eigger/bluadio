@@ -38,7 +38,9 @@ MAX_WRITE_BYTES = 512
 CONTROL_QUEUE_SIZE = 256
 ADV_QUEUE_SIZE = 256
 UNCLAIMED_TTL_S = 15.0
+CONNECT_SETTLE_S = 35.0
 MAX_CANCELLED_REQUESTS = 1024
+MAX_HANDLE_MUTATING_REQUESTS = 4096
 ADDRESS_RE = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
 
 
@@ -105,6 +107,8 @@ class BleProxy:
         has_session: Callable[[], bool] | None = None,
         disconnect_grace_s: float = DISCONNECT_GRACE_S,
         unclaimed_ttl_s: float = UNCLAIMED_TTL_S,
+        connect_settle_s: float = CONNECT_SETTLE_S,
+        max_mutating_requests: int = MAX_HANDLE_MUTATING_REQUESTS,
         verified_max_slots: int = VERIFIED_MAX_SLOTS,
         epoch: str | None = None,
     ) -> None:
@@ -118,7 +122,12 @@ class BleProxy:
         self.has_session = has_session
         self.disconnect_grace_s = disconnect_grace_s
         self.unclaimed_ttl_s = max(0.01, float(unclaimed_ttl_s))
+        self.connect_settle_s = max(0.01, float(connect_settle_s))
+        self.max_mutating_requests = max(1, int(max_mutating_requests))
         self.verified_max_slots = max(1, verified_max_slots)
+
+        if hasattr(backend, "on_bond_lost"):
+            backend.on_bond_lost = self.store.remove_ble_bond
 
         enabled, config = store.ble_config()
         self.enabled: bool = enabled
@@ -133,6 +142,7 @@ class BleProxy:
         self.scan_generations: dict[str, int] = {}
         self.scan_backend_sessions: dict[str, int] = {}
         self.backend_session: int = backend.scan_session()
+        self.backend_bluez_gen: int = getattr(backend, "bluez_generation", lambda: 1)()
         self.starting_scans: dict[str, int] = {}
         self.scan_uncertain: set[str] = set()
         self.dropped: dict[str, int] = {}
@@ -143,8 +153,10 @@ class BleProxy:
         self.connections: dict[str, dict] = {}
         # Atomic slot accounting: adapter_id -> set of connection handles.
         self.slots: dict[str, set[str]] = {}
-        # Idempotency records for connect/write/pair requests (never auto-retry!).
+        # Idempotency records: non-mutating/connect in self.requests;
+        # mutating records live per-handle so reads cannot evict them.
         self.requests: dict[str, dict] = {}
+        self.closed_mutating_requests: dict[str, dict] = {}
         self.inflight: dict[str, tuple[dict, asyncio.Future]] = {}
         self.quarantined: dict[str, dict] = {}
         self.unclaimed_timers: dict[str, asyncio.Task] = {}
@@ -158,6 +170,7 @@ class BleProxy:
         self.cleanup_task: asyncio.Task | None = None
         self.grace_expired = False
         self.revoked = False
+        self.awaiting_resync = False
         self.closed = False
 
     def _session_active(self) -> bool:
@@ -246,7 +259,8 @@ class BleProxy:
             or adapter_id not in self.scanning
         ):
             return
-        self.last_ad_at[adapter_id] = payload.get("observed_at", self.clock())
+        observed_at = payload.get("observed_at", self.clock())
+        self.last_ad_at[adapter_id] = observed_at
         addr = payload["address"].upper()
         addr_type = payload.get("address_type", "public")
         cfg = self._adapter_cfg(adapter_id)
@@ -259,12 +273,8 @@ class BleProxy:
             "ble.advertisement",
             {
                 "adapter_id": adapter_id,
-                "observed_age_ms": max(
-                    0,
-                    int(
-                        (self.clock() - payload.get("observed_at", self.clock())) * 1000
-                    ),
-                ),
+                "observed_age_ms": max(0, int((self.clock() - observed_at) * 1000)),
+                "_observed_at": observed_at,
                 "address": payload["address"],
                 "address_type": addr_type,
                 "rssi": payload.get("rssi", -127),
@@ -472,6 +482,13 @@ class BleProxy:
         await self._reconcile_scans()
 
     async def _sync_backend_session(self) -> None:
+        current_bluez_gen = getattr(self.backend, "bluez_generation", lambda: 1)()
+        if current_bluez_gen != self.backend_bluez_gen:
+            self.backend_bluez_gen = current_bluez_gen
+            # Real BlueZ daemon restart cleared kernel/daemon connection state.
+            for h, q in list(self.quarantined.items()):
+                self.quarantined.pop(h, None)
+                self._release_slot(q["adapter_id"], h)
         current_session = self.backend.scan_session()
         if current_session == self.backend_session:
             return
@@ -518,6 +535,7 @@ class BleProxy:
         if (
             not self.enabled
             or not self._session_active()
+            or self.awaiting_resync
             or self.grace_expired
             or self.is_maintenance()
             or self.closed
@@ -678,6 +696,7 @@ class BleProxy:
         if (
             self.enabled
             and self._session_active()
+            and not self.awaiting_resync
             and not self.grace_expired
             and not self.is_maintenance()
             and not self.closed
@@ -743,7 +762,26 @@ class BleProxy:
         was_enabled = self.enabled
         self.enabled = bool(enabled)
         self.config = normalized
+        self.awaiting_resync = False
         self.store.save_ble_config(self.enabled, self.config)
+
+        # Synchronously revoke any existing handle whose authorization changed
+        # BEFORE awaiting any backend I/O so concurrent GATT ops cannot slip through.
+        revoked_handles: list[str] = []
+        for h, c in list(self.connections.items()):
+            aid = c["adapter_id"]
+            cfg_now = self._adapter_cfg(aid)
+            still_ok = (
+                self.enabled
+                and cfg_now["role"] in ("ble_only", "dual")
+                and cfg_now["connect_enabled"]
+                and (c["address"], c["address_type"]) in self._approved_set(aid)
+            )
+            if not still_ok:
+                c["revoked"] = True
+                revoked_handles.append(h)
+        for h in revoked_handles:
+            await self._close_handle(h)
 
         if not self.enabled:
             self.grace_expired = False
@@ -877,17 +915,25 @@ class BleProxy:
     async def revoke(self) -> None:
         """Immediate cleanup on token revocation (no disconnect grace)."""
         self.revoked = True
+        self.awaiting_resync = False
         self.grace_expired = False
         self.generation += 1
         await self._run_session_cleanup(close_sockets=True)
 
     async def on_session_change(self, *, authorized: bool = True) -> None:
-        """Invalidate previous controller session's BLE WS, scans, and connections."""
+        """Invalidate previous controller session's BLE WS, scans, and connections.
+
+        When re-enrolled (authorized=True), keep scanning paused until the new
+        controller confirms intent via PUT /v1/ble/config or /v1/ble/events so a
+        pending offline disable from HA is always enforced first.
+        """
         self.revoked = True
+        self.awaiting_resync = False
         self.grace_expired = False
         self.generation += 1
         await self._run_session_cleanup(close_sockets=True)
         self.revoked = not authorized
+        self.awaiting_resync = authorized
 
     async def stop(self) -> None:
         self.closed = True
@@ -903,6 +949,7 @@ class BleProxy:
             self.clients
             or not self.enabled
             or not self._session_active()
+            or self.awaiting_resync
             or self.closed
         ):
             return
@@ -967,6 +1014,7 @@ class BleProxy:
         if not is_auth() or not self._session_active() or self.closed:
             await ws.close(code=1008)
             return ws
+        self.awaiting_resync = False
         if (
             self.enabled
             and not self.closed
@@ -1017,6 +1065,17 @@ class BleProxy:
                     else:
                         wire_seq += 1
                         out = {**msg, "seq": wire_seq}
+                    if out.get("type") == "ble.advertisement":
+                        data = out.get("data")
+                        if isinstance(data, dict) and "_observed_at" in data:
+                            obs = data["_observed_at"]
+                            new_data = {
+                                k: v for k, v in data.items() if k != "_observed_at"
+                            }
+                            new_data["observed_age_ms"] = max(
+                                0, int((self.clock() - obs) * 1000)
+                            )
+                            out = {**out, "data": new_data}
                     await ws.send_json(out)
             except (ConnectionError, RuntimeError):
                 await ws.close()
@@ -1037,9 +1096,17 @@ class BleProxy:
         return ws
 
     def _begin_idempotent(
-        self, rid: str, fingerprint: dict
+        self,
+        rid: str,
+        fingerprint: dict,
+        *,
+        mutating_store: dict[str, dict] | None = None,
     ) -> tuple[bool, dict | asyncio.Future | None]:
-        existing = self.requests.get(rid)
+        existing = (
+            mutating_store.get(rid)
+            if mutating_store is not None
+            else self.requests.get(rid)
+        )
         if existing:
             if existing["fingerprint"] != fingerprint:
                 raise Fault("request_conflict", 409)
@@ -1052,6 +1119,12 @@ class BleProxy:
             if inflight_fp != fingerprint:
                 raise Fault("request_conflict", 409)
             return False, fut
+        if (
+            mutating_store is not None
+            and len(mutating_store) >= self.max_mutating_requests
+        ):
+            # Refuse new mutations safely instead of evicting prior dedupe records.
+            raise Fault("stale_handle", 409)
         fut = asyncio.get_running_loop().create_future()
         self.inflight[rid] = (fingerprint, fut)
         return False, None
@@ -1064,9 +1137,15 @@ class BleProxy:
         response: dict | None = None,
         error: str | None = None,
         status: int = 200,
+        mutating_store: dict[str, dict] | None = None,
     ) -> None:
         self._record_result(
-            rid, fingerprint, response=response, error=error, status=status
+            rid,
+            fingerprint,
+            response=response,
+            error=error,
+            status=status,
+            mutating_store=mutating_store,
         )
         entry = self.inflight.pop(rid, None)
         if entry is None:
@@ -1098,21 +1177,62 @@ class BleProxy:
         response: dict | None = None,
         error: str | None = None,
         status: int = 200,
+        *,
+        mutating_store: dict[str, dict] | None = None,
     ) -> None:
-        if len(self.requests) > 1024:
-            oldest = next(iter(self.requests))
-            self.requests.pop(oldest, None)
-        self.requests[rid] = {
+        record = {
             "fingerprint": fingerprint,
             "response": response,
             "error": error,
             "status": status,
         }
+        if mutating_store is not None:
+            mutating_store[rid] = record
+            return
+        if len(self.requests) > 1024:
+            oldest = next(iter(self.requests))
+            self.requests.pop(oldest, None)
+        self.requests[rid] = record
 
-    def _get_handle(self, handle: str, generation: int) -> dict:
+    def _archive_handle_mutations(self, conn: dict) -> None:
+        for rid, rec in conn.get("mutating_requests", {}).items():
+            if rec.get("error") == "outcome_unknown":
+                if len(self.closed_mutating_requests) >= 1024:
+                    oldest = next(iter(self.closed_mutating_requests))
+                    self.closed_mutating_requests.pop(oldest, None)
+                self.closed_mutating_requests[rid] = rec
+
+    def _find_request_record(self, rid: str) -> dict | None:
+        if (rec := self.requests.get(rid)) is not None:
+            return rec
+        for c in self.connections.values():
+            if (rec := c.get("mutating_requests", {}).get(rid)) is not None:
+                return rec
+        return self.closed_mutating_requests.get(rid)
+
+    def _get_handle(
+        self, handle: str, generation: int, *, require_approved: bool = True
+    ) -> dict:
         c = self.connections.get(handle)
         if not c or c["generation"] != generation or generation != self.generation:
             raise Fault("stale_handle", 409)
+        if not require_approved:
+            return c
+        if not c.get("connected") or c.get("revoked") or c.get("cancelled"):
+            raise Fault("stale_handle", 409)
+        if (
+            not self.enabled
+            or not self._session_active()
+            or self.closed
+            or self.is_maintenance()
+            or self.grace_expired
+        ):
+            raise Fault("ble_disabled", 409)
+        cfg = self._adapter_cfg(c["adapter_id"])
+        if cfg["role"] not in ("ble_only", "dual") or not cfg["connect_enabled"]:
+            raise Fault("ble_disabled", 409)
+        if (c["address"], c["address_type"]) not in self._approved_set(c["adapter_id"]):
+            raise Fault("not_approved", 403)
         return c
 
     def _cancel_unclaimed_timer(self, handle: str) -> None:
@@ -1160,7 +1280,7 @@ class BleProxy:
                 "connection_handle": None,
                 "error_code": None,
             }
-        rec = self.requests.get(rid)
+        rec = self._find_request_record(rid)
         if rec is not None:
             resp = rec.get("response") or {}
             err = rec.get("error")
@@ -1193,7 +1313,7 @@ class BleProxy:
         rid = _check_uuid(request_id)
         self._remember_cancelled(rid)
         # Never cancel or re-execute mutating GATT ops (write/pair/unpair).
-        existing = self.requests.get(rid)
+        existing = self._find_request_record(rid)
         if existing and existing["fingerprint"].get("op") != "connect":
             info = self.get_request(rid)
             return {**info, "disconnected": None}
@@ -1348,6 +1468,7 @@ class BleProxy:
                 "created_at": started_at,
                 "claimed": False,
                 "cancelled": False,
+                "revoked": False,
                 "connected": False,
                 "connect_started": False,
                 "mtu": 23,
@@ -1355,6 +1476,7 @@ class BleProxy:
                 "services_resolved": False,
                 "services_changed": False,
                 "notifying": set(),
+                "mutating_requests": {},
                 "known_paired_before": None,
             }
             self.connections[handle] = conn
@@ -1363,6 +1485,7 @@ class BleProxy:
                 self._cancel_unclaimed_timer(handle)
                 cur = self.connections.pop(handle, None)
                 if cur:
+                    self._archive_handle_mutations(cur)
                     self._release_slot(adapter_id, handle)
                     self._emit_control(
                         "ble.connection",
@@ -1400,6 +1523,7 @@ class BleProxy:
                 return bool(
                     cur
                     and not cur.get("cancelled")
+                    and not cur.get("revoked")
                     and rid not in self.cancelled_requests
                     and cur["generation"] == gen
                     and self.generation == gen
@@ -1413,12 +1537,17 @@ class BleProxy:
                     and (address, addr_type) in self._approved_set(adapter_id)
                 )
 
+            connect_returned = False
             async with asyncio.timeout(float(timeout_s)):
                 if await self.backend.is_dual_mode(adapter_id, address):
                     raise Fault("dual_mode_unsupported", 409)
-                conn["known_paired_before"] = await self.backend.is_paired(
+                known_paired = await self.backend.is_paired(adapter_id, address)
+                conn["known_paired_before"] = known_paired
+                if known_paired is False and self.store.has_ble_bond(
                     adapter_id, address
-                )
+                ):
+                    # External app removed the bond; drop stale ownership record.
+                    self.store.remove_ble_bond(adapter_id, address)
                 if not _connect_valid():
                     raise Fault("stale_handle", 409)
                 conn["connect_started"] = True
@@ -1433,6 +1562,7 @@ class BleProxy:
                     _on_sc,
                     valid=_connect_valid,
                 )
+                connect_returned = True
             if self.clock() - started_at > float(timeout_s):
                 raise TimeoutError
             if not _connect_valid():
@@ -1447,8 +1577,16 @@ class BleProxy:
                 raise Fault("stale_handle", 409)
             if not result.get("services_resolved"):
                 raise TimeoutError
-            if pair and not conn["known_paired_before"] and result.get("paired"):
-                self.store.add_ble_bond(adapter_id, address)
+            if pair:
+                if "bond_created" in result:
+                    created_bond = result["bond_created"] is True
+                else:
+                    created_bond = (
+                        conn["known_paired_before"] is False
+                        and result.get("paired") is True
+                    )
+                if created_bond:
+                    self.store.add_ble_bond(adapter_id, address)
             conn["connected"] = True
             conn["mtu"] = int(result.get("mtu", 23))
             conn["paired"] = bool(result.get("paired", False))
@@ -1479,7 +1617,11 @@ class BleProxy:
             return resp
         except asyncio.CancelledError:
             if handle is not None:
-                await self._close_handle(handle)
+                cur_c = self.connections.get(handle)
+                uncertain = bool(
+                    cur_c and cur_c.get("connect_started") and not connect_returned
+                )
+                await self._close_handle(handle, uncertain_connect=uncertain)
             err_code = (
                 "cancelled" if rid in self.cancelled_requests else "outcome_unknown"
             )
@@ -1497,7 +1639,11 @@ class BleProxy:
             raise
         except TimeoutError:
             if handle is not None:
-                await self._close_handle(handle)
+                cur_c = self.connections.get(handle)
+                uncertain = bool(
+                    cur_c and cur_c.get("connect_started") and not connect_returned
+                )
+                await self._close_handle(handle, uncertain_connect=uncertain)
             self._finish_idempotent(rid, fp, error="timeout", status=409)
             raise Fault("timeout", 409) from None
         except Exception:
@@ -1514,20 +1660,50 @@ class BleProxy:
     async def _check_quarantined_handle(
         self, handle: str, adapter_id: str, address: str
     ) -> bool:
+        q = self.quarantined.get(handle)
         connected_state: bool | None = None
         with suppress(Exception):
             connected_state = await asyncio.wait_for(
                 self.backend.is_connected(adapter_id, address), timeout=5.0
             )
+        if connected_state is True:
+            entry = q or {
+                "adapter_id": adapter_id,
+                "address": address,
+                "pending_connect": False,
+                "since": self.clock(),
+                "observed_connected": True,
+            }
+            entry["observed_connected"] = True
+            self.quarantined[handle] = entry
+            self.slots.setdefault(adapter_id, set()).add(handle)
+            return False
         if connected_state is False:
+            if (
+                q is not None
+                and q.get("pending_connect")
+                and not q.get("observed_connected")
+                and self.clock() - float(q.get("since", 0.0)) < self.connect_settle_s
+            ):
+                # Do not release an uncertain Connect slot on a single early False.
+                self.slots.setdefault(adapter_id, set()).add(handle)
+                return False
             self.quarantined.pop(handle, None)
             self._release_slot(adapter_id, handle)
             return True
-        self.quarantined[handle] = {"adapter_id": adapter_id, "address": address}
+        self.quarantined[handle] = q or {
+            "adapter_id": adapter_id,
+            "address": address,
+            "pending_connect": False,
+            "since": self.clock(),
+            "observed_connected": False,
+        }
         self.slots.setdefault(adapter_id, set()).add(handle)
         return False
 
-    async def _close_handle(self, handle: str) -> bool:
+    async def _close_handle(
+        self, handle: str, *, uncertain_connect: bool = False
+    ) -> bool:
         self._cancel_unclaimed_timer(handle)
         existing = self.closing.get(handle)
         if existing is not None:
@@ -1535,6 +1711,7 @@ class BleProxy:
         c = self.connections.pop(handle, None)
         if not c:
             return False
+        self._archive_handle_mutations(c)
         adapter_id = c["adapter_id"]
         address = c["address"]
         was_started = bool(c["connected"] or c.get("connect_started"))
@@ -1563,14 +1740,18 @@ class BleProxy:
                                 )
                             )
                         )
-                if disconnected:
+                if disconnected and not uncertain_connect:
                     self.quarantined.pop(handle, None)
                     self._release_slot(adapter_id, handle)
                 else:
-                    # Keep the slot isolated until disconnect is confirmed or adapter removed.
+                    # Keep the slot isolated until disconnect is confirmed,
+                    # settle window expires, or adapter/BlueZ restarts.
                     self.quarantined[handle] = {
                         "adapter_id": adapter_id,
                         "address": address,
+                        "pending_connect": uncertain_connect,
+                        "since": self.clock(),
+                        "observed_connected": False,
                     }
                     self.slots.setdefault(adapter_id, set()).add(handle)
                 if was_started:
@@ -1586,7 +1767,7 @@ class BleProxy:
                         },
                         adapter_id,
                     )
-                return disconnected
+                return False if uncertain_connect else disconnected
             finally:
                 self.closing.pop(handle, None)
                 self.closing_adapters.pop(handle, None)
@@ -1597,7 +1778,7 @@ class BleProxy:
         return await asyncio.shield(task)
 
     async def disconnect(self, handle: str, generation: int) -> dict:
-        self._get_handle(handle, generation)
+        self._get_handle(handle, generation, require_approved=False)
         disconnected = await self._close_handle(handle)
         return {"connection_handle": handle, "disconnected": disconnected}
 
@@ -1689,15 +1870,19 @@ class BleProxy:
             "response": response,
         }
         # Never execute duplicate concurrent or replayed writes for the same request_id.
-        done, state_or_fut = self._begin_idempotent(rid, fp)
+        mstore = c["mutating_requests"]
+        done, state_or_fut = self._begin_idempotent(rid, fp, mutating_store=mstore)
         if done:
             assert isinstance(state_or_fut, dict)
             return state_or_fut
         if isinstance(state_or_fut, asyncio.Future):
             return await asyncio.shield(state_or_fut)
         try:
+            self._get_handle(handle, gen)
             if c.get("services_changed"):
-                self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+                self._finish_idempotent(
+                    rid, fp, error="gatt_failed", status=409, mutating_store=mstore
+                )
                 raise Fault("gatt_failed", 409)
             await self.backend.write(
                 c["adapter_id"],
@@ -1708,24 +1893,34 @@ class BleProxy:
                 descriptor_handle=dh,
             )
             resp = {"written": True}
-            self._finish_idempotent(rid, fp, response=resp)
+            self._finish_idempotent(rid, fp, response=resp, mutating_store=mstore)
             return resp
         except asyncio.CancelledError:
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise
         except TimeoutError:
             # Uncertain outcome: record and never auto-retry.
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise Fault("outcome_unknown", 409) from None
         except Fault as err:
-            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            self._finish_idempotent(
+                rid, fp, error=err.code, status=err.status, mutating_store=mstore
+            )
             raise
         except Exception:
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise Fault("outcome_unknown", 409) from None
         finally:
             if rid in self.inflight:
-                self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+                self._finish_idempotent(
+                    rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+                )
 
     async def notify(self, handle: str, body: dict) -> dict:
         rid = _check_uuid(body.get("request_id"))
@@ -1736,15 +1931,19 @@ class BleProxy:
         enabled = body.get("enabled")
         require(type(enabled) is bool)
         fp = {"op": "notify", "handle": handle, "gen": gen, "ch": ch, "en": enabled}
-        done, state_or_fut = self._begin_idempotent(rid, fp)
+        mstore = c["mutating_requests"]
+        done, state_or_fut = self._begin_idempotent(rid, fp, mutating_store=mstore)
         if done:
             assert isinstance(state_or_fut, dict)
             return state_or_fut
         if isinstance(state_or_fut, asyncio.Future):
             return await asyncio.shield(state_or_fut)
         try:
+            self._get_handle(handle, gen)
             if c.get("services_changed"):
-                self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+                self._finish_idempotent(
+                    rid, fp, error="gatt_failed", status=409, mutating_store=mstore
+                )
                 raise Fault("gatt_failed", 409)
             adapter_id = c["adapter_id"]
             if enabled:
@@ -1771,23 +1970,33 @@ class BleProxy:
                 await self.backend.stop_notify(adapter_id, c["address"], ch)
                 c["notifying"].discard(ch)
             resp = {"notifying": enabled}
-            self._finish_idempotent(rid, fp, response=resp)
+            self._finish_idempotent(rid, fp, response=resp, mutating_store=mstore)
             return resp
         except asyncio.CancelledError:
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise
         except TimeoutError:
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise Fault("outcome_unknown", 409) from None
         except Fault as err:
-            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            self._finish_idempotent(
+                rid, fp, error=err.code, status=err.status, mutating_store=mstore
+            )
             raise
         except Exception:
-            self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+            self._finish_idempotent(
+                rid, fp, error="gatt_failed", status=409, mutating_store=mstore
+            )
             raise Fault("gatt_failed", 409) from None
         finally:
             if rid in self.inflight:
-                self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+                self._finish_idempotent(
+                    rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+                )
 
     async def pair(self, handle: str, body: dict) -> dict:
         rid = _check_uuid(body.get("request_id"))
@@ -1797,7 +2006,8 @@ class BleProxy:
         action = body.get("action")
         require(action in ("pair", "unpair"))
         fp = {"op": "pair", "handle": handle, "gen": gen, "action": action}
-        done, state_or_fut = self._begin_idempotent(rid, fp)
+        mstore = c["mutating_requests"]
+        done, state_or_fut = self._begin_idempotent(rid, fp, mutating_store=mstore)
         if done:
             assert isinstance(state_or_fut, dict)
             return state_or_fut
@@ -1810,50 +2020,114 @@ class BleProxy:
                 if self.is_route_device(
                     adapter_id, address
                 ) or not self.store.has_ble_bond(adapter_id, address):
-                    self._finish_idempotent(rid, fp, error="bond_not_owned", status=409)
+                    self._finish_idempotent(
+                        rid,
+                        fp,
+                        error="bond_not_owned",
+                        status=409,
+                        mutating_store=mstore,
+                    )
+                    raise Fault("bond_not_owned", 409)
+                if await self.backend.is_dual_mode(adapter_id, address):
+                    self._finish_idempotent(
+                        rid,
+                        fp,
+                        error="dual_mode_unsupported",
+                        status=409,
+                        mutating_store=mstore,
+                    )
+                    raise Fault("dual_mode_unsupported", 409)
+                paired_now = await self.backend.is_paired(adapter_id, address)
+                if paired_now is False:
+                    self.store.remove_ble_bond(adapter_id, address)
+                    c["paired"] = False
+                    resp = {"paired": False}
+                    self._finish_idempotent(
+                        rid, fp, response=resp, mutating_store=mstore
+                    )
+                    return resp
+                if paired_now is not True:
+                    self._finish_idempotent(
+                        rid,
+                        fp,
+                        error="bond_not_owned",
+                        status=409,
+                        mutating_store=mstore,
+                    )
+                    raise Fault("bond_not_owned", 409)
+                self._get_handle(handle, gen)
+                if self.is_route_device(
+                    adapter_id, address
+                ) or not self.store.has_ble_bond(adapter_id, address):
+                    self._finish_idempotent(
+                        rid,
+                        fp,
+                        error="bond_not_owned",
+                        status=409,
+                        mutating_store=mstore,
+                    )
                     raise Fault("bond_not_owned", 409)
                 await self.backend.unpair(adapter_id, address)
                 self.store.remove_ble_bond(adapter_id, address)
                 c["paired"] = False
                 resp = {"paired": False}
-                self._finish_idempotent(rid, fp, response=resp)
+                self._finish_idempotent(rid, fp, response=resp, mutating_store=mstore)
                 return resp
 
             def _valid() -> bool:
                 cur = self.connections.get(handle)
+                cfg_now = self._adapter_cfg(adapter_id)
                 return bool(
                     cur
+                    and not cur.get("revoked")
+                    and not cur.get("cancelled")
                     and cur["generation"] == gen
                     and self.generation == gen
                     and self.enabled
                     and self._session_active()
+                    and cfg_now["role"] in ("ble_only", "dual")
+                    and cfg_now["connect_enabled"]
                     and (address, c["address_type"]) in self._approved_set(adapter_id)
                 )
 
             already = await self.backend.is_paired(adapter_id, address)
-            if not already:
+            if already is False and self.store.has_ble_bond(adapter_id, address):
+                self.store.remove_ble_bond(adapter_id, address)
+            if already is not True:
+                if not _valid():
+                    raise Fault("stale_handle", 409)
                 created = await self.backend.pair(adapter_id, address, _valid)
-                if created:
+                if created is True:
                     self.store.add_ble_bond(adapter_id, address)
             c["paired"] = True
             resp = {"paired": True}
-            self._finish_idempotent(rid, fp, response=resp)
+            self._finish_idempotent(rid, fp, response=resp, mutating_store=mstore)
             return resp
         except asyncio.CancelledError:
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise
         except TimeoutError:
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise Fault("outcome_unknown", 409) from None
         except Fault as err:
-            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            self._finish_idempotent(
+                rid, fp, error=err.code, status=err.status, mutating_store=mstore
+            )
             raise
         except Exception:
-            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            self._finish_idempotent(
+                rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+            )
             raise Fault("outcome_unknown", 409) from None
         finally:
             if rid in self.inflight:
-                self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+                self._finish_idempotent(
+                    rid, fp, error="outcome_unknown", status=409, mutating_store=mstore
+                )
 
     async def clear_cache(self, handle: str, body: dict) -> dict:
         rid = _check_uuid(body.get("request_id"))

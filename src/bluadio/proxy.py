@@ -181,9 +181,11 @@ class Proxy:
                     "adapter.updated", adapters.get(a) or dict(old[a], available=False)
                 )
         if self.on_adapters:
-            result = self.on_adapters(adapters)
-            if asyncio.iscoroutine(result):
-                await result
+            with suppress(Exception):
+                result = self.on_adapters(adapters)
+                if asyncio.iscoroutine(result):
+                    async with asyncio.timeout(5):
+                        await result
         try:
             self.notice_links()
         except Exception as err:  # Reporting must not end the adapter checks.

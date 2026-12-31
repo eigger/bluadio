@@ -1315,3 +1315,78 @@ async def test_item2_bluez_connect_fails_when_services_unresolved_and_single_dea
         assert post_find_limits and all(lim <= 0.41 for lim in post_find_limits)
     finally:
         bb.asyncio.sleep = orig_sleep
+
+
+async def test_p1_02_and_p1_03_and_p2_bluez_tri_state_pending_and_notify_cleanup():
+    now = [10.0]
+    ble = BleBlueZ(clock=lambda: now[0], connect_settle_s=35.0)
+    aid = "bt-0"
+    addr = "11:22:33:44:55:66"
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    ble.paths[aid] = "/org/bluez/hci0"
+    ble.adapters_by_path["/org/bluez/hci0"] = aid
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": addr,
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": True,
+        "ServicesResolved": True,
+    }
+    calls = []
+
+    async def lookup_fault(a, ad, *, limit=None):
+        raise Fault("gatt_failed", 409)
+
+    # P1-02: lookup fault returns None (unknown), never False.
+    ble._lookup_device = lookup_fault
+    assert await ble.is_paired(aid, addr) is None
+
+    async def lookup_ok(a, ad, *, limit=None):
+        return dev_path, dict(dev_props)
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        calls.append(member)
+        if member == "Connect":
+            raise TimeoutError
+        return []
+
+    ble._lookup_device = lookup_ok
+    ble.call = fake_call
+
+    # P1-03: Connect timeout marks pending_connects; immediate Connected=False keeps ownership.
+    with pytest.raises(TimeoutError):
+        await ble.connect(aid, addr, "public", 1.0, True, lambda: None, lambda: None)
+    assert "Pair" not in calls
+    assert (aid, addr) in ble.pending_connects
+    assert (aid, addr) in ble.owned_connections
+    assert await ble.disconnect(aid, addr) is False
+    assert (aid, addr) in ble.owned_connections
+    assert await ble.is_connected(aid, addr) is None
+
+    # Late Connected=True moves from pending to late_connected while keeping ownership.
+    ble.devices[dev_path] = dict(dev_props)
+    ble._on_device_update(dev_path, {"Connected": True}, is_new=False)
+    assert (aid, addr) not in ble.pending_connects
+    assert (aid, addr) in ble.late_connected
+    assert (aid, addr) in ble.owned_connections
+
+    # P2: unexpected disconnect clears notify tracking maps too.
+    char_path = dev_path + "/service0010/char0012"
+    ble.notify_paths[(aid, addr, 18)] = char_path
+    ble.notify_cbs[(char_path, 18)] = lambda u, v: None
+    ble.notify_cbs_by_path[char_path] = (18, lambda u, v: None)
+    ble._notify_disconnect(dict(dev_props))
+    assert not ble.notify_paths
+    assert not ble.notify_cbs
+    assert not ble.notify_cbs_by_path
+    assert (aid, addr) not in ble.owned_connections
+
+    # P1-02: unpair refuses dual-mode device before RemoveDevice.
+    dev_props["Class"] = 0x240414
+    dev_props["Paired"] = True
+    calls.clear()
+    with pytest.raises(Fault) as err:
+        await ble.unpair(aid, addr)
+    assert err.value.code == "dual_mode_unsupported"
+    assert "RemoveDevice" not in calls
