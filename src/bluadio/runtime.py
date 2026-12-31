@@ -175,6 +175,23 @@ class HidBackend(Protocol):
     def close(self) -> None: ...
 
 
+class CaptureStream(Protocol):
+    async def read_frame(self) -> bytes | None: ...
+    async def close(self) -> None: ...
+
+
+class AudioCaptureBackend(Protocol):
+    async def has_source(self, adapter_id: str, address: str) -> dict: ...
+    async def open_capture(
+        self,
+        adapter_id: str,
+        address: str,
+        *,
+        valid: Callable[[], bool],
+        on_error: Callable[[str], None],
+    ) -> CaptureStream: ...
+
+
 @dataclass(frozen=True)
 class Runtime:
     store: Store
@@ -189,6 +206,7 @@ class Runtime:
     ble: BleBackend | None = None
     devices: DeviceBackend | None = None
     hid: HidBackend | None = None
+    audio_input: AudioCaptureBackend | None = None
 
 
 class Database:

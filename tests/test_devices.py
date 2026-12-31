@@ -797,7 +797,7 @@ async def test_device_scan_register_lifecycle_and_privacy(tmp_path):
                         cfg_body,
                         request_id=str(uuid4()),
                         config_revision=3,
-                        enabled_features=["audio_input"],
+                        enabled_features=["unknown_feature"],
                     ),
                     headers=headers,
                     ssl=pin,

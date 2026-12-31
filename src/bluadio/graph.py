@@ -12,6 +12,14 @@ from .ledger import Fault
 NODE = "PipeWire:Interface:Node"
 LINK = "PipeWire:Interface:Link"
 DEVICE = "PipeWire:Interface:Device"
+HFP_PROFILES = frozenset(
+    {
+        "headset-head-unit",
+        "headset-head-unit-cvsd",
+        "headset-head-unit-msbc",
+        "headset-head-unit-lc3-swb",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +28,15 @@ class Sink:
     name: str
     serial: object
     device: object
+
+
+@dataclass(frozen=True)
+class Source:
+    id: int
+    name: str
+    serial: object
+    device: object
+    profile: str
 
 
 class Graph:
@@ -115,6 +132,82 @@ class Graph:
     def present(self, sink: Sink) -> bool:
         p = self.objects.get(sink.id, {}).get("info", {}).get("props", {})
         return p.get("node.name") == sink.name and p.get("object.serial") == sink.serial
+
+    def source(self, adapter: str, address: str) -> Source | None:
+        """Resolve exactly one approved HFP/HSP Bluetooth source (never monitor/default)."""
+        if not adapter or adapter.startswith("pw-"):
+            return None
+        devices = dict(self.props(DEVICE))
+        target = address.upper()
+        found: list[Source] = []
+        for i, p in self.props(NODE):
+            name = p.get("node.name")
+            prof = p.get("api.bluez5.profile")
+            path = devices.get(p.get("device.id", -1), {}).get("api.bluez5.path", "")
+            if (
+                p.get("media.class") == "Audio/Source"
+                and isinstance(prof, str)
+                and prof in HFP_PROFILES
+                and str(p.get("api.bluez5.address", "")).upper() == target
+                and isinstance(path, str)
+                and path.startswith(adapter + "/")
+                and p.get("object.serial") is not None
+                and isinstance(name, str)
+                and bool(name)
+                and not name.endswith(".monitor")
+            ):
+                found.append(
+                    Source(i, name, p.get("object.serial"), p.get("device.id"), prof)
+                )
+        return found[0] if len(found) == 1 else None
+
+    def source_present(self, source: Source) -> bool:
+        p = self.objects.get(source.id, {}).get("info", {}).get("props", {})
+        return (
+            p.get("node.name") == source.name
+            and p.get("object.serial") == source.serial
+        )
+
+    def incoming(self, node: int) -> set[int]:
+        return {
+            o["info"]["output-node-id"]
+            for o in self.objects.values()
+            if o.get("type") == LINK and o["info"]["input-node-id"] == node
+        }
+
+    def source_linked(self, token: str, source: Source) -> bool:
+        """True when all capture input strictly originates from the approved HFP/HSP source.
+
+        Never allows default microphones, monitors, or other Bluetooth devices.
+        """
+        nodes = dict(self.props(NODE))
+        streams = [i for i, p in nodes.items() if p.get("bluadio.capture") == token]
+        complete = bool(streams)
+        for stream in streams:
+            senders = self.incoming(stream)
+            complete = complete and bool(senders)
+            for sender in senders:
+                if sender == source.id:
+                    continue
+                p = nodes.get(sender, {})
+                group = p.get("node.link-group")
+                if (
+                    not group
+                    or source.device is None
+                    or p.get("device.id") != source.device
+                    or str(p.get("bluez5.source-loopback")).lower() != "true"
+                ):
+                    raise Fault("source_missing", 409)
+                inputs = [
+                    i
+                    for i, q in nodes.items()
+                    if i != sender and q.get("node.link-group") == group
+                ]
+                upstream = set().union(*(self.incoming(i) for i in inputs))
+                if upstream - {source.id}:
+                    raise Fault("source_missing", 409)
+                complete = complete and bool(upstream)
+        return complete
 
     def peers(self, node: int) -> set[int]:
         return {

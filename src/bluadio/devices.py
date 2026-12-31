@@ -16,9 +16,11 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from .audio_capture import DEFAULT_MAX_DURATION_S
+from .audio_input import AudioInputManager
 from .avrcp import MEDIA_INPUT_SOURCES, AvrcpManager
 from .battery import BatteryMonitor
-from .bluez import AVRCP_UUIDS, BATTERY_SERVICE, HID_UUIDS, SINK
+from .bluez import AUDIO_INPUT_UUIDS, AVRCP_UUIDS, BATTERY_SERVICE, HID_UUIDS, SINK
 from .hid import (
     DEFAULT_LEARN_TIMEOUT_S,
     MAX_LEARN_TIMEOUT_S,
@@ -27,9 +29,9 @@ from .hid import (
 )
 from .hid_evdev import KEY_CONTROL_NAMES
 from .ledger import Fault, integer, key, require, signature, uuid
-from .runtime import Database, DeviceBackend, HidBackend
+from .runtime import AudioCaptureBackend, Database, DeviceBackend, HidBackend
 
-SUPPORTED_FEATURES = ("audio_output", "battery", "avrcp", "hid_input")
+SUPPORTED_FEATURES = ("audio_output", "battery", "avrcp", "hid_input", "audio_input")
 PAIRING_MODES = ("just_works", "display_pin")
 RECONNECT_POLICIES = ("off", "auto")
 RECONNECT_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
@@ -106,6 +108,7 @@ def _capabilities_from_info(
     battery_available: bool = False,
     avrcp_volume_available: bool = False,
     hid_available: bool = False,
+    audio_input_available: bool = False,
 ) -> list[str]:
     caps: list[str] = []
     lower = {str(u).lower() for u in uuids}
@@ -117,6 +120,8 @@ def _capabilities_from_info(
         caps.append("avrcp")
     if hid_available or any(u in lower for u in HID_UUIDS):
         caps.append("hid_input")
+    if audio_input_available or any(u in lower for u in AUDIO_INPUT_UUIDS):
+        caps.append("audio_input")
     return sorted(caps)
 
 
@@ -193,6 +198,8 @@ class DeviceManager:
         has_external_request: Callable[[str], bool] | None = None,
         hid: HidBackend | None = None,
         adapter_address: Callable[[str], str | None] | None = None,
+        audio_input_backend: AudioCaptureBackend | None = None,
+        is_speaker_playing: Callable[[str], bool] | None = None,
         epoch: str | None = None,
     ) -> None:
         self.bridge_id = bridge_id
@@ -200,6 +207,8 @@ class DeviceManager:
         self.db = store.db
         self.backend = backend
         self.hid_backend = hid
+        self.audio_input_backend = audio_input_backend
+        self.is_speaker_playing = is_speaker_playing or (lambda _sid: False)
         self.adapter_address = adapter_address
         self.clock = clock
         self.has_session = has_session or (lambda: True)
@@ -219,6 +228,9 @@ class DeviceManager:
         self.battery = BatteryMonitor()
         self.avrcp = AvrcpManager()
         self.hid = HidManager(clock, self._emit_hid_input, self._emit_hid_learned)
+        self.audio_input = AudioInputManager(
+            clock, self._emit, backend=audio_input_backend
+        )
         self._avrcp_registered: set[str] = set()
         self._avrcp_dirty: set[str] = set()
         self._avrcp_lock = asyncio.Lock()
@@ -229,6 +241,7 @@ class DeviceManager:
         self._reg_targets: dict[str, tuple[str, str, str]] = {}
         self._ephemeral_pins: dict[str, dict] = {}
         self._cancelled_jobs: set[str] = set()
+        self._pending_ai_requests: set[str] = set()
         self._last_hid_rescan: float = 0.0
         self._op_tasks: dict[str, asyncio.Task] = {}
         self._reconnect_tasks: dict[str, asyncio.Task] = {}
@@ -317,12 +330,19 @@ class DeviceManager:
 
     # Shared ownership & adapter exclusivity queries
 
+    def _adapter_busy_for_ops(self, adapter_id: str) -> bool:
+        return (
+            self.is_adapter_busy(adapter_id)
+            or adapter_id in self.audio_input.active_adapter_ids()
+        )
+
     def busy_adapters(self) -> set[str]:
         """Adapters currently executing device pairing/ops/reconnect or quarantined.
 
         Passive or idle connected non-audio devices never occupy audio adapters.
         """
         busy = set(self._quarantined_adapters)
+        busy.update(self.audio_input.active_adapter_ids())
         for aid, _addr, _dkey in self._reg_targets.values():
             busy.add(aid)
         for did in (*self._op_tasks.keys(), *self._reconnect_tasks.keys()):
@@ -347,6 +367,7 @@ class DeviceManager:
             rec.explicit_hold
             or rec.uncertain_disconnect
             or (rec.connected and "hid_input" in rec.enabled_features)
+            or rec.device_id in self.audio_input.active_device_ids()
             or rec.device_id in self._op_tasks
             or rec.device_id in self._reconnect_tasks
         )
@@ -488,6 +509,7 @@ class DeviceManager:
         attr_status, attr_reason = self.avrcp.get_attribution(rec.device_id)
         avrcp_vol = self.avrcp.get_volume(rec.device_id)
         hid_state = self._hid_status(rec)
+        ai_state = self.audio_input.device_status(rec.device_id)
         profiles = {
             "audio_output": (
                 "connected"
@@ -521,6 +543,15 @@ class DeviceManager:
                 if "hid_input" in rec.capabilities
                 else "unsupported"
             ),
+            "audio_input": (
+                "capturing"
+                if ai_state["state"] == "capturing"
+                else "connected"
+                if rec.connected and "audio_input" in rec.capabilities
+                else "disconnected"
+                if "audio_input" in rec.capabilities
+                else "unsupported"
+            ),
         }
         return {
             "device_id": rec.device_id,
@@ -547,6 +578,7 @@ class DeviceManager:
             "input_attribution_reason": attr_reason,
             "avrcp_volume": avrcp_vol,
             "hid": hid_state,
+            "audio_input": ai_state,
             "battery": battery,
         }
 
@@ -602,7 +634,7 @@ class DeviceManager:
                 409,
                 recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
             )
-        require(not self.is_adapter_busy(adapter_id), "busy", 409)
+        require(not self._adapter_busy_for_ops(adapter_id), "busy", 409)
         if any(a == adapter_id for a, _addr, _dk in self._reg_targets.values()):
             raise Fault("busy", 409)
         if dkey in self._by_key:
@@ -711,7 +743,7 @@ class DeviceManager:
                 and not self.is_maintenance()
                 and self.is_adapter_available(adapter_id)
                 and self.adapter_role(adapter_id) != "disabled"
-                and not self.is_adapter_busy(adapter_id)
+                and not self._adapter_busy_for_ops(adapter_id)
                 and adapter_id not in self._quarantined_adapters
             )
 
@@ -971,6 +1003,11 @@ class DeviceManager:
             self.battery.forget(did)
             self.avrcp.forget(did)
             self.hid.forget(did)
+            active_ai_sid = self.audio_input.device_status(did).get("session_id")
+            if isinstance(active_ai_sid, str):
+                await self.audio_input.stop_session(active_ai_sid, reason="removed")
+            else:
+                self.audio_input.on_device_removed(did)
             self._sync_hid_backend()
             self._schedule_avrcp_sync(adapter_id)
             if was_connected:
@@ -1024,6 +1061,9 @@ class DeviceManager:
         )
 
     def _can_disconnect_link(self, adapter_id: str, address: str) -> bool:
+        rec = self._find_by_addr(adapter_id, address)
+        if rec is not None and rec.device_id in self.audio_input.active_device_ids():
+            return False
         return self.external_link_users(adapter_id, address) == set()
 
     # Connect / Disconnect
@@ -1071,7 +1111,7 @@ class DeviceManager:
                 409,
                 recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
             )
-        require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
+        require(not self._adapter_busy_for_ops(rec.adapter_id), "busy", 409)
         require(rec.device_id not in self._op_tasks, "busy", 409)
 
         # Claim device op slot BEFORE awaiting reconnect cancellation.
@@ -1104,7 +1144,7 @@ class DeviceManager:
                     and not self.is_maintenance()
                     and self.is_adapter_available(rec.adapter_id)
                     and self.adapter_role(rec.adapter_id) != "disabled"
-                    and not self.is_adapter_busy(rec.adapter_id)
+                    and not self._adapter_busy_for_ops(rec.adapter_id)
                     and not rec.user_disconnected
                     and rec.device_id in self._records
                 )
@@ -1227,6 +1267,12 @@ class DeviceManager:
         fut: asyncio.Future | None = None
         try:
             link_users = self.external_link_users(rec.adapter_id, rec.address)
+            if rec.device_id in self.audio_input.active_device_ids():
+                link_users = (
+                    set(link_users) | {"audio_input"}
+                    if link_users is not None
+                    else {"audio_input"}
+                )
             if link_users is None or bool(link_users):
                 names = ", ".join(sorted(link_users)) if link_users else "unknown"
                 try:
@@ -1255,7 +1301,7 @@ class DeviceManager:
                     409,
                     recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
                 )
-            require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
+            require(not self._adapter_busy_for_ops(rec.adapter_id), "busy", 409)
 
             await self._cancel_reconnect_and_wait(rec)
             # Write pending request BEFORE mutating in-memory ownership flags.
@@ -1463,6 +1509,10 @@ class DeviceManager:
         hid_changed = ("hid_input" in rec.enabled_features) != (
             "hid_input" in enabled_features
         )
+        ai_disabled = (
+            "audio_input" in rec.enabled_features
+            and "audio_input" not in enabled_features
+        )
         source_changed = rec.media_input_source != media_input_source
         rec.config_revision = rev
         rec.enabled_features = enabled_features
@@ -1476,6 +1526,8 @@ class DeviceManager:
             input_allowlist=input_allowlist,
             gesture_controls=gesture_controls,
         )
+        if ai_disabled:
+            self.audio_input.on_device_disabled(rec.device_id)
         if hid_changed:
             self._sync_hid_backend()
         if source_changed and media_input_source != "avrcp":
@@ -1529,6 +1581,9 @@ class DeviceManager:
 
     def tick(self) -> None:
         self.hid.tick()
+        if self.is_maintenance():
+            self.audio_input.stop_all("maintenance")
+        self.audio_input.tick()
         if not self.has_session():
             return
         now = self.clock()
@@ -1558,7 +1613,7 @@ class DeviceManager:
                 or not self.is_adapter_available(rec.adapter_id)
                 or self.adapter_role(rec.adapter_id) == "disabled"
                 or rec.adapter_id in self._quarantined_adapters
-                or self.is_adapter_busy(rec.adapter_id)
+                or self._adapter_busy_for_ops(rec.adapter_id)
             ):
                 rec.reconnect_state = "deferred_busy"
                 continue
@@ -1586,7 +1641,7 @@ class DeviceManager:
                     and self.is_adapter_available(rec.adapter_id)
                     and self.adapter_role(rec.adapter_id) != "disabled"
                     and rec.adapter_id not in self._quarantined_adapters
-                    and not self.is_adapter_busy(rec.adapter_id)
+                    and not self._adapter_busy_for_ops(rec.adapter_id)
                     and rec.reconnect_policy == "auto"
                     and not rec.user_disconnected
                     and rec.reconnect_state != "paused_flapping"
@@ -1625,7 +1680,7 @@ class DeviceManager:
                     or not self.is_adapter_available(rec.adapter_id)
                     or self.adapter_role(rec.adapter_id) == "disabled"
                     or rec.adapter_id in self._quarantined_adapters
-                    or self.is_adapter_busy(rec.adapter_id)
+                    or self._adapter_busy_for_ops(rec.adapter_id)
                 ):
                     rec.reconnect_state = "deferred_busy"
                 else:
@@ -1693,6 +1748,7 @@ class DeviceManager:
         bat_update = self.battery.on_disconnected(rec.device_id)
         vol_update = self.avrcp.on_disconnected(rec.device_id)
         self.hid.on_disconnected(rec.device_id, reason=reason)
+        self.audio_input.on_device_disconnected(rec.device_id, reason=reason)
         self._sync_hid_backend()
         if was_connected:
             self._emit(
@@ -2044,6 +2100,132 @@ class DeviceManager:
             return {"device_id": did, "learn_id": None, "status": "idle"}
         return cancelled
 
+    # HFP/HSP audio input capture sessions (S-D7, S-D8 — separate output only)
+
+    def _is_audio_input_valid(self, device_id: str, connection_epoch: str) -> bool:
+        rec = self._records.get(device_id)
+        return (
+            self.has_session()
+            and not self.is_maintenance()
+            and rec is not None
+            and rec.connected
+            and rec.connection_epoch == connection_epoch
+            and "audio_input" in rec.enabled_features
+        )
+
+    async def create_audio_input_session(self, body: dict) -> dict:
+        rid = uuid(body["request_id"])
+        did = uuid(body["device_id"])
+        max_raw = body.get("max_duration_s", DEFAULT_MAX_DURATION_S)
+        require(isinstance(max_raw, (int, float)) and not isinstance(max_raw, bool))
+        max_duration_s = float(max_raw)
+        fp = signature({"audio_input_session": did, "body": body})
+        existing = self.request(rid, fp)
+        if existing is not None:
+            if existing.get("status") == "succeeded":
+                # Never persist or replay stream_token from SQLite.
+                return {
+                    "session_id": existing.get("session_id"),
+                    "device_id": did,
+                    "status": self.audio_input.device_status(did)["state"],
+                }
+            raise Fault(
+                existing.get("error_code") or existing.get("status") or "failed", 409
+            )
+        require(self.has_session(), "unauthorized", 401)
+        require(not self.is_maintenance(), "busy", 409)
+        rec = self._records.get(did)
+        if rec is None:
+            raise Fault("not_found", 404)
+        require(rec.connected and rec.connection_epoch is not None, "disconnected", 409)
+        if "audio_input" not in rec.enabled_features:
+            raise Fault(
+                "unsupported_feature",
+                409,
+                recovery="Enable audio_input on this device before starting microphone capture.",
+            )
+        if (
+            rec.speaker_id is not None and self.is_speaker_playing(rec.speaker_id)
+        ) or self.is_adapter_busy(rec.adapter_id):
+            raise Fault(
+                "same_headset_unsupported",
+                409,
+                recovery=(
+                    "Stop playback on this headset/adapter before starting microphone capture. "
+                    "Same-headset A2DP-to-HFP switching is not enabled in this build."
+                ),
+            )
+        assert rec.connection_epoch is not None
+        require(rid not in self._pending_ai_requests, "request_conflict", 409)
+        self._pending_ai_requests.add(rid)
+        epoch = rec.connection_epoch
+        try:
+            res = await self.audio_input.create_session(
+                device_id=rec.device_id,
+                adapter_id=rec.adapter_id,
+                address=rec.address,
+                connection_epoch=epoch,
+                max_duration_s=max_duration_s,
+                is_valid=lambda: self._is_audio_input_valid(rec.device_id, epoch),
+            )
+            # Re-check same-headset / adapter occupancy after awaiting source check.
+            if (
+                rec.speaker_id is not None and self.is_speaker_playing(rec.speaker_id)
+            ) or self.is_adapter_busy(rec.adapter_id):
+                self.audio_input.abort_waiting(res["session_id"])
+                raise Fault(
+                    "same_headset_unsupported",
+                    409,
+                    recovery=(
+                        "Stop playback on this headset/adapter before starting microphone capture. "
+                        "Same-headset A2DP-to-HFP switching is not enabled in this build."
+                    ),
+                )
+            try:
+                with self.db:
+                    self._record_request(
+                        rid,
+                        fp,
+                        "audio_input_session",
+                        device_id=rec.device_id,
+                        session_id=res["session_id"],
+                    )
+                    self._finish_request(
+                        rid,
+                        "succeeded",
+                        device_id=rec.device_id,
+                        session_id=res["session_id"],
+                    )
+            except sqlite3.IntegrityError as exc:
+                self.audio_input.abort_waiting(res["session_id"])
+                raise Fault("request_conflict", 409) from exc
+            except (sqlite3.Error, OSError) as exc:
+                self.audio_input.abort_waiting(res["session_id"])
+                raise _storage_fault(exc) from exc
+            return res
+        finally:
+            self._pending_ai_requests.discard(rid)
+
+    async def handle_audio_input_stream(
+        self, r: web.Request, session_id: str, *, authorized: Callable[[], bool]
+    ) -> web.StreamResponse:
+        return await self.audio_input.handle_stream(
+            r,
+            session_id,
+            authorized=authorized,
+            is_valid=self._is_audio_input_valid,
+        )
+
+    async def stop_audio_input_session(
+        self, session_id: str, *, reason: str = "stopped"
+    ) -> dict:
+        return await self.audio_input.stop_session(session_id, reason=reason)
+
+    async def mute_audio_input_session(self, session_id: str, body: dict) -> dict:
+        muted = body.get("muted", True)
+        require(type(muted) is bool)
+        return await self.audio_input.mute_session(session_id, muted=muted)
+
     def observe_avrcp_command(
         self,
         device_id: str,
@@ -2356,6 +2538,8 @@ class DeviceManager:
         self._ephemeral_pins.clear()
         self._cancelled_jobs.update(self._reg_tasks.keys())
         self.hid.stop()
+        stop_reason = "stopped" if authorized else "unauthorized"
+        await self.audio_input.stop_all_wait(stop_reason)
         clients = tuple(self._clients)
         self._clients.clear()
         await asyncio.gather(

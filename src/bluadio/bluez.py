@@ -34,6 +34,12 @@ AVRCP_UUIDS = (
 HID_CLASSIC = "00001124-0000-1000-8000-00805f9b34fb"
 HID_HOGP = "00001812-0000-1000-8000-00805f9b34fb"
 HID_UUIDS = (HID_CLASSIC, HID_HOGP)
+HSP_HS = "00001108-0000-1000-8000-00805f9b34fb"
+HSP_AG = "00001112-0000-1000-8000-00805f9b34fb"
+HFP_HF = "0000111e-0000-1000-8000-00805f9b34fb"
+HFP_AG = "0000111f-0000-1000-8000-00805f9b34fb"
+AUDIO_INPUT_UUIDS = (HFP_HF, HSP_HS)
+AUDIO_INPUT_GATEWAY_UUIDS = (HFP_AG, HSP_AG)
 AGENT = "/org/bluadio/agent"
 PIN_AGENT = "/org/bluadio/agent/pin"
 SEARCH = 12
@@ -94,6 +100,7 @@ class BlueZ:
         self.device_allowed: dict[str, Callable[[], bool]] = {}
         self.paths: dict[str, str] = {}
         self.adapter_addresses: dict[str, str] = {}
+        self.adapter_gateway: dict[str, bool] = {}
         self.devices: dict[str, dict] = {}
         self._device_seqs: dict[str, int] = {}
         self.batteries: dict[str, dict] = {}
@@ -901,6 +908,7 @@ class BlueZ:
         self.devices = merged_devices
         self.paths = {}
         self.adapter_addresses = {}
+        self.adapter_gateway = {}
         self.listed = True
         result = []
         for path, o in objects.items():
@@ -912,6 +920,13 @@ class BlueZ:
             aid = "bt-" + hashlib.sha256(d["Address"].upper().encode()).hexdigest()[:24]
             self.paths[aid] = path
             self.adapter_addresses[aid] = d["Address"].upper()
+            if "UUIDs" in d:
+                adp_uuids = {str(u).lower() for u in d.get("UUIDs", [])}
+                self.adapter_gateway[aid] = any(
+                    u in adp_uuids for u in AUDIO_INPUT_GATEWAY_UUIDS
+                )
+            else:
+                self.adapter_gateway[aid] = True
             classic = (
                 "Roles" not in d
                 or bool(d.get("Class"))
@@ -1101,6 +1116,10 @@ class BlueZ:
     def adapter_address(self, adapter_id: str) -> str | None:
         """Return cached local adapter MAC for internal sysfs phys verification."""
         return self.adapter_addresses.get(adapter_id)
+
+    def has_audio_gateway(self, adapter_id: str) -> bool:
+        """True if local adapter supports HFP/HSP AG (or UUIDs omitted by BlueZ)."""
+        return self.adapter_gateway.get(adapter_id, True)
 
     async def bonded(self) -> list[tuple[str, str, str, bool]]:
         """Paired speakers: adapter, address, name and whether one is connected."""
