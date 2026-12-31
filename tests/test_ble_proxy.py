@@ -10,10 +10,12 @@ import subprocess
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from aiohttp import ClientSession, Fingerprint, WSMsgType
 from aiohttp.test_utils import TestServer
 
 from bluadio.api import Control
+from bluadio.ledger import Fault
 from bluadio.runtime import Database, Runtime
 
 V1 = json.loads(Path(__file__).with_name("fixtures").joinpath("v1.json").read_text())
@@ -172,7 +174,9 @@ class FakeBleBackend:
         self.paired_devices.add((adapter_id, address.upper()))
         return True
 
-    async def unpair(self, adapter_id, address):
+    async def unpair(self, adapter_id, address, valid=None):
+        if valid is not None and not valid():
+            raise Fault("stale_handle", 409)
         self.unpair_calls.append((adapter_id, address.upper()))
         self.paired_devices.discard((adapter_id, address.upper()))
 
@@ -3492,6 +3496,265 @@ async def test_p1_05_reenroll_without_ws_or_config_does_not_restart_scan(tmp_pat
         ).status == 200
         await service.ble.refresh_adapters()
         assert len(ble_backend.scan_starts) == 1
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r23_connect_and_state_blocked_while_awaiting_resync(tmp_path):
+    ctx, pin = _make_ssl(tmp_path)
+    db_path = tmp_path / "r23.sqlite"
+    approved = "11:22:33:44:55:66"
+    db = Database(db_path)
+    ble_backend = FakeBleBackend()
+    radio = FakeAudioRadio()
+    service = Control(Runtime(db, lambda: 100.0, radio, radio, ble=ble_backend))
+    server = TestServer(service.app())
+    await server.start_server(ssl=ctx)
+    client = ClientSession()
+    controller = str(uuid4())
+    secret_b64 = base64.b64encode(bytes(32)).decode()
+    enrolled = await (
+        await client.post(
+            server.make_url("/v1/enroll"),
+            ssl=pin,
+            json={
+                "code": service.issue(),
+                "controller_id": controller,
+                "device_key_secret": secret_b64,
+                "media_origins": ["https://ha.example"],
+            },
+        )
+    ).json()
+    headers = {"Authorization": "Bearer " + enrolled["token"]}
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": True,
+                "max_slots": 1,
+                "approved_devices": [{"address": approved, "address_type": "public"}],
+            }
+        },
+    }
+    try:
+        assert (
+            await client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json=cfg_on,
+            )
+        ).status == 200
+        # Re-enroll without PUT /v1/ble/config or /v1/ble/events.
+        r_en = await client.post(
+            server.make_url("/v1/enroll"),
+            ssl=pin,
+            json={
+                "code": service.issue(),
+                "controller_id": controller,
+                "device_key_secret": secret_b64,
+                "media_origins": ["https://ha.example"],
+            },
+        )
+        assert r_en.status == 200
+        new_headers = {"Authorization": "Bearer " + (await r_en.json())["token"]}
+
+        st = service.ble.state()
+        assert st["enabled"] is True
+        ad = st["adapters"][0]
+        assert ad["ble_enabled"] is False
+        assert ad["connectable"] is False
+        assert ad["slots_free"] == 0
+
+        r_conn = await client.post(
+            server.make_url("/v1/ble/connections"),
+            headers=new_headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "adapter_id": "bt-adapter1",
+                "address": approved,
+                "address_type": "public",
+            },
+        )
+        assert r_conn.status == 409
+        assert (await r_conn.json())["error_code"] == "ble_disabled"
+        assert len(ble_backend.connect_calls) == 0
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+    # Restart simulation: persisted enabled=True + valid session still starts
+    # awaiting_resync=True until HA confirms via WS or config PUT.
+    db2 = Database(db_path)
+    ble2 = FakeBleBackend()
+    svc2 = Control(Runtime(db2, lambda: 100.0, ble=ble2))
+    srv2 = TestServer(svc2.app())
+    await srv2.start_server(ssl=ctx)
+    cli2 = ClientSession()
+    try:
+        assert svc2.ble is not None
+        assert svc2.ble.awaiting_resync is True
+        await svc2.ble.refresh_adapters()
+        assert ble2.scan_starts == []
+        with pytest.raises(Fault) as err:
+            await svc2.ble.connect(
+                {
+                    "request_id": str(uuid4()),
+                    "adapter_id": "bt-adapter1",
+                    "address": approved,
+                    "address_type": "public",
+                }
+            )
+        assert err.value.code == "ble_disabled"
+        assert len(ble2.connect_calls) == 0
+        # Opening WS confirms intent and resumes connectable state.
+        async with cli2.ws_connect(
+            srv2.make_url("/v1/ble/events"), headers=new_headers, ssl=pin
+        ) as ws:
+            snap = await ws.receive_json()
+            assert snap["type"] == "ble.snapshot"
+            assert svc2.ble.awaiting_resync is False
+            assert svc2.ble.state()["adapters"][0]["connectable"] is True
+            assert svc2.ble.state()["adapters"][0]["slots_free"] == 1
+    finally:
+        await cli2.close()
+        await srv2.close()
+        db2.db.close()
+
+
+async def test_r24_cross_store_request_id_conflict_and_close_race(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    approved = "11:22:33:44:55:66"
+    try:
+        assert (
+            await client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json={
+                    "enabled": True,
+                    "adapters": {
+                        "bt-adapter1": {
+                            "role": "dual",
+                            "scan_mode": "active",
+                            "connect_enabled": True,
+                            "max_slots": 1,
+                            "approved_devices": [
+                                {"address": approved, "address_type": "public"}
+                            ],
+                        }
+                    },
+                },
+            )
+        ).status == 200
+        conn = await (
+            await client.post(
+                server.make_url("/v1/ble/connections"),
+                headers=headers,
+                ssl=pin,
+                json={
+                    "request_id": str(uuid4()),
+                    "adapter_id": "bt-adapter1",
+                    "address": approved,
+                    "address_type": "public",
+                },
+            )
+        ).json()
+        handle, gen = conn["connection_handle"], conn["session_generation"]
+
+        # Trigger outcome_unknown on write.
+        ble_backend.write_timeout = True
+        w_rid = str(uuid4())
+        r_w = await client.post(
+            server.make_url(f"/v1/ble/connections/{handle}/write"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": w_rid,
+                "generation": gen,
+                "characteristic_handle": 18,
+                "value": "61",
+                "response": True,
+            },
+        )
+        assert r_w.status == 409
+        assert (await r_w.json())["error_code"] == "outcome_unknown"
+        q_before = await (
+            await client.get(
+                server.make_url(f"/v1/ble/requests/{w_rid}"),
+                headers=headers,
+                ssl=pin,
+            )
+        ).json()
+        assert q_before["status"] == "unknown"
+        assert q_before["op"] == "write"
+
+        # Reusing the same request_id for a read MUST fail with request_conflict.
+        r_read = await client.post(
+            server.make_url(f"/v1/ble/connections/{handle}/read"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": w_rid,
+                "generation": gen,
+                "characteristic_handle": 18,
+            },
+        )
+        assert r_read.status == 409
+        assert (await r_read.json())["error_code"] == "request_conflict"
+
+        # Original outcome_unknown write MUST remain unshadowed.
+        q_after = await (
+            await client.get(
+                server.make_url(f"/v1/ble/requests/{w_rid}"),
+                headers=headers,
+                ssl=pin,
+            )
+        ).json()
+        assert q_after["status"] == "unknown"
+        assert q_after["op"] == "write"
+
+        # Race: close handle while an in-flight write completes late.
+        ble_backend.write_timeout = False
+        ble_backend.write_gate = asyncio.Event()
+        race_rid = str(uuid4())
+        write_task = asyncio.create_task(
+            service.ble.write(
+                handle,
+                {
+                    "request_id": race_rid,
+                    "generation": gen,
+                    "characteristic_handle": 18,
+                    "value": "62",
+                    "response": True,
+                },
+            )
+        )
+        await asyncio.sleep(0.02)
+        await service.ble._close_handle(handle)
+        ble_backend.write_gate.set()
+        res = await write_task
+        assert res == {"written": True}
+        del ble_backend.write_gate
+
+        q_race = service.ble.get_request(race_rid)
+        assert q_race["status"] == "succeeded"
+        assert q_race["op"] == "write"
+
+        # Reusing the closed handle's request_id for a read MUST fail with request_conflict.
+        with pytest.raises(Fault) as err:
+            service.ble._begin_idempotent(
+                race_rid, {"op": "read", "handle": "other", "gen": gen}
+            )
+        assert err.value.code == "request_conflict"
     finally:
         await client.close()
         await server.close()

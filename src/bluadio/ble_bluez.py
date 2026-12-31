@@ -735,17 +735,21 @@ class BleBlueZ:
     async def is_connected(self, adapter_id: str, address: str) -> bool | None:
         target = address.upper()
         key = (adapter_id, target)
+        in_flight = key in self._connecting
         pending_since = self.pending_connects.get(key)
         try:
             found = await self._lookup_device(adapter_id, target)
         except (Fault, TimeoutError):
             return None
         if found is not None and found[1].get("Connected") is True:
-            if pending_since is not None:
+            if pending_since is not None or in_flight:
                 self.pending_connects.pop(key, None)
                 self.owned_connections.add(key)
                 self.late_connected.add(key)
             return True
+        if in_flight:
+            # Connect call is still awaiting BlueZ; never drop ownership yet.
+            return None
         if pending_since is not None:
             if self.clock() - pending_since < self.connect_settle_s:
                 return None
@@ -840,6 +844,11 @@ class BleBlueZ:
         try:
             await self.call(dev_path, DEVICE, "Connect", limit=_remaining())
             connect_call_returned = True
+            if valid is not None and not valid():
+                # Approval/state changed while Connect was in flight; keep ownership
+                # and pending_connects so late completion stays tracked/quarantined.
+                self.pending_connects.setdefault(key, self.clock())
+                raise Fault("stale_handle", 409)
             self.pending_connects.pop(key, None)
             while True:
                 if valid is not None and not valid():
@@ -907,7 +916,8 @@ class BleBlueZ:
                     await self.call(char_path, GATT_CHAR, "StopNotify", limit=3.0)
         self.gatt_cache.pop(key, None)
         owned = key in self.owned_connections
-        pending = key in self.pending_connects
+        in_flight = key in self._connecting
+        pending = (key in self.pending_connects) or in_flight
         if not owned:
             # Never disconnect an external app's BLE connection.
             return True
@@ -915,9 +925,12 @@ class BleBlueZ:
             found = await self._lookup_device(adapter_id, target)
         except (Fault, TimeoutError):
             # Device state is unknown; keep ownership so the slot remains quarantined.
+            if in_flight:
+                self.pending_connects.setdefault(key, self.clock())
             return False
         if found is None:
             if pending:
+                self.pending_connects.setdefault(key, self.clock())
                 return False
             self.owned_connections.discard(key)
             self.late_connected.discard(key)
@@ -929,6 +942,8 @@ class BleBlueZ:
                 self.owned_connections.discard(key)
                 self.late_connected.discard(key)
                 return True
+            if in_flight:
+                self.pending_connects.setdefault(key, self.clock())
             return False
         if d.get("Connected"):
             try:
@@ -940,8 +955,9 @@ class BleBlueZ:
             self.owned_connections.discard(key)
             return True
         if pending:
-            # Single immediate Connected=False after a Connect timeout does not prove
-            # the in-flight BlueZ Connect failed; keep ownership until settled.
+            # Single immediate Connected=False while Connect is in flight or after a
+            # Connect timeout does not prove BlueZ Connect failed; keep ownership.
+            self.pending_connects.setdefault(key, self.clock())
             return False
         self.late_connected.discard(key)
         self.owned_connections.discard(key)
@@ -1152,7 +1168,12 @@ class BleBlueZ:
         finally:
             self.allowed_agent.pop(dev_path, None)
 
-    async def unpair(self, adapter_id: str, address: str) -> None:
+    async def unpair(
+        self,
+        adapter_id: str,
+        address: str,
+        valid: Callable[[], bool] | None = None,
+    ) -> None:
         target = address.upper()
         adapter_path = self._adapter_path(adapter_id)
         dev_path, d = await self._find_device(adapter_id, target)
@@ -1162,6 +1183,8 @@ class BleBlueZ:
             raise Fault("busy", 409)
         if d.get("Paired") is not True:
             raise Fault("bond_not_owned", 409)
+        if valid is not None and not valid():
+            raise Fault("stale_handle", 409)
         await self.call(adapter_path, ADAPTER, "RemoveDevice", "o", [dev_path])
 
     async def clear_cache(self, adapter_id: str, address: str) -> list[dict]:
