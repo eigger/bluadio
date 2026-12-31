@@ -18,16 +18,25 @@ from aiohttp import web
 
 from .avrcp import MEDIA_INPUT_SOURCES, AvrcpManager
 from .battery import BatteryMonitor
-from .bluez import AVRCP_UUIDS, BATTERY_SERVICE, SINK
+from .bluez import AVRCP_UUIDS, BATTERY_SERVICE, HID_UUIDS, SINK
+from .hid import (
+    DEFAULT_LEARN_TIMEOUT_S,
+    MAX_LEARN_TIMEOUT_S,
+    MIN_LEARN_TIMEOUT_S,
+    HidManager,
+)
+from .hid_evdev import KEY_CONTROL_NAMES
 from .ledger import Fault, integer, key, require, signature, uuid
-from .runtime import Database, DeviceBackend
+from .runtime import Database, DeviceBackend, HidBackend
 
-SUPPORTED_FEATURES = ("audio_output", "battery", "avrcp")
+SUPPORTED_FEATURES = ("audio_output", "battery", "avrcp", "hid_input")
+PAIRING_MODES = ("just_works", "display_pin")
 RECONNECT_POLICIES = ("off", "auto")
 RECONNECT_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
 FLAP_WINDOW_S = 60.0
 FLAP_LIMIT = 3
 DEVICE_WS_QUEUE_SIZE = 256
+HID_RESCAN_INTERVAL_S = 2.0
 STORAGE_RECOVERY = "Check disk space and database permissions, then retry."
 
 
@@ -71,11 +80,32 @@ def _allowlist(value: object, *, default: list[str] | None = None) -> list[str]:
     return result
 
 
+def _gesture_controls(
+    value: object,
+    input_allowlist: list[str],
+    *,
+    default: list[str] | None = None,
+) -> list[str]:
+    if value is None:
+        return list(default) if default is not None else []
+    require(isinstance(value, list) and len(value) <= 64)
+    assert isinstance(value, list)
+    allow = set(input_allowlist)
+    result: list[str] = []
+    for item in value:
+        require(isinstance(item, str) and item in KEY_CONTROL_NAMES)
+        require(item in allow)
+        if item not in result:
+            result.append(item)
+    return result
+
+
 def _capabilities_from_info(
     uuids: list[str],
     *,
     battery_available: bool = False,
     avrcp_volume_available: bool = False,
+    hid_available: bool = False,
 ) -> list[str]:
     caps: list[str] = []
     lower = {str(u).lower() for u in uuids}
@@ -85,6 +115,8 @@ def _capabilities_from_info(
         caps.append("battery")
     if avrcp_volume_available or any(u in lower for u in AVRCP_UUIDS):
         caps.append("avrcp")
+    if hid_available or any(u in lower for u in HID_UUIDS):
+        caps.append("hid_input")
     return sorted(caps)
 
 
@@ -112,6 +144,7 @@ class _DeviceRecord:
     reconnect_policy: str
     input_allowlist: list[str]
     media_input_source: str = "avrcp"
+    gesture_controls: list[str] = field(default_factory=list)
     paired: bool | None = True
     connected: bool = False
     connection_epoch: str | None = None
@@ -158,12 +191,16 @@ class DeviceManager:
         find_candidate: Callable[[dict], tuple[str, dict]] | None = None,
         yield_scan: Callable[[str], Awaitable[None]] | None = None,
         has_external_request: Callable[[str], bool] | None = None,
+        hid: HidBackend | None = None,
+        adapter_address: Callable[[str], str | None] | None = None,
         epoch: str | None = None,
     ) -> None:
         self.bridge_id = bridge_id
         self.store = store
         self.db = store.db
         self.backend = backend
+        self.hid_backend = hid
+        self.adapter_address = adapter_address
         self.clock = clock
         self.has_session = has_session or (lambda: True)
         self.is_maintenance = is_maintenance or (lambda: False)
@@ -181,6 +218,7 @@ class DeviceManager:
 
         self.battery = BatteryMonitor()
         self.avrcp = AvrcpManager()
+        self.hid = HidManager(clock, self._emit_hid_input, self._emit_hid_learned)
         self._avrcp_registered: set[str] = set()
         self._avrcp_dirty: set[str] = set()
         self._avrcp_lock = asyncio.Lock()
@@ -189,6 +227,9 @@ class DeviceManager:
         self._by_key: dict[str, str] = {}
         self._reg_tasks: dict[str, asyncio.Task] = {}
         self._reg_targets: dict[str, tuple[str, str, str]] = {}
+        self._ephemeral_pins: dict[str, dict] = {}
+        self._cancelled_jobs: set[str] = set()
+        self._last_hid_rescan: float = 0.0
         self._op_tasks: dict[str, asyncio.Task] = {}
         self._reconnect_tasks: dict[str, asyncio.Task] = {}
         self._inflight: dict[str, asyncio.Future] = {}
@@ -203,6 +244,9 @@ class DeviceManager:
         self._load()
         # Subscribe before any snapshot read so early live signals are never lost.
         self.backend.set_device_observer(self._on_backend_event)
+        if self.hid_backend is not None:
+            self.hid_backend.set_observer(self._on_hid_event)
+            self._sync_hid_backend()
 
     def _load(self) -> None:
         rows = self.db.execute(
@@ -225,6 +269,7 @@ class DeviceManager:
                 reconnect_policy=body.get("reconnect_policy", "off"),
                 input_allowlist=list(body.get("input_allowlist", [])),
                 media_input_source=body.get("media_input_source", "avrcp"),
+                gesture_controls=list(body.get("gesture_controls", [])),
                 capabilities=list(body.get("capabilities", [])),
                 uuids=list(body.get("uuids", [])),
                 paired=body.get("paired", True),
@@ -240,6 +285,7 @@ class DeviceManager:
             "reconnect_policy": rec.reconnect_policy,
             "input_allowlist": rec.input_allowlist,
             "media_input_source": rec.media_input_source,
+            "gesture_controls": rec.gesture_controls,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
             "paired": rec.paired,
@@ -300,6 +346,7 @@ class DeviceManager:
         return (
             rec.explicit_hold
             or rec.uncertain_disconnect
+            or (rec.connected and "hid_input" in rec.enabled_features)
             or rec.device_id in self._op_tasks
             or rec.device_id in self._reconnect_tasks
         )
@@ -383,12 +430,24 @@ class DeviceManager:
         row = self.db.execute(
             "SELECT result FROM device_requests WHERE job=?", (uuid(jid),)
         ).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        result = json.loads(row[0])
+        if (
+            result.get("status") == "pending"
+            and jid not in self._cancelled_jobs
+            and jid in self._ephemeral_pins
+        ):
+            result["pin"] = dict(self._ephemeral_pins[jid])
+        return result
 
     async def cancel_job(self, jid: str) -> dict | None:
         result = self.job(jid)
         if result is None:
             return None
+        # Immediately revoke ephemeral PIN before awaiting cancellation.
+        self._cancelled_jobs.add(jid)
+        self._ephemeral_pins.pop(jid, None)
         task = self._reg_tasks.get(jid)
         if task and not task.done():
             task.cancel()
@@ -398,10 +457,37 @@ class DeviceManager:
 
     # Public payloads (never expose raw Bluetooth addresses)
 
+    def _hid_status(self, rec: _DeviceRecord) -> dict:
+        if "hid_input" not in rec.enabled_features:
+            return {
+                "state": "disabled",
+                "subtype": None,
+                "permission_state": "ok",
+                "recovery": None,
+                "learning": self.hid.has_active_learn(rec.device_id),
+            }
+        if self.hid_backend is not None:
+            raw = self.hid_backend.status(rec.device_id)
+        else:
+            raw = {
+                "state": "unavailable",
+                "subtype": None,
+                "permission_state": "ok",
+                "recovery": None,
+            }
+        return {
+            "state": raw.get("state", "unavailable"),
+            "subtype": raw.get("subtype"),
+            "permission_state": raw.get("permission_state", "ok"),
+            "recovery": raw.get("recovery"),
+            "learning": self.hid.has_active_learn(rec.device_id),
+        }
+
     def _public(self, rec: _DeviceRecord) -> dict:
         battery = self.battery.get(rec.device_id)
         attr_status, attr_reason = self.avrcp.get_attribution(rec.device_id)
         avrcp_vol = self.avrcp.get_volume(rec.device_id)
+        hid_state = self._hid_status(rec)
         profiles = {
             "audio_output": (
                 "connected"
@@ -424,6 +510,17 @@ class DeviceManager:
                 if "avrcp" in rec.capabilities
                 else "unsupported"
             ),
+            "hid_input": (
+                "permission_denied"
+                if hid_state["permission_state"] == "permission_denied"
+                else "connected"
+                if rec.connected
+                and hid_state["state"] == "connected"
+                and "hid_input" in rec.enabled_features
+                else "disconnected"
+                if "hid_input" in rec.capabilities
+                else "unsupported"
+            ),
         }
         return {
             "device_id": rec.device_id,
@@ -444,10 +541,12 @@ class DeviceManager:
             "reconnect_policy": rec.reconnect_policy,
             "reconnect_state": rec.reconnect_state,
             "input_allowlist": list(rec.input_allowlist),
+            "gesture_controls": list(rec.gesture_controls),
             "media_input_source": rec.media_input_source,
             "input_attribution": attr_status,
             "input_attribution_reason": attr_reason,
             "avrcp_volume": avrcp_vol,
+            "hid": hid_state,
             "battery": battery,
         }
 
@@ -474,8 +573,13 @@ class DeviceManager:
         require(reconnect_policy in RECONNECT_POLICIES)
         display_name = _alias(body.get("display_name"))
         input_allowlist = _allowlist(body.get("input_allowlist"), default=[])
+        gesture_controls = _gesture_controls(
+            body.get("gesture_controls"), input_allowlist, default=[]
+        )
         media_input_source = body.get("media_input_source", "avrcp")
         require(media_input_source in MEDIA_INPUT_SOURCES)
+        pairing_mode = body.get("pairing_mode", "just_works")
+        require(pairing_mode in PAIRING_MODES)
         req_sid = body.get("speaker_id")
         if req_sid is not None:
             req_sid = uuid(req_sid)
@@ -570,7 +674,9 @@ class DeviceManager:
                 enabled_features=enabled_features,
                 reconnect_policy=reconnect_policy,
                 input_allowlist=input_allowlist,
+                gesture_controls=gesture_controls,
                 media_input_source=media_input_source,
+                pairing_mode=pairing_mode,
             )
         )
         self._reg_tasks[jid] = task
@@ -590,7 +696,9 @@ class DeviceManager:
         enabled_features: list[str],
         reconnect_policy: str,
         input_allowlist: list[str],
+        gesture_controls: list[str] | None = None,
         media_input_source: str = "avrcp",
+        pairing_mode: str = "just_works",
     ) -> None:
         made = False
         saved = False
@@ -598,13 +706,19 @@ class DeviceManager:
 
         def valid() -> bool:
             return (
-                self.has_session()
+                jid not in self._cancelled_jobs
+                and self.has_session()
                 and not self.is_maintenance()
                 and self.is_adapter_available(adapter_id)
                 and self.adapter_role(adapter_id) != "disabled"
                 and not self.is_adapter_busy(adapter_id)
                 and adapter_id not in self._quarantined_adapters
             )
+
+        def on_pin(code: str, entered: int | None) -> None:
+            if valid():
+                # In-memory only while pairing job is pending; never persisted or logged.
+                self._ephemeral_pins[jid] = {"code": code, "entered": entered}
 
         try:
             async with asyncio.timeout(55):
@@ -620,11 +734,13 @@ class DeviceManager:
                             self.external_bond_users(adapter_id, address) == set()
                             and self.external_link_users(adapter_id, address) == set()
                         ),
+                        on_pin=on_pin if pairing_mode == "display_pin" else None,
                     )
                 except TimeoutError:
                     uncertain_pair = True
                     self._quarantined_adapters.add(adapter_id)
                     raise
+                self._ephemeral_pins.pop(jid, None)
                 require(valid(), "cancelled", 409)
                 info = await self.backend.inspect_device(adapter_id, address)
                 require(valid(), "cancelled", 409)
@@ -656,6 +772,7 @@ class DeviceManager:
                     enabled_features=enabled_features,
                     reconnect_policy=reconnect_policy,
                     input_allowlist=input_allowlist,
+                    gesture_controls=list(gesture_controls or []),
                     media_input_source=media_input_source,
                     paired=True,
                     connected=connected,
@@ -674,6 +791,7 @@ class DeviceManager:
                 if connected and conn_epoch is not None:
                     self.battery.on_connected(did, conn_epoch)
                     self.avrcp.on_connected(did, conn_epoch)
+                    self.hid.on_connected(did, conn_epoch)
                     bat_update = None
                     if info is not None:
                         bat_update = self.battery.observe(
@@ -702,6 +820,8 @@ class DeviceManager:
                         self._emit(did, "avrcp.volume_changed", vol_ev)
                 if "avrcp" in enabled_features:
                     self._schedule_avrcp_sync(adapter_id)
+                if "hid_input" in enabled_features:
+                    self._sync_hid_backend()
         except (Exception, asyncio.CancelledError) as exc:
             if not saved:
                 is_cancel = isinstance(exc, asyncio.CancelledError)
@@ -739,6 +859,8 @@ class DeviceManager:
                                 ),
                             )
         finally:
+            self._ephemeral_pins.pop(jid, None)
+            self._cancelled_jobs.discard(jid)
             self._reg_tasks.pop(jid, None)
             self._reg_targets.pop(jid, None)
 
@@ -848,6 +970,8 @@ class DeviceManager:
             self._by_key.pop(rec.device_key, None)
             self.battery.forget(did)
             self.avrcp.forget(did)
+            self.hid.forget(did)
+            self._sync_hid_backend()
             self._schedule_avrcp_sync(adapter_id)
             if was_connected:
                 self._emit(
@@ -1000,6 +1124,8 @@ class DeviceManager:
                 rec.connection_epoch = str(uuid4())
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
                 self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
+                self.hid.on_connected(rec.device_id, rec.connection_epoch)
+                self._sync_hid_backend()
                 vol_snap = self.backend.avrcp_volume_snapshot(
                     rec.adapter_id, rec.address
                 )
@@ -1258,6 +1384,17 @@ class DeviceManager:
         else:
             existing_rec = self._records.get(did)
             input_allowlist = list(existing_rec.input_allowlist) if existing_rec else []
+        if "gesture_controls" in body:
+            gesture_controls = _gesture_controls(
+                body["gesture_controls"], input_allowlist
+            )
+        else:
+            existing_rec = self._records.get(did)
+            gesture_controls = (
+                [c for c in existing_rec.gesture_controls if c in input_allowlist]
+                if existing_rec
+                else []
+            )
         if "media_input_source" in body:
             media_input_source = body["media_input_source"]
             require(media_input_source in MEDIA_INPUT_SOURCES)
@@ -1282,6 +1419,7 @@ class DeviceManager:
                 enabled_features == rec.enabled_features
                 and reconnect_policy == rec.reconnect_policy
                 and input_allowlist == rec.input_allowlist
+                and gesture_controls == rec.gesture_controls
                 and media_input_source == rec.media_input_source
             ):
                 try:
@@ -1302,6 +1440,7 @@ class DeviceManager:
             "enabled_features": enabled_features,
             "reconnect_policy": reconnect_policy,
             "input_allowlist": input_allowlist,
+            "gesture_controls": gesture_controls,
             "media_input_source": media_input_source,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
@@ -1321,12 +1460,24 @@ class DeviceManager:
         avrcp_changed = ("avrcp" in rec.enabled_features) != (
             "avrcp" in enabled_features
         )
+        hid_changed = ("hid_input" in rec.enabled_features) != (
+            "hid_input" in enabled_features
+        )
         source_changed = rec.media_input_source != media_input_source
         rec.config_revision = rev
         rec.enabled_features = enabled_features
         rec.reconnect_policy = reconnect_policy
         rec.input_allowlist = input_allowlist
+        rec.gesture_controls = gesture_controls
         rec.media_input_source = media_input_source
+        self.hid.on_config_changed(
+            rec.device_id,
+            enabled=("hid_input" in enabled_features),
+            input_allowlist=input_allowlist,
+            gesture_controls=gesture_controls,
+        )
+        if hid_changed:
+            self._sync_hid_backend()
         if source_changed and media_input_source != "avrcp":
             self.avrcp.set_attribution(
                 rec.device_id,
@@ -1377,9 +1528,20 @@ class DeviceManager:
             rec.next_attempt_at = now + delay
 
     def tick(self) -> None:
+        self.hid.tick()
         if not self.has_session():
             return
         now = self.clock()
+        if (
+            self.hid_backend is not None
+            and now - self._last_hid_rescan >= HID_RESCAN_INTERVAL_S
+            and any(
+                rec.connected and "hid_input" in rec.enabled_features
+                for rec in self._records.values()
+            )
+        ):
+            self._last_hid_rescan = now
+            self.hid_backend.rescan()
         for rec in list(self._records.values()):
             if (
                 rec.reconnect_policy != "auto"
@@ -1447,6 +1609,8 @@ class DeviceManager:
                 rec.connection_epoch = str(uuid4())
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
                 self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
+                self.hid.on_connected(rec.device_id, rec.connection_epoch)
+                self._sync_hid_backend()
                 self._emit(rec.device_id, "device.connected", self._public(rec))
             rec.reconnect_failures = 0
             rec.reconnect_state = "idle"
@@ -1528,6 +1692,8 @@ class DeviceManager:
         rec.explicit_hold = False
         bat_update = self.battery.on_disconnected(rec.device_id)
         vol_update = self.avrcp.on_disconnected(rec.device_id)
+        self.hid.on_disconnected(rec.device_id, reason=reason)
+        self._sync_hid_backend()
         if was_connected:
             self._emit(
                 rec.device_id,
@@ -1680,12 +1846,17 @@ class DeviceManager:
                 rec.uuids = list(payload["uuids"])
             if payload.get("name"):
                 rec.device_name = str(payload["name"])
+            hid_avail = bool(
+                self.hid_backend
+                and self.hid_backend.status(rec.device_id).get("state") == "connected"
+            )
             rec.capabilities = _capabilities_from_info(
                 rec.uuids,
                 battery_available=self.battery.get(rec.device_id)["available"],
                 avrcp_volume_available=self.avrcp.get_volume(rec.device_id)[
                     "available"
                 ],
+                hid_available=hid_avail,
             )
             new_connected = bool(payload.get("connected", rec.connected))
             if new_connected and not rec.connected:
@@ -1697,6 +1868,8 @@ class DeviceManager:
                 rec.next_attempt_at = 0.0
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
                 self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
+                self.hid.on_connected(rec.device_id, rec.connection_epoch)
+                self._sync_hid_backend()
                 vol_snap = self.backend.avrcp_volume_snapshot(
                     rec.adapter_id, rec.address
                 )
@@ -1727,6 +1900,147 @@ class DeviceManager:
                 self._emit(
                     rec.device_id, "device.capabilities_changed", self._public(rec)
                 )
+
+    # HID integration & single-input button learning
+
+    def _sync_hid_backend(self) -> None:
+        if self.hid_backend is None:
+            return
+        if not self.has_session():
+            self.hid_backend.sync_approved([])
+            return
+        approved: list[dict] = []
+        for rec in self._records.values():
+            enabled = rec.connected and "hid_input" in rec.enabled_features
+            adp_addr = (
+                self.adapter_address(rec.adapter_id)
+                if self.adapter_address is not None
+                else None
+            )
+            if enabled and adp_addr:
+                approved.append(
+                    {
+                        "device_id": rec.device_id,
+                        "adapter_id": rec.adapter_id,
+                        "adapter_address": adp_addr,
+                        "address": rec.address,
+                        "enabled": True,
+                    }
+                )
+        self.hid_backend.sync_approved(approved)
+
+    def _emit_hid_input(self, device_id: str, data: dict) -> None:
+        self._emit(device_id, "hid.input", data)
+
+    def _emit_hid_learned(self, stream_id: str, device_id: str, data: dict) -> None:
+        self._emit_to_stream(stream_id, device_id, "hid.learned", data)
+
+    def _on_hid_event(self, payload: dict) -> None:
+        kind = payload.get("type")
+        did = payload.get("device_id")
+        if not isinstance(did, str):
+            return
+        rec = self._records.get(did)
+        if rec is None:
+            return
+        if kind == "hid_status":
+            if (
+                payload.get("state") == "connected"
+                and "hid_input" not in rec.capabilities
+            ):
+                rec.capabilities = sorted({*rec.capabilities, "hid_input"})
+            self._emit(rec.device_id, "device.capabilities_changed", self._public(rec))
+            return
+        if kind == "hid_raw":
+            self.observe_hid_raw(
+                did,
+                connection_epoch=rec.connection_epoch,
+                event_type=int(payload.get("event_type", 0)),
+                code=int(payload.get("code", 0)),
+                value=int(payload.get("value", 0)),
+                abs_range=payload.get("abs_range"),
+            )
+
+    def observe_hid_raw(
+        self,
+        device_id: str,
+        *,
+        connection_epoch: str | None,
+        event_type: int,
+        code: int,
+        value: int,
+        abs_range: tuple[int, int] | None = None,
+    ) -> None:
+        rec = self._records.get(device_id)
+        if rec is None:
+            return
+        self.hid.handle_raw(
+            device_id,
+            connection_epoch=connection_epoch,
+            event_type=event_type,
+            code=code,
+            value=value,
+            abs_range=abs_range,
+            enabled=("hid_input" in rec.enabled_features and rec.connected),
+            input_allowlist=rec.input_allowlist,
+            gesture_controls=rec.gesture_controls,
+            media_input_source=rec.media_input_source,
+            avrcp_enabled=("avrcp" in rec.enabled_features),
+        )
+
+    def learn(self, device_id: str, body: dict) -> dict:
+        did = uuid(device_id)
+        rec = self._records.get(did)
+        if rec is None:
+            raise Fault("not_found", 404)
+        action = body.get("action", "start")
+        require(action in ("start", "cancel"))
+        if action == "cancel":
+            return self.cancel_learn(did)
+        require(self.has_session(), "unauthorized", 401)
+        require(rec.connected, "disconnected", 409)
+        if "hid_input" not in rec.enabled_features:
+            raise Fault(
+                "unsupported_feature",
+                409,
+                recovery="Enable hid_input on this device before starting button learning.",
+            )
+        timeout_raw = body.get("timeout_s", DEFAULT_LEARN_TIMEOUT_S)
+        require(
+            isinstance(timeout_raw, (int, float)) and not isinstance(timeout_raw, bool)
+        )
+        timeout_s = float(timeout_raw)
+        require(MIN_LEARN_TIMEOUT_S <= timeout_s <= MAX_LEARN_TIMEOUT_S)
+        stream_id = body.get("stream_id")
+        if stream_id is not None:
+            require(isinstance(stream_id, str) and bool(stream_id))
+            if not any(c.stream_id == stream_id for c in self._clients.values()):
+                raise Fault(
+                    "stream_not_found",
+                    409,
+                    recovery="Open GET /v1/devices/events and pass the active stream_id.",
+                )
+        elif len(self._clients) == 1:
+            stream_id = next(iter(self._clients.values())).stream_id
+        else:
+            raise Fault(
+                "requester_required",
+                409,
+                recovery="Provide stream_id from GET /v1/devices/events so learned input is delivered only to the requester.",
+            )
+        return self.hid.start_learn(
+            did, requester_stream_id=stream_id, timeout_s=timeout_s
+        )
+
+    def cancel_learn(self, device_id: str) -> dict:
+        did = uuid(device_id)
+        rec = self._records.get(did)
+        if rec is None:
+            raise Fault("not_found", 404)
+        cancelled = self.hid.cancel_learn(did, reason="cancelled")
+        if cancelled is None:
+            return {"device_id": did, "learn_id": None, "status": "idle"}
+        return cancelled
 
     def observe_avrcp_command(
         self,
@@ -1869,6 +2183,8 @@ class DeviceManager:
                 rec.next_attempt_at = 0.0
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
                 self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
+                self.hid.on_connected(rec.device_id, rec.connection_epoch)
+                self._sync_hid_backend()
                 vol_snap = self.backend.avrcp_volume_snapshot(
                     rec.adapter_id, rec.address
                 )
@@ -1915,12 +2231,17 @@ class DeviceManager:
                     signal_seq=int(vol_snap.get("signal_seq", 0)),
                     from_snapshot=True,
                 )
+            hid_avail = bool(
+                self.hid_backend
+                and self.hid_backend.status(rec.device_id).get("state") == "connected"
+            )
             rec.capabilities = _capabilities_from_info(
                 rec.uuids,
                 battery_available=self.battery.get(rec.device_id)["available"],
                 avrcp_volume_available=self.avrcp.get_volume(rec.device_id)[
                     "available"
                 ],
+                hid_available=hid_avail,
             )
             if bat_update is not None and "battery" in rec.enabled_features:
                 self._emit(rec.device_id, "battery.changed", bat_update)
@@ -1935,10 +2256,12 @@ class DeviceManager:
     # WebSocket event stream
 
     def _emit(self, device_id: str | None, event_type: str, data: dict) -> None:
+        dropped = False
         for ws, client in list(self._clients.items()):
             if len(client.queue) >= DEVICE_WS_QUEUE_SIZE:
                 self._clients.pop(ws, None)
                 asyncio.create_task(ws.close(code=1013))
+                dropped = True
                 continue
             client.sequence += 1
             client.queue.append(
@@ -1951,6 +2274,32 @@ class DeviceManager:
                 }
             )
             client.wakeup.set()
+        if dropped:
+            self.hid.clear_all_pressed()
+
+    def _emit_to_stream(
+        self, stream_id: str, device_id: str | None, event_type: str, data: dict
+    ) -> None:
+        for ws, client in list(self._clients.items()):
+            if client.stream_id != stream_id:
+                continue
+            if len(client.queue) >= DEVICE_WS_QUEUE_SIZE:
+                self._clients.pop(ws, None)
+                asyncio.create_task(ws.close(code=1013))
+                self.hid.clear_all_pressed()
+                return
+            client.sequence += 1
+            client.queue.append(
+                {
+                    "stream_id": client.stream_id,
+                    "sequence": client.sequence,
+                    "device_id": device_id,
+                    "type": event_type,
+                    "data": data,
+                }
+            )
+            client.wakeup.set()
+            return
 
     async def _send_loop(
         self, ws: web.WebSocketResponse, client: _DeviceClient
@@ -1993,6 +2342,7 @@ class DeviceManager:
                 await ws.close(code=1008)
         finally:
             self._clients.pop(ws, None)
+            self.hid.on_stream_closed(client.stream_id)
             if client.sender is not None:
                 client.sender.cancel()
                 await asyncio.gather(client.sender, return_exceptions=True)
@@ -2001,6 +2351,9 @@ class DeviceManager:
     # Session lifecycle
 
     async def on_session_change(self, *, authorized: bool) -> None:
+        self._ephemeral_pins.clear()
+        self._cancelled_jobs.update(self._reg_tasks.keys())
+        self.hid.stop()
         clients = tuple(self._clients)
         self._clients.clear()
         await asyncio.gather(
@@ -2010,6 +2363,8 @@ class DeviceManager:
         if not authorized:
             for rec in self._records.values():
                 rec.explicit_hold = False
+            if self.hid_backend is not None:
+                self.hid_backend.sync_approved([])
             for aid in list(self._avrcp_registered | self._avrcp_dirty):
                 self._avrcp_registered.discard(aid)
                 with suppress(Exception):
@@ -2021,7 +2376,11 @@ class DeviceManager:
 
     async def stop(self) -> None:
         self.backend.set_device_observer(None)
+        if self.hid_backend is not None:
+            self.hid_backend.set_observer(None)
         await self.on_session_change(authorized=False)
+        if self.hid_backend is not None:
+            self.hid_backend.close()
 
     async def _cancel_background(self) -> None:
         tasks = [

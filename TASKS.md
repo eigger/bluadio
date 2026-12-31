@@ -557,6 +557,21 @@ M1–M5 검증 기록
   - `pytest -p no:cacheprovider -q`: **492 passed in 30.13s** (0 failed)
 - 미검증 범위(비차단 메모 포함): 실제 BlueZ에서의 `session_player_conflict` 판별과 실제 `Media1` 지원 여부에 따른 `capabilities` 게이팅, `hass-bluadio` `H-D3`·`H-D4` 연동 및 `v1.json` 동기화, 실기기 AVRCP·절전·절대 볼륨 동작.
 
+### S-D5 · S-D6 진행 기록 (PR 3, 독립 리뷰 `APPROVE` · 실기기/H-D5·H-D6 미완료)
+
+- 브랜치 `feat/bluetooth-hid-d5-d6` (기준 `main` `9190224`). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 2건, P2 7건, P3 4건) → 2차 `REQUEST_CHANGES`(P2 1건) → 3차 최종 확인 **`APPROVE`** 판정.
+- 변경 범위: Linux evdev sysfs 검증·노드 재사용 차단·비독점 리더([hid_evdev.py](src/bluadio/hid_evdev.py)), 허용 제어/축 필터·단조 시계 제스처(`short_press`/`long_press`/`double_press`)·단일 입력 학습([hid.py](src/bluadio/hid.py)), `HidBackend` 프로토콜 및 `on_pin`([runtime.py](src/bluadio/runtime.py)), 범위 한정 `DisplayOnly` PIN Agent 및 어댑터 주소 캐시([bluez.py](src/bluadio/bluez.py)), `hid_input` 후보 감지·공유 링크 보호·요청자 한정 `hid.learned`·임시 메모리 PIN·학습 API([scans.py](src/bluadio/scans.py), [devices.py](src/bluadio/devices.py), [api.py](src/bluadio/api.py), [cli.py](src/bluadio/cli.py)), `tests/fixtures/v1.json` 동기화, `tests/test_hid_evdev.py` 및 `tests/test_hid.py` 추가, `tests/test_devices.py` 미지원 기능 검증 갱신. DB 스키마는 `user_version=7` 유지(`gesture_controls`는 `devices.body` JSON에 저장).
+- 독립 리뷰 주요 수정:
+  - **P1 #1**: `_pair_with_pin_agent()`의 `RegisterAgent`(5초)·`CancelPairing`(1초)·취소 후 대기(1초) 타임아웃 제한, `self.owner` 대조, `call_pair()` 내부 중복 `wait_for` 제거 및 `self.device()` 상태 확인 후에만 `TimeoutError`(어댑터 격리)로 승격, `finally`에서 `pair_task` 취소.
+  - **P1 #2**: `_cancelled_jobs`로 취소 직후 `_ephemeral_pins` 즉시 폐기 및 지연 `DisplayPasskey`/`DisplayPinCode` 재기록 차단, `"pin"` 응답에 `Cache-Control: no-store` 헤더 부여.
+  - **P2/P3**: `AlreadyExists` 반환 시 기존 bond 소유권 미주장(`False`), `_schedule_wake()` 자기 취소 방지 및 `cancel_learn()` 재스케줄, 제스처 중복 `value=1` 무시 및 학습 직후 `value=0` 릴리스 억제, `device_changed`의 `hid_input` 유지, `DisplayPasskey`/`DisplayPinCode` 엄격 검증, `read_now()` 읽기 전 sysfs 재검증 및 `rescan()` 리더 재부착·2.0초 주기 제한, 다중 노드 보조 `permission_denied` 노출 및 headless `setfacl` 안내, `on_session_change()` 정리 순서, `v1.json` `profiles.hid_input` 및 `DELETE /v1/devices/{device_id}/learn` 동기화.
+- 최종 검증 결과 (`bluadio-check-tmp:latest`, Python 3.14.11, non-root `nobody`, `bluadio` shim):
+  - `ruff format --check .`: **80 files already formatted**
+  - `ruff check .`: **All checks passed**
+  - `mypy --platform linux src`: **Success: no issues found in 28 source files**
+  - `pytest -p no:cacheprovider -q`: **506 passed in 33.47s** (0 failed)
+- 미검증 범위: 실제 Linux 커널/BlueZ 환경의 Classic HID·BLE HOGP evdev 노드, headless `setfacl` 실기기 설정·회수 절차, 32비트 `armhf` `time_t` 레이아웃, `hass-bluadio` `H-D5`·`H-D6` 연동 및 `v1.json` 동기화.
+
 ### D1–D9 추가 회귀 시험
 
 - [ ] D1–D2 — 재생 중 다른 장치의 재연결 예약, 사용자의 연결 해제, 반복 단절과 BlueZ 조회 실패를 각각 재현한다. 이전 연결의 배터리 보고가 늦게 도착해도 새 연결의 0%를 보존한다.

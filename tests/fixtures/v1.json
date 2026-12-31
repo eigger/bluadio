@@ -1186,7 +1186,8 @@
     "capabilities": [
       "bluetooth_devices",
       "battery",
-      "avrcp"
+      "avrcp",
+      "hid_input"
     ],
     "http": {
       "POST /v1/scans (devices)": {
@@ -1219,7 +1220,8 @@
               "profiles": {
                 "audio_output": "connected",
                 "battery": "available",
-                "avrcp": "connected"
+                "avrcp": "connected",
+                "hid_input": "unsupported"
               },
               "capabilities": [
                 "audio_output",
@@ -1233,6 +1235,7 @@
               "reconnect_policy": "off",
               "reconnect_state": "idle",
               "input_allowlist": [],
+              "gesture_controls": [],
               "media_input_source": "avrcp",
               "input_attribution": "unknown",
               "input_attribution_reason": "awaiting_verification",
@@ -1244,6 +1247,13 @@
                 "write_enabled": false,
                 "volume_axis": "mpv",
                 "connection_epoch": "00000000-0000-4000-8000-000000000021"
+              },
+              "hid": {
+                "state": "disabled",
+                "subtype": null,
+                "permission_state": "ok",
+                "recovery": null,
+                "learning": false
               },
               "battery": {
                 "percentage": 80,
@@ -1273,7 +1283,8 @@
           "profiles": {
             "audio_output": "connected",
             "battery": "available",
-            "avrcp": "connected"
+            "avrcp": "connected",
+            "hid_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1287,6 +1298,7 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "gesture_controls": [],
           "media_input_source": "avrcp",
           "input_attribution": "unknown",
           "input_attribution_reason": "awaiting_verification",
@@ -1298,6 +1310,13 @@
             "write_enabled": false,
             "volume_axis": "mpv",
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
+          "hid": {
+            "state": "disabled",
+            "subtype": null,
+            "permission_state": "ok",
+            "recovery": null,
+            "learning": false
           },
           "battery": {
             "percentage": 80,
@@ -1356,7 +1375,8 @@
           "profiles": {
             "audio_output": "connected",
             "battery": "available",
-            "avrcp": "connected"
+            "avrcp": "connected",
+            "hid_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1370,6 +1390,7 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "gesture_controls": [],
           "media_input_source": "avrcp",
           "input_attribution": "unknown",
           "input_attribution_reason": "awaiting_verification",
@@ -1381,6 +1402,13 @@
             "write_enabled": false,
             "volume_axis": "mpv",
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
+          "hid": {
+            "state": "disabled",
+            "subtype": null,
+            "permission_state": "ok",
+            "recovery": null,
+            "learning": false
           },
           "battery": {
             "percentage": 80,
@@ -1410,7 +1438,8 @@
           "profiles": {
             "audio_output": "disconnected",
             "battery": "unavailable",
-            "avrcp": "disconnected"
+            "avrcp": "disconnected",
+            "hid_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1424,6 +1453,7 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "gesture_controls": [],
           "media_input_source": "avrcp",
           "input_attribution": "unknown",
           "input_attribution_reason": "disconnected",
@@ -1435,6 +1465,13 @@
             "write_enabled": false,
             "volume_axis": "mpv",
             "connection_epoch": null
+          },
+          "hid": {
+            "state": "disabled",
+            "subtype": null,
+            "permission_state": "ok",
+            "recovery": null,
+            "learning": false
           },
           "battery": {
             "percentage": null,
@@ -1470,7 +1507,8 @@
           "profiles": {
             "audio_output": "connected",
             "battery": "available",
-            "avrcp": "connected"
+            "avrcp": "connected",
+            "hid_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1484,6 +1522,7 @@
           "reconnect_policy": "auto",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "gesture_controls": [],
           "media_input_source": "avrcp",
           "input_attribution": "unknown",
           "input_attribution_reason": "awaiting_verification",
@@ -1495,6 +1534,13 @@
             "write_enabled": false,
             "volume_axis": "mpv",
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
+          "hid": {
+            "state": "disabled",
+            "subtype": null,
+            "permission_state": "ok",
+            "recovery": null,
+            "learning": false
           },
           "battery": {
             "percentage": 80,
@@ -1516,6 +1562,29 @@
           "adapter_id": "adapter-demo",
           "device_id": "00000000-0000-4000-8000-000000000020",
           "speaker_id": "00000000-0000-4000-8000-000000000003"
+        }
+      },
+      "POST /v1/devices/{device_id}/learn": {
+        "body": {
+          "action": "start",
+          "stream_id": "00000000-0000-4000-8000-000000000030",
+          "timeout_s": 15
+        },
+        "status": 200,
+        "response": {
+          "learn_id": "00000000-0000-4000-8000-000000000040",
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "status": "waiting",
+          "timeout_s": 15.0
+        }
+      },
+      "DELETE /v1/devices/{device_id}/learn": {
+        "body": null,
+        "status": 200,
+        "response": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "learn_id": "00000000-0000-4000-8000-000000000040",
+          "status": "cancelled"
         }
       },
       "GET /v1/devices/events": {
@@ -1554,7 +1623,8 @@
           "profiles": {
             "audio_output": "connected",
             "battery": "available",
-            "avrcp": "connected"
+            "avrcp": "connected",
+            "hid_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1568,6 +1638,7 @@
           "reconnect_policy": "off",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "gesture_controls": [],
           "media_input_source": "avrcp",
           "input_attribution": "unknown",
           "input_attribution_reason": "awaiting_verification",
@@ -1579,6 +1650,13 @@
             "write_enabled": false,
             "volume_axis": "mpv",
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
+          "hid": {
+            "state": "disabled",
+            "subtype": null,
+            "permission_state": "ok",
+            "recovery": null,
+            "learning": false
           },
           "battery": {
             "percentage": 80,
@@ -1632,7 +1710,8 @@
           "profiles": {
             "audio_output": "connected",
             "battery": "available",
-            "avrcp": "connected"
+            "avrcp": "connected",
+            "hid_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1646,6 +1725,7 @@
           "reconnect_policy": "auto",
           "reconnect_state": "idle",
           "input_allowlist": [],
+          "gesture_controls": [],
           "media_input_source": "avrcp",
           "input_attribution": "unknown",
           "input_attribution_reason": "awaiting_verification",
@@ -1657,6 +1737,13 @@
             "write_enabled": false,
             "volume_axis": "mpv",
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
+          "hid": {
+            "state": "disabled",
+            "subtype": null,
+            "permission_state": "ok",
+            "recovery": null,
+            "learning": false
           },
           "battery": {
             "percentage": 80,
@@ -1704,6 +1791,33 @@
           "source": "bluez_media_transport1",
           "echo": false
         }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 9,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "hid.input",
+        "data": {
+          "control": "key_playpause",
+          "action": "short_press",
+          "value": null,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "source": "hid"
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 10,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "hid.learned",
+        "data": {
+          "learn_id": "00000000-0000-4000-8000-000000000040",
+          "status": "captured",
+          "reason": null,
+          "control": "key_f1",
+          "action": "press",
+          "connection_epoch": "00000000-0000-4000-8000-000000000021"
+        }
       }
     ],
     "errors": [
@@ -1736,7 +1850,7 @@
         "response": {
           "error_code": "unsupported_feature",
           "retryable": false,
-          "recovery": "Supported features in this build: audio_output, battery, avrcp."
+          "recovery": "Supported features in this build: audio_output, battery, avrcp, hid_input."
         }
       },
       {
@@ -1774,6 +1888,22 @@
           "error_code": "volume_axis_locked",
           "retryable": false,
           "recovery": "Absolute volume write is disabled until verified on hardware and effective volume preservation is confirmed."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "permission_denied",
+          "retryable": false,
+          "recovery": "Grant per-device read access without adding the user to the global input group: sudo setfacl -m u:$USER:r \"/dev/input/eventN\" (recommended for headless systemd user services; for active local logind seats you can also use a udev rule with SUBSYSTEM==\"input\", KERNEL==\"event*\", ATTRS{uniq}==\"<device>\", TAG+=\"uaccess\" and run sudo udevadm control --reload-rules && sudo udevadm trigger). To revoke: sudo setfacl -x u:$USER \"/dev/input/eventN\" (or remove the udev rule and re-trigger)."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "requester_required",
+          "retryable": false,
+          "recovery": "Provide stream_id from GET /v1/devices/events so learned input is delivered only to the requester."
         }
       },
       {

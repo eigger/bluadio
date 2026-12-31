@@ -141,6 +141,7 @@ class DeviceBackend(Protocol):
         valid: Callable[[], bool],
         *,
         can_remove: Callable[[], bool] | None = None,
+        on_pin: Callable[[str, int | None], None] | None = None,
     ) -> bool: ...
     async def connect_device(
         self, adapter_id: str, address: str, valid: Callable[[], bool]
@@ -166,6 +167,14 @@ class DeviceBackend(Protocol):
     def avrcp_volume_snapshot(self, adapter_id: str, address: str) -> dict | None: ...
 
 
+class HidBackend(Protocol):
+    def set_observer(self, callback: Callable[[dict], None] | None) -> None: ...
+    def sync_approved(self, devices: list[dict]) -> None: ...
+    def status(self, device_id: str) -> dict: ...
+    def rescan(self) -> None: ...
+    def close(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class Runtime:
     store: Store
@@ -179,6 +188,7 @@ class Runtime:
     quiet: Callable[[str, str], bool] | None = None
     ble: BleBackend | None = None
     devices: DeviceBackend | None = None
+    hid: HidBackend | None = None
 
 
 class Database:

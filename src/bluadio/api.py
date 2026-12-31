@@ -114,6 +114,12 @@ class Control:
                 has_external_request=lambda rid: bool(
                     self.proxy and self.proxy.book.request(rid)
                 ),
+                hid=runtime.hid,
+                adapter_address=(
+                    runtime.devices.adapter_address
+                    if isinstance(runtime.devices, BlueZ)
+                    else None
+                ),
                 epoch=self.epoch,
             )
         if self.proxy:
@@ -348,7 +354,7 @@ class Control:
         if self.ble:
             capabilities.append("ble_proxy")
         if self.devices:
-            capabilities.extend(["bluetooth_devices", "battery", "avrcp"])
+            capabilities.extend(["bluetooth_devices", "battery", "avrcp", "hid_input"])
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
@@ -607,6 +613,10 @@ class Control:
                 return web.json_response(res)
             if r.path.endswith("/config"):
                 return web.json_response(self.devices.update_config(ident, b))
+            if r.path.endswith("/learn"):
+                if method == "DELETE":
+                    return web.json_response(self.devices.cancel_learn(ident))
+                return web.json_response(self.devices.learn(ident, b))
             if method == "GET":
                 return web.json_response(self.devices.get_device(ident))
             if method == "DELETE":
@@ -810,7 +820,14 @@ class Control:
                                 dev_job = await self.devices.cancel_job(ident)
                                 if not self.authorized(r) or not self.session:
                                     return error(401, "unauthorized")
-                            return web.json_response(dev_job)
+                            return web.json_response(
+                                dev_job,
+                                headers=(
+                                    {"Cache-Control": "no-store"}
+                                    if dev_job is not None and "pin" in dev_job
+                                    else None
+                                ),
+                            )
                     raise
                 if method == "DELETE" and result["status"] == "pending":
                     lid = result["lease_id"]
@@ -881,6 +898,8 @@ class Control:
         app.router.add_post("/v1/devices/{id}/connect", self.devices_http)
         app.router.add_post("/v1/devices/{id}/disconnect", self.devices_http)
         app.router.add_put("/v1/devices/{id}/config", self.devices_http)
+        app.router.add_post("/v1/devices/{id}/learn", self.devices_http)
+        app.router.add_delete("/v1/devices/{id}/learn", self.devices_http)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
         return app
