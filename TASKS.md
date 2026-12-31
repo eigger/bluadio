@@ -535,7 +535,10 @@ M1–M5 검증 기록
   - `ruff format --check .`: **73 files already formatted**
   - `ruff check .`: **All checks passed**
   - `mypy --platform linux src`: **Success: no issues found in 25 source files**
-  - `pytest -p no:cacheprovider -q`: **488 passed in 29.40s** (0 failed; `test_devices.py`·`test_devices_bluez.py` 16개 + `update.fit()` v7→v6 다운그레이드 포함)
+  - `pytest -p no:cacheprovider -q`: **490 passed in 29.82s** (0 failed; `test_devices.py`·`test_devices_bluez.py` 18개 + `update.fit()` v7→v6 다운그레이드 포함)
+- 외부 PR #47 리뷰(기준 `692fe89`) 수정:
+  - **P1**: `disconnect()`/`connect()`/`delete()`에서 `_cancel_reconnect_and_wait()` 호출 전에 `self._op_tasks[device_id]`를 선점하고 `finally`에서 해제하며 `_reconnect_attempt.valid()`에도 `device_id not in self._op_tasks`를 추가해 취소 대기 중 `tick()`의 재연결 재시도를 차단(`test_disconnect_blocks_tick_reconnect_during_cancel_wait`).
+  - **P2**: `_DeviceRecord.state_seq` 및 `BlueZ._device_seqs`를 추가해 `inspect_device()`/`adapters()`/`sync()` 대기 중 라이브 상태 신호가 도착한 경우 오래된 스냅샷의 `connected=True` 덮어쓰기를 폐기(`test_sync_discards_stale_snapshot_after_live_disconnect`).
 - 미검증 범위: `hass-bluadio` `H-D1`·`H-D2` 연동 및 양쪽 `v1.json` 동기화, 실제 BlueZ·실기기 동작.
 
 ### D1–D9 추가 회귀 시험

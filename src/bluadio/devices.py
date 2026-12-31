@@ -117,6 +117,7 @@ class _DeviceRecord:
     reconnect_failures: int = 0
     next_attempt_at: float = 0.0
     disconnect_times: list[float] = field(default_factory=list)
+    state_seq: int = 0
 
 
 @dataclass
@@ -730,101 +731,111 @@ class DeviceManager:
         if rec is None:
             raise Fault("not_found", 404)
         require(did not in self._op_tasks, "busy", 409)
-        await self._cancel_reconnect_and_wait(rec)
-
-        route_active = bool(
-            rec.speaker_id and self.find_route_by_sid(rec.speaker_id) is not None
-        )
-        bond_users = self.external_bond_users(rec.adapter_id, rec.address)
-        link_users = self.external_link_users(rec.adapter_id, rec.address)
-        affected: set[str] = set()
-        if route_active:
-            affected.add("audio_output")
-        if bond_users is None or link_users is None:
-            affected.add("unknown_shared")
-        if bond_users:
-            affected.update(bond_users)
-        if link_users:
-            affected.update(link_users)
-        if affected and not confirm_shared:
-            raise Fault(
-                "shared_device",
-                409,
-                recovery=(
-                    f"Shared with {', '.join(sorted(affected))}. "
-                    "Pass confirm_shared=true to remove only this device record."
-                ),
-            )
-
-        shared_for_bond = bool(
-            route_active
-            or bond_users is None
-            or bond_users
-            or link_users is None
-            or link_users
-        )
-        unpair_status = (
-            "not_requested"
-            if not unpair
-            else "shared_preserved"
-            if shared_for_bond
-            else "unknown"
-            if rec.owned
-            else "not_owned"
-        )
-        was_connected = rec.connected
-        adapter_id, address = rec.adapter_id, rec.address
-        result = {"device_id": did, "unpair_status": unpair_status}
+        task = asyncio.current_task()
+        if task is not None:
+            self._op_tasks[did] = task
         try:
-            with self.db:
-                if request_id:
-                    self._record_request(request_id, fp, "device_delete")
-                self.db.execute(
-                    "INSERT INTO device_removed VALUES(?,?)", (did, json.dumps(result))
-                )
-                self.db.execute("DELETE FROM devices WHERE device_id=?", (did,))
-        except (sqlite3.Error, OSError) as exc:
-            raise _storage_fault(exc) from exc
-        self._records.pop(did, None)
-        self._by_key.pop(rec.device_key, None)
-        self.battery.forget(did)
-        if was_connected:
-            self._emit(
-                did,
-                "device.disconnected",
-                {
-                    "device_id": did,
-                    "connection_epoch": rec.connection_epoch,
-                    "reason": "removed",
-                },
+            await self._cancel_reconnect_and_wait(rec)
+
+            route_active = bool(
+                rec.speaker_id and self.find_route_by_sid(rec.speaker_id) is not None
             )
-        if unpair_status == "unknown":
+            bond_users = self.external_bond_users(rec.adapter_id, rec.address)
+            link_users = self.external_link_users(rec.adapter_id, rec.address)
+            affected: set[str] = set()
+            if route_active:
+                affected.add("audio_output")
+            if bond_users is None or link_users is None:
+                affected.add("unknown_shared")
+            if bond_users:
+                affected.update(bond_users)
+            if link_users:
+                affected.update(link_users)
+            if affected and not confirm_shared:
+                raise Fault(
+                    "shared_device",
+                    409,
+                    recovery=(
+                        f"Shared with {', '.join(sorted(affected))}. "
+                        "Pass confirm_shared=true to remove only this device record."
+                    ),
+                )
+
+            shared_for_bond = bool(
+                route_active
+                or bond_users is None
+                or bond_users
+                or link_users is None
+                or link_users
+            )
+            unpair_status = (
+                "not_requested"
+                if not unpair
+                else "shared_preserved"
+                if shared_for_bond
+                else "unknown"
+                if rec.owned
+                else "not_owned"
+            )
+            was_connected = rec.connected
+            adapter_id, address = rec.adapter_id, rec.address
+            result = {"device_id": did, "unpair_status": unpair_status}
             try:
-                await self.backend.remove_device(
-                    adapter_id,
-                    address,
-                    can_remove=lambda: self._can_remove_bond(adapter_id, address),
-                )
-                result["unpair_status"] = "succeeded"
-            except Fault as exc:
-                result["unpair_status"] = (
-                    "shared_preserved" if exc.code == "shared_device" else "failed"
-                )
-            except Exception:
-                result["unpair_status"] = "failed"
-            with suppress(sqlite3.Error, OSError):
                 with self.db:
+                    if request_id:
+                        self._record_request(request_id, fp, "device_delete")
                     self.db.execute(
-                        "UPDATE device_removed SET result=? WHERE device_id=?",
-                        (json.dumps(result), did),
+                        "INSERT INTO device_removed VALUES(?,?)",
+                        (did, json.dumps(result)),
                     )
-        if request_id:
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(
-                        request_id, "succeeded", unpair_status=result["unpair_status"]
+                    self.db.execute("DELETE FROM devices WHERE device_id=?", (did,))
+            except (sqlite3.Error, OSError) as exc:
+                raise _storage_fault(exc) from exc
+            self._records.pop(did, None)
+            self._by_key.pop(rec.device_key, None)
+            self.battery.forget(did)
+            if was_connected:
+                self._emit(
+                    did,
+                    "device.disconnected",
+                    {
+                        "device_id": did,
+                        "connection_epoch": rec.connection_epoch,
+                        "reason": "removed",
+                    },
+                )
+            if unpair_status == "unknown":
+                try:
+                    await self.backend.remove_device(
+                        adapter_id,
+                        address,
+                        can_remove=lambda: self._can_remove_bond(adapter_id, address),
                     )
-        return result
+                    result["unpair_status"] = "succeeded"
+                except Fault as exc:
+                    result["unpair_status"] = (
+                        "shared_preserved" if exc.code == "shared_device" else "failed"
+                    )
+                except Exception:
+                    result["unpair_status"] = "failed"
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE device_removed SET result=? WHERE device_id=?",
+                            (json.dumps(result), did),
+                        )
+            if request_id:
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(
+                            request_id,
+                            "succeeded",
+                            unpair_status=result["unpair_status"],
+                        )
+            return result
+        finally:
+            if self._op_tasks.get(did) is task:
+                self._op_tasks.pop(did, None)
 
     def _can_remove_bond(self, adapter_id: str, address: str) -> bool:
         return (
@@ -884,23 +895,29 @@ class DeviceManager:
         require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
         require(rec.device_id not in self._op_tasks, "busy", 409)
 
-        await self._cancel_reconnect_and_wait(rec)
-        # Write pending request BEFORE mutating in-memory ownership flags.
-        try:
-            with self.db:
-                self._record_request(rid, fp, "device_connect", device_id=rec.device_id)
-        except (sqlite3.Error, OSError) as exc:
-            raise _storage_fault(exc) from exc
-
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-        self._inflight[rid] = fut
-        rec.user_disconnected = False
-        rec.explicit_hold = True
+        # Claim device op slot BEFORE awaiting reconnect cancellation.
         task = asyncio.current_task()
         if task is not None:
             self._op_tasks[rec.device_id] = task
+        fut: asyncio.Future | None = None
         try:
+            await self._cancel_reconnect_and_wait(rec)
+            # Write pending request BEFORE mutating in-memory ownership flags.
+            try:
+                with self.db:
+                    self._record_request(
+                        rid, fp, "device_connect", device_id=rec.device_id
+                    )
+            except (sqlite3.Error, OSError) as exc:
+                raise _storage_fault(exc) from exc
+
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(
+                lambda f: f.exception() if not f.cancelled() else None
+            )
+            self._inflight[rid] = fut
+            rec.user_disconnected = False
+            rec.explicit_hold = True
 
             def valid() -> bool:
                 return (
@@ -920,6 +937,7 @@ class DeviceManager:
                 raise Fault("cancelled", 409)
             was_connected = rec.connected
             rec.connected = True
+            rec.state_seq += 1
             rec.uncertain_disconnect = False
             rec.reconnect_failures = 0
             rec.reconnect_state = "idle"
@@ -934,46 +952,52 @@ class DeviceManager:
                 fut.set_result(result)
             return result
         except TimeoutError:
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "failed", "timeout")
-            err = Fault("timeout", 409)
-            if not fut.done():
-                fut.set_exception(err)
-            raise err from None
+            if fut is not None:
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "timeout")
+                err = Fault("timeout", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from None
+            raise Fault("timeout", 409) from None
         except Fault as exc:
-            if not rec.connected:
-                rec.explicit_hold = False
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "failed", exc.code)
-            if not fut.done():
-                fut.set_exception(exc)
+            if fut is not None:
+                if not rec.connected:
+                    rec.explicit_hold = False
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", exc.code)
+                if not fut.done():
+                    fut.set_exception(exc)
             raise
         except asyncio.CancelledError:
-            if not rec.connected:
-                rec.explicit_hold = False
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "cancelled", "cancelled")
-            if not fut.done():
-                fut.set_exception(Fault("cancelled", 409))
+            if fut is not None:
+                if not rec.connected:
+                    rec.explicit_hold = False
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "cancelled", "cancelled")
+                if not fut.done():
+                    fut.set_exception(Fault("cancelled", 409))
             raise
         except (sqlite3.Error, OSError) as exc:
             err = _storage_fault(exc)
-            if not fut.done():
+            if fut is not None and not fut.done():
                 fut.set_exception(err)
             raise err from exc
         except Exception as exc:
-            if not rec.connected:
-                rec.explicit_hold = False
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "failed", "disconnected")
-            err = Fault("disconnected", 409)
-            if not fut.done():
-                fut.set_exception(err)
-            raise err from exc
+            if fut is not None:
+                if not rec.connected:
+                    rec.explicit_hold = False
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "disconnected")
+                err = Fault("disconnected", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from exc
+            raise Fault("disconnected", 409) from exc
         finally:
             self._inflight.pop(rid, None)
             if self._op_tasks.get(rec.device_id) is task:
@@ -992,58 +1016,64 @@ class DeviceManager:
             raise Fault("not_found", 404)
         require(rec.device_id not in self._op_tasks, "busy", 409)
 
-        link_users = self.external_link_users(rec.adapter_id, rec.address)
-        if link_users is None or bool(link_users):
-            names = ", ".join(sorted(link_users)) if link_users else "unknown"
+        # Claim device op slot synchronously BEFORE awaiting reconnect cancellation
+        # so tick() cannot spawn a new reconnect while cancelling the old one.
+        task = asyncio.current_task()
+        if task is not None:
+            self._op_tasks[rec.device_id] = task
+        fut: asyncio.Future | None = None
+        try:
+            link_users = self.external_link_users(rec.adapter_id, rec.address)
+            if link_users is None or bool(link_users):
+                names = ", ".join(sorted(link_users)) if link_users else "unknown"
+                try:
+                    with self.db:
+                        self._record_request(
+                            rid, fp, "device_disconnect", device_id=rec.device_id
+                        )
+                        self._finish_request(rid, "failed", "device_in_use")
+                except (sqlite3.Error, OSError) as exc:
+                    raise _storage_fault(exc) from exc
+                await self._cancel_reconnect_and_wait(rec)
+                rec.user_disconnected = True
+                rec.explicit_hold = False
+                rec.reconnect_state = "idle"
+                rec.next_attempt_at = 0.0
+                raise Fault(
+                    "device_in_use",
+                    409,
+                    recovery=f"Link is in use by: {names}. Stop active features and retry.",
+                )
+
+            require(not self.is_maintenance(), "busy", 409)
+            if rec.adapter_id in self._quarantined_adapters:
+                raise Fault(
+                    "outcome_unknown",
+                    409,
+                    recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
+                )
+            require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
+
+            await self._cancel_reconnect_and_wait(rec)
+            # Write pending request BEFORE mutating in-memory ownership flags.
             try:
                 with self.db:
                     self._record_request(
                         rid, fp, "device_disconnect", device_id=rec.device_id
                     )
-                    self._finish_request(rid, "failed", "device_in_use")
             except (sqlite3.Error, OSError) as exc:
                 raise _storage_fault(exc) from exc
-            await self._cancel_reconnect_and_wait(rec)
+
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(
+                lambda f: f.exception() if not f.cancelled() else None
+            )
+            self._inflight[rid] = fut
             rec.user_disconnected = True
             rec.explicit_hold = False
             rec.reconnect_state = "idle"
             rec.next_attempt_at = 0.0
-            raise Fault(
-                "device_in_use",
-                409,
-                recovery=f"Link is in use by: {names}. Stop active features and retry.",
-            )
 
-        require(not self.is_maintenance(), "busy", 409)
-        if rec.adapter_id in self._quarantined_adapters:
-            raise Fault(
-                "outcome_unknown",
-                409,
-                recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
-            )
-        require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
-
-        await self._cancel_reconnect_and_wait(rec)
-        # Write pending request BEFORE mutating in-memory ownership flags.
-        try:
-            with self.db:
-                self._record_request(
-                    rid, fp, "device_disconnect", device_id=rec.device_id
-                )
-        except (sqlite3.Error, OSError) as exc:
-            raise _storage_fault(exc) from exc
-
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-        self._inflight[rid] = fut
-        rec.user_disconnected = True
-        rec.explicit_hold = False
-        rec.reconnect_state = "idle"
-        rec.next_attempt_at = 0.0
-        task = asyncio.current_task()
-        if task is not None:
-            self._op_tasks[rec.device_id] = task
-        try:
             ok = await self.backend.disconnect_device(
                 rec.adapter_id,
                 rec.address,
@@ -1087,45 +1117,51 @@ class DeviceManager:
                 fut.set_result(result)
             return result
         except TimeoutError:
-            rec.uncertain_disconnect = True
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "failed", "outcome_unknown")
-            err = Fault("outcome_unknown", 409)
-            if not fut.done():
-                fut.set_exception(err)
-            raise err from None
-        except Fault as exc:
-            if exc.code not in ("device_in_use", "bond_missing"):
+            if fut is not None:
                 rec.uncertain_disconnect = True
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "failed", exc.code)
-            if not fut.done():
-                fut.set_exception(exc)
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "outcome_unknown")
+                err = Fault("outcome_unknown", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from None
+            raise Fault("outcome_unknown", 409) from None
+        except Fault as exc:
+            if fut is not None:
+                if exc.code not in ("device_in_use", "bond_missing"):
+                    rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", exc.code)
+                if not fut.done():
+                    fut.set_exception(exc)
             raise
         except asyncio.CancelledError:
-            rec.uncertain_disconnect = True
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "cancelled", "cancelled")
-            if not fut.done():
-                fut.set_exception(Fault("cancelled", 409))
+            if fut is not None:
+                rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "cancelled", "cancelled")
+                if not fut.done():
+                    fut.set_exception(Fault("cancelled", 409))
             raise
         except (sqlite3.Error, OSError) as exc:
             err = _storage_fault(exc)
-            if not fut.done():
+            if fut is not None and not fut.done():
                 fut.set_exception(err)
             raise err from exc
         except Exception as exc:
-            rec.uncertain_disconnect = True
-            with suppress(sqlite3.Error, OSError):
-                with self.db:
-                    self._finish_request(rid, "failed", "outcome_unknown")
-            err = Fault("outcome_unknown", 409)
-            if not fut.done():
-                fut.set_exception(err)
-            raise err from exc
+            if fut is not None:
+                rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "outcome_unknown")
+                err = Fault("outcome_unknown", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from exc
+            raise Fault("outcome_unknown", 409) from exc
         finally:
             self._inflight.pop(rid, None)
             if self._op_tasks.get(rec.device_id) is task:
@@ -1292,6 +1328,7 @@ class DeviceManager:
                     and rec.reconnect_policy == "auto"
                     and not rec.user_disconnected
                     and rec.reconnect_state != "paused_flapping"
+                    and rec.device_id not in self._op_tasks
                     and rec.device_id in self._records
                 )
 
@@ -1306,6 +1343,7 @@ class DeviceManager:
                 return
             if not rec.connected:
                 rec.connected = True
+                rec.state_seq += 1
                 rec.connection_epoch = str(uuid4())
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
                 self._emit(rec.device_id, "device.connected", self._public(rec))
@@ -1341,6 +1379,7 @@ class DeviceManager:
         was_connected = rec.connected
         old_epoch = rec.connection_epoch
         rec.connected = False
+        rec.state_seq += 1
         rec.connection_epoch = None
         rec.explicit_hold = False
         bat_update = self.battery.on_disconnected(rec.device_id)
@@ -1362,6 +1401,7 @@ class DeviceManager:
         if kind == "bluez_restarted":
             self._quarantined_adapters.clear()
             for item in self._records.values():
+                item.state_seq += 1
                 if item.connected:
                     self._mark_disconnected(item, reason="bluez_restarted")
             for did, bat in self.battery.on_bluez_restarted():
@@ -1378,6 +1418,7 @@ class DeviceManager:
             return
         if kind == "device_removed":
             rec.paired = False
+            rec.state_seq += 1
             self._mark_disconnected(rec, reason="device_removed")
             return
         if kind == "battery_changed":
@@ -1403,6 +1444,7 @@ class DeviceManager:
             return
         if kind == "device_changed":
             old_caps = list(rec.capabilities)
+            rec.state_seq += 1
             if "paired" in payload:
                 rec.paired = bool(payload["paired"])
             if "uuids" in payload:
@@ -1468,6 +1510,7 @@ class DeviceManager:
     async def sync(self, _adapters: dict[str, dict] | None = None) -> None:
         """Reconcile devices with BlueZ without turning lookup failures into unpair."""
         for rec in list(self._records.values()):
+            before_seq = rec.state_seq
             try:
                 info = await self.backend.inspect_device(rec.adapter_id, rec.address)
             except Exception:
@@ -1475,7 +1518,8 @@ class DeviceManager:
                 continue
             if info is None:
                 continue
-            if rec.device_id not in self._records:
+            if rec.device_id not in self._records or rec.state_seq != before_seq:
+                # Discard snapshots overtaken by newer live state signals.
                 continue
             old_caps = list(rec.capabilities)
             rec.paired = bool(info.get("paired"))

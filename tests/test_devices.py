@@ -2208,3 +2208,220 @@ async def test_review_p1_reconnect_battery_and_p2_checks(tmp_path):
     finally:
         await server.close()
         db.db.close()
+
+
+async def test_disconnect_blocks_tick_reconnect_during_cancel_wait(tmp_path):
+    """PR #47 P1: tick() must not spawn a second reconnect while disconnect() awaits cancellation."""
+    ctx, pin = _make_ssl(tmp_path)
+    db = Database(tmp_path / "p1_disc_race.sqlite")
+    radio = FakeDeviceRadio()
+    radio.devices[(ADAPTER_ID, DEV_ADDR)] = {
+        "paired": True,
+        "connected": False,
+        "name": "Race Dev",
+        "uuids": [BATTERY_SERVICE],
+        "battery_available": False,
+        "signal_seq": 1,
+    }
+    now = [100.0]
+    svc = Control(Runtime(db, lambda: now[0], radio, None, devices=radio))
+    assert svc.proxy is not None and svc.devices is not None
+    await svc.proxy.refresh()
+    server = TestServer(svc.app())
+    await server.start_server(ssl=ctx)
+    try:
+        async with ClientSession() as client:
+            tok = (await _enroll(client, server, pin, svc))[0]["token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            r_sc = await client.post(
+                server.make_url("/v1/scans"),
+                json={"adapter_id": ADAPTER_ID, "scope": "devices"},
+                headers=headers,
+                ssl=pin,
+            )
+            scan_id = (await r_sc.json())["scan_id"]
+            await asyncio.sleep(0.05)
+            cand = (
+                await (
+                    await client.get(
+                        server.make_url(f"/v1/scans/{scan_id}"),
+                        headers=headers,
+                        ssl=pin,
+                    )
+                ).json()
+            )["candidates"][0]
+            r_reg = await client.post(
+                server.make_url("/v1/devices"),
+                json={
+                    "request_id": str(uuid4()),
+                    "scan_id": scan_id,
+                    "candidate_id": cand["candidate_id"],
+                    "device_key": DEV_KEY,
+                    "adapter_id": ADAPTER_ID,
+                    "enabled_features": ["battery"],
+                    "reconnect_policy": "auto",
+                },
+                headers=headers,
+                ssl=pin,
+            )
+            jid = (await r_reg.json())["job_id"]
+            await asyncio.sleep(0.05)
+            did = (
+                await (
+                    await client.get(
+                        server.make_url(f"/v1/pairings/{jid}"),
+                        headers=headers,
+                        ssl=pin,
+                    )
+                ).json()
+            )["device_id"]
+
+            # Hold the first reconnect attempt in connect_device and simulate
+            # a slow cancellation cleanup inside _cancel_reconnect_and_wait.
+            reconnect_started = asyncio.Event()
+            cancel_settling = asyncio.Event()
+            allow_cancel_finish = asyncio.Event()
+            connect_calls = 0
+
+            async def slow_connect(a, addr, valid):
+                nonlocal connect_calls
+                connect_calls += 1
+                reconnect_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancel_settling.set()
+                    await allow_cancel_finish.wait()
+                    raise
+
+            radio.connect_device = slow_connect  # type: ignore[method-assign]
+            svc.devices.tick()
+            await asyncio.wait_for(reconnect_started.wait(), 1)
+            assert connect_calls == 1
+
+            disc_task = asyncio.create_task(
+                svc.devices.disconnect(did, {"request_id": str(uuid4())})
+            )
+            await asyncio.wait_for(cancel_settling.wait(), 1)
+            # Invoke tick() repeatedly while disconnect() awaits cancellation.
+            svc.devices.tick()
+            svc.devices.tick()
+            assert not svc.devices._reconnect_tasks
+            allow_cancel_finish.set()
+            res = await disc_task
+            assert res["connected"] is False
+            assert connect_calls == 1
+            assert svc.devices._records[did].user_disconnected is True
+    finally:
+        await server.close()
+        db.db.close()
+
+
+async def test_sync_discards_stale_snapshot_after_live_disconnect(tmp_path):
+    """PR #47 P2: sync() must discard an in-flight connected=True snapshot after live disconnect."""
+    ctx, pin = _make_ssl(tmp_path)
+    db = Database(tmp_path / "p2_sync_stale.sqlite")
+    radio = FakeDeviceRadio()
+    radio.devices[(ADAPTER_ID, DEV_ADDR)] = {
+        "paired": True,
+        "connected": True,
+        "name": "Sync Dev",
+        "uuids": [BATTERY_SERVICE],
+        "battery_percentage": 50,
+        "battery_source": "bluez_battery1",
+        "battery_available": True,
+        "signal_seq": 1,
+    }
+    svc = Control(Runtime(db, lambda: 100.0, radio, None, devices=radio))
+    assert svc.proxy is not None and svc.devices is not None
+    await svc.proxy.refresh()
+    server = TestServer(svc.app())
+    await server.start_server(ssl=ctx)
+    try:
+        async with ClientSession() as client:
+            tok = (await _enroll(client, server, pin, svc))[0]["token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            r_sc = await client.post(
+                server.make_url("/v1/scans"),
+                json={"adapter_id": ADAPTER_ID, "scope": "devices"},
+                headers=headers,
+                ssl=pin,
+            )
+            scan_id = (await r_sc.json())["scan_id"]
+            await asyncio.sleep(0.05)
+            cand = (
+                await (
+                    await client.get(
+                        server.make_url(f"/v1/scans/{scan_id}"),
+                        headers=headers,
+                        ssl=pin,
+                    )
+                ).json()
+            )["candidates"][0]
+            r_reg = await client.post(
+                server.make_url("/v1/devices"),
+                json={
+                    "request_id": str(uuid4()),
+                    "scan_id": scan_id,
+                    "candidate_id": cand["candidate_id"],
+                    "device_key": DEV_KEY,
+                    "adapter_id": ADAPTER_ID,
+                    "enabled_features": ["battery"],
+                },
+                headers=headers,
+                ssl=pin,
+            )
+            jid = (await r_reg.json())["job_id"]
+            await asyncio.sleep(0.05)
+            did = (
+                await (
+                    await client.get(
+                        server.make_url(f"/v1/pairings/{jid}"),
+                        headers=headers,
+                        ssl=pin,
+                    )
+                ).json()
+            )["device_id"]
+            assert svc.devices.get_device(did)["connected"] is True
+
+            inspect_started = asyncio.Event()
+            release_inspect = asyncio.Event()
+            orig_inspect = radio.inspect_device
+
+            async def slow_inspect(aid, addr):
+                snapshot = await orig_inspect(aid, addr)
+                inspect_started.set()
+                await release_inspect.wait()
+                return snapshot
+
+            radio.inspect_device = slow_inspect  # type: ignore[method-assign]
+            sync_task = asyncio.create_task(svc.devices.sync())
+            await asyncio.wait_for(inspect_started.wait(), 1)
+
+            # Live disconnect arrives while inspect_device() is still awaiting.
+            assert radio.observer is not None
+            radio.observer(
+                {
+                    "type": "device_changed",
+                    "adapter_id": ADAPTER_ID,
+                    "address": DEV_ADDR,
+                    "paired": True,
+                    "connected": False,
+                    "uuids": [BATTERY_SERVICE],
+                    "signal_seq": 2,
+                }
+            )
+            assert svc.devices.get_device(did)["connected"] is False
+            assert svc.devices.get_device(did)["connection_epoch"] is None
+
+            # Release stale connected=True snapshot; sync() must discard it.
+            release_inspect.set()
+            await sync_task
+            after = svc.devices.get_device(did)
+            assert after["connected"] is False
+            assert after["connection_epoch"] is None
+    finally:
+        await server.close()
+        db.db.close()

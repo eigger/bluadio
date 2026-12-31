@@ -81,6 +81,7 @@ class BlueZ:
         self.device_allowed: dict[str, Callable[[], bool]] = {}
         self.paths: dict[str, str] = {}
         self.devices: dict[str, dict] = {}
+        self._device_seqs: dict[str, int] = {}
         self.batteries: dict[str, dict] = {}
         self._signal_seq: int = 0
         self._device_observer: Callable[[dict], None] | None = None
@@ -187,6 +188,7 @@ class BlueZ:
                 for path in list(self.delays):
                     self.end_delay(path)
                 self.batteries.clear()
+                self._device_seqs.clear()
                 self.owner = owner
                 if had_owner:
                     self._signal_seq += 1
@@ -424,6 +426,7 @@ class BlueZ:
             if DEVICE in interfaces:
                 self.update(path, props(interfaces[DEVICE]))
                 self._signal_seq += 1
+                self._device_seqs[path] = self._signal_seq
                 self._emit_device_changed(path, self._signal_seq)
             if BATTERY in interfaces:
                 self._record_battery(path, props(interfaces[BATTERY]))
@@ -456,6 +459,7 @@ class BlueZ:
                 }
             if any(k in delta for k in DEVICE_NOTED):
                 self._signal_seq += 1
+                self._device_seqs[message.path] = self._signal_seq
                 self._emit_device_changed(message.path, self._signal_seq)
         elif message.member == "InterfacesRemoved":
             path, removed = message.body
@@ -495,6 +499,7 @@ class BlueZ:
                 if ident:
                     aid, addr = ident
                     self._signal_seq += 1
+                    self._device_seqs[path] = self._signal_seq
                     self._notify_device(
                         {
                             "type": "device_removed",
@@ -574,7 +579,19 @@ class BlueZ:
         for path, interfaces in objects.items():
             if MEDIA in interfaces:
                 self.observe_delay(path, props(interfaces[MEDIA]), snapshot=True)
-        self.devices = {p: props(o[DEVICE]) for p, o in objects.items() if DEVICE in o}
+        merged_devices: dict[str, dict] = {}
+        for p, o in objects.items():
+            if DEVICE not in o:
+                continue
+            if self._device_seqs.get(p, 0) > snap_seq:
+                if p in self.devices:
+                    merged_devices[p] = self.devices[p]
+            else:
+                merged_devices[p] = props(o[DEVICE])
+        for p, info in self.devices.items():
+            if p not in merged_devices and self._device_seqs.get(p, 0) > snap_seq:
+                merged_devices[p] = info
+        self.devices = merged_devices
         self.paths = {}
         self.listed = True
         result = []
@@ -687,7 +704,12 @@ class BlueZ:
                 continue
             d = props(obj[DEVICE])
             if d.get("Adapter") == path and str(d.get("Address", "")).upper() == target:
-                self.devices[remote] = d
+                if self._device_seqs.get(remote, 0) > snap_seq:
+                    if remote not in self.devices:
+                        return None
+                    d = self.devices[remote]
+                else:
+                    self.devices[remote] = d
                 if BATTERY in obj:
                     self._record_battery(
                         remote,
