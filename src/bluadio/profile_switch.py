@@ -1,6 +1,6 @@
 """Same-headset A2DP <-> HFP profile transition state machine and PipeWire backend (S-D9).
 
-Same-headset switching is disabled by default until verified on real hardware.
+Switching requires per-device permission and a confirmed playback pause.
 Restore failures never route audio to another speaker and never auto-resume
 music playback or voice commands.
 """

@@ -144,7 +144,6 @@ async def test_d9_default_disabled_and_fixture_parity(tmp_path):
         )
     )
     assert svc.proxy is not None and svc.devices is not None
-    assert svc.devices.allow_same_headset_switching is False
     await svc.proxy.refresh()
     server = TestServer(svc.app())
     await server.start_server(ssl=ctx)
@@ -176,23 +175,7 @@ async def test_d9_default_disabled_and_fixture_parity(tmp_path):
             assert dev_state["profile_transition"] == "idle"
             assert dev_state["same_headset_switching"] is False
 
-            # Enabling same_headset_switching is blocked by default safety gate
-            r_cfg = await client.put(
-                server.make_url(f"/v1/devices/{did}/config"),
-                json={
-                    "request_id": str(uuid4()),
-                    "config_revision": 2,
-                    "enabled_features": ["audio_output", "audio_input"],
-                    "reconnect_policy": "off",
-                    "same_headset_switching": True,
-                },
-                headers=headers,
-                ssl=pin,
-            )
-            assert r_cfg.status == 409
-            assert (await r_cfg.json())["error_code"] == "same_headset_unsupported"
-
-            # same_headset capture request also rejected
+            # Switching remains disabled until configured for this device.
             r_cap = await client.post(
                 server.make_url("/v1/audio-input/sessions"),
                 json={
@@ -207,6 +190,43 @@ async def test_d9_default_disabled_and_fixture_parity(tmp_path):
             assert r_cap.status == 409
             assert (await r_cap.json())["error_code"] == "same_headset_unsupported"
             assert prof.calls == []
+
+            r_cfg = await client.put(
+                server.make_url(f"/v1/devices/{did}/config"),
+                json={
+                    "request_id": str(uuid4()),
+                    "config_revision": 2,
+                    "enabled_features": ["audio_output", "audio_input"],
+                    "reconnect_policy": "off",
+                    "same_headset_switching": True,
+                },
+                headers=headers,
+                ssl=pin,
+            )
+            assert r_cfg.status == 200
+            assert (await r_cfg.json())["same_headset_switching"] is True
+            created = await svc.devices.create_audio_input_session(
+                {
+                    "request_id": str(uuid4()),
+                    "device_id": did,
+                    "same_headset": True,
+                    "pause_confirmed": True,
+                }
+            )
+            assert created["status"] == "waiting"
+            svc.devices.update_config(
+                did,
+                {
+                    "request_id": str(uuid4()),
+                    "config_revision": 3,
+                    "enabled_features": ["audio_output", "audio_input"],
+                    "reconnect_policy": "off",
+                    "same_headset_switching": False,
+                },
+            )
+            await asyncio.wait_for(svc.devices._restore_tasks[did], 2)
+            assert svc.devices.audio_input.device_status(did)["state"] == "idle"
+            assert [call[2] for call in prof.calls] == [HFP_PROFILE, A2DP_PROFILE]
     finally:
         await server.close()
         db.db.close()
@@ -243,8 +263,6 @@ async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restar
         )
     )
     assert svc.proxy is not None and svc.devices is not None
-    # Explicit opt-in for D9 transition tests
-    svc.devices.allow_same_headset_switching = True
     await svc.proxy.refresh()
     server = TestServer(svc.app())
     await server.start_server(ssl=ctx)
@@ -565,7 +583,6 @@ async def test_delete_during_restore_does_not_resurrect_device(tmp_path):
         )
     )
     assert svc.proxy is not None and svc.devices is not None
-    svc.devices.allow_same_headset_switching = True
     await svc.proxy.refresh()
     server = TestServer(svc.app())
     await server.start_server(ssl=ctx)

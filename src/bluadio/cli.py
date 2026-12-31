@@ -3,6 +3,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -200,7 +201,11 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                 lambda a: radio.paths.get(a),
                 radio.has_audio_gateway,
             )
-            profile_backend = PipeWireProfileBackend(lambda a: radio.paths.get(a))
+            profile_backend = (
+                PipeWireProfileBackend(lambda a: radio.paths.get(a))
+                if all(shutil.which(tool) for tool in ("wpctl", "pw-cat", "pw-dump"))
+                else None
+            )
 
             def origins() -> list[str]:
                 session = store.session()

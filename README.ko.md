@@ -39,6 +39,16 @@ Bluadio는 모든 IPv4 인터페이스에서 TCP 8787 포트를 사용합니다.
 
 [재생과 음질 설정](https://github.com/eigger/hass-bluadio/blob/main/GUIDE.ko.md) · [호스트 설정과 명령어](INSTALL.ko.md)
 
+## 한 헤드셋으로 듣고 말하기
+
+A2DP 출력과 HFP/HSP 마이크를 모두 지원하는 헤드셋에서 사용합니다. 서비스에 PipeWire와 WirePlumber가 필요합니다. 전환 중에는 같은 어댑터의 다른 재생과 캡처를 시작할 수 없습니다.
+
+1. 연동 클라이언트에서 장치를 등록하거나 `PUT /v1/devices/{id}/config`로 설정합니다. 기존 기능을 유지하면서 `audio_output`과 `audio_input`을 포함하고 `same_headset_switching`을 `true`로 지정합니다. 설정 변경에는 새 `request_id`, 증가한 `config_revision`, 현재 `reconnect_policy`를 보냅니다.
+2. 재생을 일시정지하고 출력 임대를 반환한 뒤 `POST /v1/audio-input/sessions`에 새 `request_id`, `device_id`, `same_headset: true`, `pause_confirmed: true`를 보냅니다. 일시정지 확인만으로 활성 임대가 해제되지는 않습니다.
+3. 캡처를 종료한 뒤 `output_ready`를 확인합니다. 복구에 실패하면 원래 헤드셋을 다시 연결하고 `restore_failed` 상태에서 `POST /v1/devices/{id}/restore-output`에 새 `request_id`를 보냅니다. 서비스는 재생을 자동으로 다시 시작하지 않습니다.
+
+자동 전환을 끄려면 캡처를 종료하고 장치 설정의 `same_headset_switching`을 `false`로 변경합니다. 페어링은 유지됩니다.
+
 ## 복구와 제거
 
 - `~/.local/bin/bluadio status`와 `~/.local/bin/bluadio doctor`로 진단합니다. 시작 실패 시 `~/.local/bin/bluadio logs`를 확인합니다.

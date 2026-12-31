@@ -214,7 +214,6 @@ class DeviceManager:
         audio_input_backend: AudioCaptureBackend | None = None,
         is_speaker_playing: Callable[[str], bool] | None = None,
         profile_backend: ProfileBackend | None = None,
-        allow_same_headset_switching: bool = False,
         epoch: str | None = None,
     ) -> None:
         self.bridge_id = bridge_id
@@ -224,7 +223,6 @@ class DeviceManager:
         self.hid_backend = hid
         self.audio_input_backend = audio_input_backend
         self.profile_backend = profile_backend
-        self.allow_same_headset_switching = allow_same_headset_switching
         self.is_speaker_playing = is_speaker_playing or (lambda _sid: False)
         self.adapter_address = adapter_address
         self.clock = clock
@@ -662,15 +660,6 @@ class DeviceManager:
         existing = self.request(rid, fp)
         if existing is not None:
             return {"job_id": existing["job_id"], "request_id": rid}
-
-        if same_headset_switching and not self.allow_same_headset_switching:
-            raise Fault(
-                "same_headset_unsupported",
-                409,
-                recovery=(
-                    "Same-headset A2DP-to-HFP switching is disabled until verified on hardware."
-                ),
-            )
 
         require(not self.is_maintenance(), "busy", 409)
         require(
@@ -1533,14 +1522,6 @@ class DeviceManager:
             raise Fault(
                 existing.get("error_code") or existing.get("status") or "failed", 409
             )
-        if same_headset_switching and not self.allow_same_headset_switching:
-            raise Fault(
-                "same_headset_unsupported",
-                409,
-                recovery=(
-                    "Same-headset A2DP-to-HFP switching is disabled until verified on hardware."
-                ),
-            )
         rec = self._records.get(did)
         if rec is None:
             raise Fault("not_found", 404)
@@ -1600,6 +1581,11 @@ class DeviceManager:
             "audio_input" in rec.enabled_features
             and "audio_input" not in enabled_features
         )
+        switch_revoked = (
+            rec.same_headset_switching
+            and not same_headset_switching
+            and self.profiles.is_transitioning(did)
+        )
         source_changed = rec.media_input_source != media_input_source
         rec.config_revision = rev
         rec.enabled_features = enabled_features
@@ -1614,7 +1600,7 @@ class DeviceManager:
             input_allowlist=input_allowlist,
             gesture_controls=gesture_controls,
         )
-        if ai_disabled:
+        if ai_disabled or switch_revoked:
             self.audio_input.on_device_disabled(rec.device_id)
         if hid_changed:
             self._sync_hid_backend()
@@ -2511,21 +2497,24 @@ class DeviceManager:
         require(rid not in self._pending_ai_requests, "request_conflict", 409)
         self._pending_ai_requests.add(rid)
         epoch = rec.connection_epoch
+
+        def capture_valid() -> bool:
+            return self._is_audio_input_valid(did, epoch) and (
+                not same_headset or rec.same_headset_switching
+            )
+
         prepared = False
         try:
             if same_headset:
-                if (
-                    not self.allow_same_headset_switching
-                    or not rec.same_headset_switching
-                ):
+                if not rec.same_headset_switching:
                     raise Fault(
                         "same_headset_unsupported",
                         409,
                         recovery=(
-                            "Same-headset A2DP-to-HFP switching is disabled until verified on hardware."
+                            "Enable same-headset switching in the device configuration before retrying."
                         ),
                     )
-                if self.profile_backend is None:
+                if self.profile_backend is None or self.audio_input_backend is None:
                     raise Fault("source_unavailable", 409)
                 if not pause_confirmed:
                     raise Fault(
@@ -2545,7 +2534,7 @@ class DeviceManager:
                 cur = await self.profile_backend.current_profile(
                     rec.adapter_id, rec.address
                 )
-                if not self._is_audio_input_valid(did, epoch):
+                if not capture_valid():
                     raise Fault("disconnected", 409)
                 if not cur.get("input_ready"):
                     if (
@@ -2574,14 +2563,14 @@ class DeviceManager:
                         rec.adapter_id,
                         rec.address,
                         HFP_PROFILE,
-                        valid=lambda: self._is_audio_input_valid(did, epoch),
+                        valid=capture_valid,
                     )
                 else:
                     self.profiles.mark_profile_switched(
                         did, changed=False, original_profile=cur.get("profile")
                     )
                     self._persist_transition(rec)
-                if not self._is_audio_input_valid(did, epoch):
+                if not capture_valid():
                     raise Fault("disconnected", 409)
             else:
                 if (
@@ -2593,7 +2582,7 @@ class DeviceManager:
                         409,
                         recovery=(
                             "Stop playback on this headset/adapter before starting microphone capture. "
-                            "Same-headset A2DP-to-HFP switching is not enabled in this build."
+                            "Release the playback lease before retrying."
                         ),
                     )
             res = await self.audio_input.create_session(
@@ -2602,7 +2591,7 @@ class DeviceManager:
                 address=rec.address,
                 connection_epoch=epoch,
                 max_duration_s=max_duration_s,
-                is_valid=lambda: self._is_audio_input_valid(rec.device_id, epoch),
+                is_valid=capture_valid,
             )
             if not same_headset and (
                 (rec.speaker_id is not None and self.is_speaker_playing(rec.speaker_id))
@@ -2614,7 +2603,7 @@ class DeviceManager:
                     409,
                     recovery=(
                         "Stop playback on this headset/adapter before starting microphone capture. "
-                        "Same-headset A2DP-to-HFP switching is not enabled in this build."
+                        "Release the playback lease before retrying."
                     ),
                 )
             if prepared:
