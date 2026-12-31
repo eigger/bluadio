@@ -108,9 +108,6 @@ def pack(binary: Path, folder: Path) -> Path:
         tar.add(ROOT / "LICENSE", "LICENSE")
         tar.add(third, third.name)
     third.unlink()
-    with archive.open("rb") as stream:
-        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-    (folder / "SHA256SUMS").write_text(f"{checksum}  {archive.name}\n")
     return archive
 
 
@@ -123,50 +120,33 @@ def embedded_trust(binary: Path) -> dict | None:
     return json.loads(archive.extract(name)) if name in archive.toc else None
 
 
-def manifest(archive: Path, unpacked: int, version: str, arch: str) -> str:
+def describe(archive: Path, unpacked: int, version: str, arch: str) -> dict:
     """The build system's glibc is the oldest one known to run this program."""
     from bluadio import release
 
-    checksum = (archive.parent / "SHA256SUMS").read_text().split()[0]
+    body = archive.read_bytes()
     asset = {
         "name": archive.name,
         "os": "linux",
         "arch": arch,
         "glibc": ".".join(map(str, release.libc())),
-        "size": archive.stat().st_size,
+        "size": len(body),
         "unpacked": unpacked,
-        "sha256": checksum,
+        "sha256": hashlib.sha256(body).hexdigest(),
     }
-    return json.dumps(
-        {
-            "format": 1,
-            "version": version,
-            "supported_api_majors": [release.API],
-            "release_url": f"https://github.com/eigger/bluadio/releases/tag/v{version}",
-            "assets": [asset],
-        }
-    )
+    return {"version": version, "apis": [release.API], "asset": asset}
 
 
 if __name__ == "__main__":
-    import installer
-
-    trust_file = ROOT / "tools/trust.json"
     binary = Path("dist/bluadio")
     archive = pack(binary, Path(sys.argv[1]))
     _, version, _, arch = archive.name.removesuffix(".tar.gz").split("-")
-    if "b" in version:
-        checksum = (archive.parent / "SHA256SUMS").read_text().split()[0]
-        size = archive.stat().st_size
-        script = installer.beta(version, arch, size, binary.stat().st_size, checksum)
-        (archive.parent / "install.sh").write_text(script)
-    elif re.fullmatch(r"[0-9.]+", version):
+    if re.fullmatch(r"[0-9.]+", version):
         # Signing is a separate job. Without this file updates would never work.
-        trust = json.loads(trust_file.read_text())
+        trust = json.loads((ROOT / "tools/trust.json").read_text())
         if embedded_trust(binary) != trust:
             sys.exit("Build again with BLUADIO_TRUST=tools/trust.json")
-        body = manifest(archive, binary.stat().st_size, version, arch)
-        (archive.parent / "release.json").write_text(body)
-        script = installer.stable(trust, version)
-        (archive.parent / "install.sh").write_text(script)
+    # tools/combine.py joins this with the builds for other processors.
+    build = describe(archive, binary.stat().st_size, version, arch)
+    (archive.parent / f"build-{arch}.json").write_text(json.dumps(build))
     print(archive)

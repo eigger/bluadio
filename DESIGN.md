@@ -125,7 +125,7 @@ HA가 device_key마다 발급한 speaker_id(UUID)는 모든 경로에서 같다.
 
 ## SBC 설치와 제거
 
-Raspberry Pi OS Lite와 Debian 계열 ARM64 SBC를 우선 대상으로 한다. Wi-Fi 또는 유선 LAN으로 명령과 음원을 받고 내장 Bluetooth 또는 USB 동글로 A2DP를 송신한다. SBC에서 HA의 음원 URL에 직접 접근할 수 있어야 한다.
+Raspberry Pi OS Lite와 Debian 계열 ARM64 SBC를 우선 대상으로 한다. 같은 OS의 x86_64(amd64) PC와 가상 머신도 지원한다. Wi-Fi 또는 유선 LAN으로 명령과 음원을 받고 내장 Bluetooth 또는 USB 동글로 A2DP를 송신한다. SBC에서 HA의 음원 URL에 직접 접근할 수 있어야 한다.
 
 - 원터치 설치는 단일 명령으로 OS·권한·BlueZ·오디오 세션을 점검하고 검증된 고정 버전과 격리 환경, 사용자 서비스를 구성한다. 기존 세션과 충돌하지 않게 하며 기존 무인 부팅 환경을 사용한다. 추가 설정이 필요한 경우 아래 정책을 따른다. 관리자 권한은 설치에 한정한다.
 - 설치기는 API 응답, mDNS 광고, 어댑터와 오디오 상태를 검사하고 주소·인증서 지문·일회용 코드를 표시한다. 어댑터가 없으면 동글 연결을 안내하며 대기한다. 재실행은 ID와 설정을 보존하고 중복 설치를 피한다. 실패 시 이번 변경만 되돌린다.
@@ -234,7 +234,7 @@ logs, monitor, history, debug는 읽기 전용이다. Bluetooth 주소는 마지
 
 첫 베타(vX.Y.ZbN)는 소유자 결정에 따라 서명 없이 GitHub prerelease로 낸다. 압축 파일, SHA256SUMS와 install.sh를 제공하고 trust.json을 넣지 않으므로 self_update를 알리지 않는다. 아래 서명 요건은 정식 버전부터 적용한다.
 
-버전 원본은 pyproject.toml이다. 태그 vX.Y.Z와 프로그램이 보고하는 service_version은 접두어 v를 제외하고 일치한다. 사용자 파일은 install.sh, bluadio-X.Y.Z-linux-arm64.tar.gz, SHA256SUMS, release.json 및 release.json.sig로 구성한다. 배포 대상은 검증된 OS·ABI 조합만 추가한다. 런타임·MPV 및 라이브러리의 재배포 조건, 소스 제공 의무와 고지를 검토해 번들에 반영한다. 허용되지 않는 파일은 배포하지 않는다.
+버전 원본은 pyproject.toml이다. 태그 vX.Y.Z와 프로그램이 보고하는 service_version은 접두어 v를 제외하고 일치한다. 사용자 파일은 install.sh, bluadio-X.Y.Z-linux-arm64.tar.gz, bluadio-X.Y.Z-linux-x86_64.tar.gz, SHA256SUMS, release.json 및 release.json.sig로 구성한다. 두 아키텍처를 각각의 실행기에서 빌드하고 시험한 뒤 tools/combine.py가 한 release.json으로 묶는다. 하나라도 실패하면 아무것도 첨부하지 않는다. 배포 대상은 검증된 OS·ABI 조합만 추가한다. 런타임·MPV 및 라이브러리의 재배포 조건, 소스 제공 의무와 고지를 검토해 번들에 반영한다. 허용되지 않는 파일은 배포하지 않는다.
 
 release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 크기·SHA-256을 기록한다. 설치기는 사전 신뢰된 공개키로 서명과 자산 해시를 검증한 후에만 압축을 푼다. 첫 설치기의 출처와 서명 검증 경로, 키 교체와 폐기 절차를 별도로 문서화한다. 같은 다운로드 위치의 체크섬만으로 출처를 신뢰하지 않는다. 서명 키는 빌드 job과 번들에 포함하지 않는다.
 
@@ -247,7 +247,7 @@ release.json에 버전, 대상 OS·아키텍처·ABI, 지원 API, 자산명과 �
 
 사용자에게 안내하는 주소는 main의 install.sh 하나로 고정한다. 이 스크립트는 releases/latest의 정식판, 없으면 가장 최근 베타를 찾아 그 릴리스의 install.sh를 실행하는 일만 한다. main 변경이 새 설치에 바로 적용되므로 검증과 설치 규칙을 넣지 않는다.
 
-릴리스에 첨부하는 install.sh는 tools/install.sh를 원본으로 하고 tools/installer.py가 그 버전의 배포 주소와 trust.json의 공개키를 넣는다. 서명 없는 베타에는 공개키 대신 그 버전의 파일 하나에 대한 크기와 SHA-256을 넣는다. 이 방식은 베타에만 허용한다. prerelease는 releases/latest로 열리지 않아 GitHub API 목록에서 찾는다. 스크립트는 jq 없이 읽으므로 release.json은 json.dumps가 만드는 형태로 쓰고 문자열에 이스케이프나 중괄호를 넣지 않는다. 값을 넣지 않은 원본은 공개 릴리스가 없다고 알리고 끝난다. 스크립트는 서명 또는 고정 해시를 확인하고 번들의 install이나 uninstall을 호출하는 역할만 한다. 설치 규칙은 번들에 둔다. 질문은 /dev/tty에서 읽는다. 전체를 받기 전에는 아무 명령도 실행하지 않는다. 필수 패키지가 없으면 목록을 보여 주고 터미널에서 동의를 받은 경우에만 sudo apt-get으로 설치한다. 다른 패키지를 제거해야 하면 멈춘다(--no-remove). 추천 패키지는 설치하지 않는다. 터미널이 없으면 명령만 표시한다. 블루투스가 rfkill로 차단돼 있으면 번들을 설치하기 직전에 묻지 않고 풀고, 권한이 없을 때만 sudo로 해당 soft 파일 하나를 쓴다. 풀지 못해도 설치는 계속한다. 그 밖의 작업에는 sudo를 쓰지 않는다. 지원하지 않는 시스템에 패키지를 설치하지 않도록 CPU, 서명과 glibc를 먼저 확인한다. 서명 확인에 필요한 openssl만 예외로 먼저 물어본다. 첫 설치의 신뢰는 GitHub HTTPS로 받은 스크립트에서 시작하고, 이후 업데이트는 번들에 든 키로 확인한다.
+릴리스에 첨부하는 install.sh는 tools/install.sh를 원본으로 하고 tools/installer.py가 그 버전의 배포 주소와 trust.json의 공개키를 넣는다. 서명 없는 베타에는 공개키 대신 그 버전의 아키텍처별 파일에 대한 크기와 SHA-256을 넣는다. 이 방식은 베타에만 허용한다. prerelease는 releases/latest로 열리지 않아 GitHub API 목록에서 찾는다. 스크립트는 jq 없이 읽으므로 release.json은 json.dumps가 만드는 형태로 쓰고 문자열에 이스케이프나 중괄호를 넣지 않는다. 값을 넣지 않은 원본은 공개 릴리스가 없다고 알리고 끝난다. 스크립트는 서명 또는 고정 해시를 확인하고 번들의 install이나 uninstall을 호출하는 역할만 한다. 설치 규칙은 번들에 둔다. 질문은 /dev/tty에서 읽는다. 전체를 받기 전에는 아무 명령도 실행하지 않는다. 필수 패키지가 없으면 목록을 보여 주고 터미널에서 동의를 받은 경우에만 sudo apt-get으로 설치한다. 다른 패키지를 제거해야 하면 멈춘다(--no-remove). 추천 패키지는 설치하지 않는다. 터미널이 없으면 명령만 표시한다. 블루투스가 rfkill로 차단돼 있으면 번들을 설치하기 직전에 묻지 않고 풀고, 권한이 없을 때만 sudo로 해당 soft 파일 하나를 쓴다. 풀지 못해도 설치는 계속한다. 그 밖의 작업에는 sudo를 쓰지 않는다. 지원하지 않는 시스템에 패키지를 설치하지 않도록 CPU, 서명과 glibc를 먼저 확인한다. 서명 확인에 필요한 openssl만 예외로 먼저 물어본다. 첫 설치의 신뢰는 GitHub HTTPS로 받은 스크립트에서 시작하고, 이후 업데이트는 번들에 든 키로 확인한다.
 
 ### README와 운영 자료
 

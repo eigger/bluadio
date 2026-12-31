@@ -1,6 +1,6 @@
 # Third-party software inventory
 
-Python packages in the Linux ARM64 executable, from package metadata. `tools/package.py` collects the full texts for the versions actually installed into `THIRD_PARTY_LICENSES.txt` inside each archive.
+Python packages in the Linux ARM64 and x86_64 executables, from package metadata. `tools/package.py` collects the full texts for the versions actually installed into `THIRD_PARTY_LICENSES.txt` inside each archive.
 
 | Declared license | Packages |
 | --- | --- |

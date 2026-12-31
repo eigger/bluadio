@@ -1,4 +1,4 @@
-"""Exercise ARM64 packaging with a disposable key. Never publish these files."""
+"""Exercise packaging for this processor with a disposable key. Never publish these files."""
 
 import hashlib
 import json
@@ -11,7 +11,7 @@ import tomllib
 from pathlib import Path
 
 import installer
-from package import pack
+from package import describe, pack
 
 from bluadio import release
 from bluadio.ledger import Fault
@@ -41,15 +41,16 @@ def check_package(folder, archive):
         or asset["name"] != archive.name
         or archive.stat().st_size != asset["size"]
     ):
-        raise ValueError("Missing or mismatched ARM64 archive")
+        raise ValueError("Missing or mismatched archive")
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != asset["sha256"]:
             raise ValueError("Archive checksum mismatch")
 
 
 def smoke(folder):
-    if platform.machine() != "aarch64":
-        raise RuntimeError("Run on a native Linux ARM64 worker")
+    arch = {"aarch64": "arm64", "x86_64": "x86_64"}.get(platform.machine())
+    if platform.system() != "Linux" or not arch:
+        raise RuntimeError("Run on a native Linux ARM64 or x86_64 worker")
     version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
     binary = Path("dist/bluadio")
     actual = subprocess.check_output([binary, "--version"], text=True).strip()
@@ -75,23 +76,17 @@ def smoke(folder):
         text = tar.extractfile("THIRD_PARTY_LICENSES.txt").read().decode()
     for name in ("zeroconf", "aiohttp", "CPython", "openssl-3", "libstdc++6"):
         assert name in text
-    checksum = (folder / "SHA256SUMS").read_text().split()[0]
+    asset = describe(archive, binary.stat().st_size, version, arch)["asset"]
+    assert asset["name"] == f"bluadio-{version}-linux-{arch}.tar.gz"
+    (folder / "SHA256SUMS").write_text(f"{asset['sha256']}  {archive.name}\n")
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
-    asset = {
-        "name": archive.name,
-        "os": "linux",
-        "arch": "arm64",
-        "glibc": ".".join(map(str, release.libc())),
-        "size": archive.stat().st_size,
-        "unpacked": binary.stat().st_size,
-        "sha256": checksum,
-    }
     manifest = {
         "format": 1,
         "version": stable,
         "supported_api_majors": [1],
         "release_url": "https://example.invalid/test",
-        "assets": [asset],
+        # The build for the other processor must be passed over.
+        "assets": [asset | {"arch": "other", "name": "other.tar.gz"}, asset],
     }
     body = json.dumps(manifest).encode()
     (folder / "release.json").write_bytes(body)
@@ -137,4 +132,4 @@ def smoke(folder):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         smoke(Path(tmp))
-    print("ARM64 package rehearsal passed")
+    print(f"{platform.machine()} package rehearsal passed")

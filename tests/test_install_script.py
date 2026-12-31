@@ -25,6 +25,7 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 ARCH = {"aarch64": "arm64", "x86_64": "x86_64"}.get(platform.machine(), "")
+OTHER = "x86_64" if ARCH == "arm64" else "arm64"
 PROGRAM = """#!/bin/sh
 [ "$1" = --version ] && { echo 1.2.3; exit; }
 if [ -t 0 ]; then read -r answer; else answer=none; fi
@@ -309,21 +310,23 @@ def test_first_build_that_fits_is_chosen_like_the_updater(site):
     assert site.run().returncode == 0 and len(site.calls()) == 1
 
 
-def pinned(site, version="1.2.3b1", **changes):
+def pinned(site, version="1.2.3b1", place="only", **changes):
     archive = site.files / f"bluadio-{version}-linux-{ARCH}.tar.gz"
     archive.write_bytes(site.archive.read_bytes())
-    values = {
+    asset = {
         "arch": ARCH,
         "size": archive.stat().st_size,
         "unpacked": (site.files / "bluadio").stat().st_size,
-        "checksum": hashlib.sha256(archive.read_bytes()).hexdigest(),
-        "feed": site.trust["feed"] + "/",
+        "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
     } | changes
-    return archive, installer.beta(version, **values)
+    other = asset | {"arch": OTHER, "sha256": "0" * 64}
+    assets = {"first": [asset, other], "last": [other, asset], "only": [asset]}[place]
+    return archive, installer.beta(version, assets, site.trust["feed"] + "/")
 
 
-def test_unsigned_beta_accepts_only_its_own_file(site):
-    archive, script = pinned(site)
+@pytest.mark.parametrize("place", ["first", "last", "only"])
+def test_unsigned_beta_accepts_only_its_own_file(site, place):
+    archive, script = pinned(site, place=place)
     for args in ((), ("install", "--enable-linger")):
         result = site.run(*args, script=script)
         assert result.returncode == 0 and "beta is unsigned" in result.stdout
@@ -342,8 +345,7 @@ def test_edited_script_cannot_skip_the_signature_of_a_stable_version(site):
 
 
 def test_unsigned_beta_for_another_processor(site):
-    other = {"arm64": "x86_64", "x86_64": "arm64"}[ARCH]
-    _, script = pinned(site, arch=other)
+    _, script = pinned(site, arch=OTHER)
     assert f"no build for {ARCH}" in site.run(script=script).stderr
     assert site.seen == [] and site.untouched()
 
@@ -351,7 +353,9 @@ def test_unsigned_beta_for_another_processor(site):
 def test_only_a_beta_may_go_without_a_signature(site):
     for version in ("1.2.3", "1.2.3.dev1", "1.2.3b1'; touch x; '"):
         with pytest.raises(ValueError):
-            installer.beta(version, ARCH, 1, 1, "0" * 64)
+            installer.beta(
+                version, [{"arch": ARCH, "size": 1, "unpacked": 1, "sha256": "0" * 64}]
+            )
 
 
 def test_documents_use_the_address_that_never_changes():

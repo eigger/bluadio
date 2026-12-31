@@ -8,8 +8,8 @@
 #   curl -fsSL ADDRESS/install.sh | sh
 #   curl -fsSL ADDRESS/install.sh | sh -s -- uninstall
 # tools/installer.py fills in these lines when a release is packaged. Signed
-# releases carry KEYS. An unsigned beta carries PIN, the one file it accepts:
-# version, processor, size, unpacked size and SHA-256.
+# releases carry KEYS. An unsigned beta carries PIN, the only files it accepts. Each
+# line has version, processor, size, unpacked size and SHA-256.
 FEED=''
 KEYS=''
 PIN=''
@@ -114,7 +114,10 @@ processor() { # sets arch
 choose() { # sets version, name, size, unpacked and sum, or stops on an unsuitable system
     need curl tar gzip sha256sum
     if [ -n "$PIN" ]; then
-        read -r version built size unpacked sum <<EOF
+        # Without a line for this processor the last read leaves the names empty.
+        while read -r version built size unpacked sum; do
+            [ "$built" != "$arch" ] || break
+        done <<EOF
 $PIN
 EOF
         [ "$built" = "$arch" ] || fail "This beta has no build for $arch. $unchanged"

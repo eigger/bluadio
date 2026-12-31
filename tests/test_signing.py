@@ -30,7 +30,9 @@ class Owner:
     def __init__(self, home):
         self.home, self.tools = home, home / "repo/tools"
         self.tools.mkdir(parents=True)
-        for name in ("new-key.sh", "sign_release.py", "installer.py", "install.sh"):
+        for name in ("new-key.sh", "sign_release.py", "combine.py"):
+            shutil.copy(TOOLS / name, self.tools)
+        for name in ("installer.py", "install.sh"):
             shutil.copy(TOOLS / name, self.tools)
         (home / "bin").mkdir()
         (home / "bin/gh").write_text(GH)
@@ -57,31 +59,58 @@ class Owner:
         script = str(self.tools / "sign_release.py")
         return self.run(sys.executable, script, action, str(self.out), tag, **env)
 
+    def sums(self):
+        lines = [
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+            for path in sorted(self.out.glob("*.tar.gz"))
+        ]
+        (self.out / "SHA256SUMS").write_text("".join(lines))
+
+    def split(self):
+        """The same release as the build jobs hand it over."""
+        builds = self.home / "builds"
+        shutil.rmtree(builds, ignore_errors=True)
+        builds.mkdir()
+        for asset in self.manifest["assets"]:
+            shutil.copy(self.out / asset["name"], builds)
+            build = {"version": self.manifest["version"], "apis": [1], "asset": asset}
+            (builds / f"build-{asset['arch']}.json").write_text(json.dumps(build))
+        shutil.rmtree(self.out)
+        return builds
+
+    def combine(self):
+        script = str(self.tools / "combine.py")
+        builds = str(self.home / "builds")
+        return self.run(sys.executable, script, builds, str(self.out))
+
     def pack(self, version="1.2.3"):
         shutil.rmtree(self.out, ignore_errors=True)
         self.out.mkdir()
-        name = f"bluadio-{version}-linux-arm64.tar.gz"
-        archive = self.out / name
-        with tarfile.open(archive, "w:gz") as tar:
-            tar.add(self.home / "bin/gh", "bluadio")
-        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        (self.out / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
-        asset = {
-            "name": name,
-            "os": "linux",
-            "arch": "arm64",
-            "glibc": "2.39",
-            "size": archive.stat().st_size,
-            "unpacked": len(GH),
-            "sha256": checksum,
-        }
+        assets = []
+        for arch, glibc in (("arm64", "2.39"), ("x86_64", "2.41")):
+            archive = self.out / f"bluadio-{version}-linux-{arch}.tar.gz"
+            program = self.home / arch
+            program.write_text(GH + arch)
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(program, "bluadio")
+            asset = {
+                "name": archive.name,
+                "os": "linux",
+                "arch": arch,
+                "glibc": glibc,
+                "size": archive.stat().st_size,
+                "unpacked": program.stat().st_size,
+                "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            }
+            assets.append(asset)
+        self.sums()
         site = "https://github.com/eigger/bluadio/releases/tag"
         self.manifest = {
             "format": 1,
             "version": version,
             "supported_api_majors": [1],
             "release_url": f"{site}/v{version}",
-            "assets": [asset],
+            "assets": assets,
         }
         (self.out / "release.json").write_text(json.dumps(self.manifest))
         code = f"import installer, json; t = json.load(open({str(self.trust)!r}))"
@@ -193,6 +222,7 @@ def test_missing_or_wrong_key_is_refused(owner):
             lambda o: (o / "bluadio-1.2.3-linux-arm64.tar.gz").write_bytes(b"changed"),
             "SHA256SUMS does not match",
         ),
+        (lambda o: (o / "bluadio-1.2.3-linux-x86_64.tar.gz").unlink(), "unexpected"),
         (lambda o: (o / "install.sh").write_text("exit 0\n"), "install.sh differs"),
     ],
 )
@@ -212,7 +242,8 @@ def test_unexpected_build_output_is_not_signed(owner, change, message):
         {"supported_api_majors": []},
         {"release_url": "https://example.invalid/"},
         {"extra": 1},
-        {"arch": "x86_64"},
+        {"arch": "other"},
+        {"assets": []},
         {"os": "other"},
         {"glibc": "9.9"},
         {"size": 1},
@@ -220,10 +251,11 @@ def test_unexpected_build_output_is_not_signed(owner, change, message):
         {"sha256": "0" * 64},
     ],
 )
-def test_wrong_release_list_is_not_signed(owner, change):
+@pytest.mark.parametrize("build", [0, 1])
+def test_wrong_release_list_is_not_signed(owner, change, build):
     owner.new_key()
     owner.pack()
-    [asset] = owner.manifest["assets"]
+    asset = owner.manifest["assets"][build]
     (asset if change.keys() <= asset.keys() else owner.manifest).update(change)
     (owner.out / "release.json").write_text(json.dumps(owner.manifest))
     result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
@@ -231,18 +263,81 @@ def test_wrong_release_list_is_not_signed(owner, change):
     assert not (owner.out / "release.json.sig").exists()
 
 
-def test_archive_without_the_program_is_not_signed(owner):
+def test_release_list_without_one_processor_is_not_signed(owner):
+    owner.new_key()
+    owner.pack()
+    for assets in (owner.manifest["assets"][:1], owner.manifest["assets"][::-1]):
+        body = json.dumps(owner.manifest | {"assets": assets})
+        (owner.out / "release.json").write_text(body)
+        result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
+        assert result.returncode == 1 and "release.json does not" in result.stderr
+
+
+def test_builds_are_combined_and_signed(owner):
+    owner.new_key()
+    owner.pack()
+    owner.split()
+    result = owner.combine()
+    assert result.returncode == 0, result.stderr
+    assert json.loads((owner.out / "release.json").read_text()) == owner.manifest
+    result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
+    assert result.returncode == 0, result.stderr
+
+
+def test_beta_is_combined_without_a_release_list(owner):
+    owner.new_key()
+    owner.pack("1.2.3b1")
+    owner.split()
+    assert owner.combine().returncode == 0
+    assert not (owner.out / "release.json").exists()
+    assert len((owner.out / "SHA256SUMS").read_text().splitlines()) == 2
+    script = (owner.out / "install.sh").read_text()
+    for asset in owner.manifest["assets"]:
+        assert f"1.2.3b1 {asset['arch']} {asset['size']} " in script
+    assert "BEGIN PUBLIC KEY" not in script.split("unchanged=")[0]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda b: (b / "build-x86_64.json").unlink(), "x86_64 build is missing"),
+        (
+            lambda b: (b / "bluadio-1.2.3-linux-x86_64.tar.gz").write_bytes(b"x"),
+            "does not match its description",
+        ),
+        (
+            lambda b: shutil.copy(b / "build-arm64.json", b / "build-x86_64.json"),
+            "describes another build",
+        ),
+        (
+            lambda b: (b / "build-x86_64.json").write_text(
+                (b / "build-x86_64.json").read_text().replace("[1]", "[2]")
+            ),
+            "different versions",
+        ),
+    ],
+)
+def test_incomplete_or_mixed_builds_are_not_combined(owner, change, message):
+    owner.new_key()
+    owner.pack()
+    change(owner.split())
+    result = owner.combine()
+    assert result.returncode == 1 and message in result.stderr
+    assert not owner.out.exists()
+
+
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+def test_archive_without_the_program_is_not_signed(owner, arch):
     owner.new_key()
     for damage in (True, False):
         owner.pack()
-        [archive] = owner.out.glob("*.tar.gz")
+        archive = owner.out / f"bluadio-1.2.3-linux-{arch}.tar.gz"
         if damage:
             archive.write_bytes(b"not an archive")
         else:
             with tarfile.open(archive, "w:gz") as tar:
                 tar.add(owner.home / "bin/gh", "other")
-        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        (owner.out / "SHA256SUMS").write_text(f"{checksum}  {archive.name}\n")
+        owner.sums()
         result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
         assert result.returncode == 1 and "Not signed" in result.stderr
         assert not (owner.out / "release.json.sig").exists()

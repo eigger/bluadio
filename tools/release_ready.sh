@@ -11,8 +11,8 @@ state=$(gh release view "$tag" --json isDraft,isPrerelease,assets \
     --jq '"\(.isDraft) \(.isPrerelease) \(.assets | length)"') ||
     fail "Publish a release for $tag first."
 case $tag in
-    *b*) complete=3 ;;
-    *) complete=5 ;;
+    *b*) complete=4 ;;
+    *) complete=6 ;;
 esac
 count=${state##* }
 case $state in
