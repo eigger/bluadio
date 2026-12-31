@@ -18,17 +18,21 @@ DBUS = "org.freedesktop.DBus"
 ADAPTER = BLUEZ + ".Adapter1"
 DEVICE = BLUEZ + ".Device1"
 MEDIA = BLUEZ + ".MediaTransport1"
+BATTERY = BLUEZ + ".Battery1"
 SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"
 SINK = "0000110b-0000-1000-8000-00805f9b34fb"
+BATTERY_SERVICE = "0000180f-0000-1000-8000-00805f9b34fb"
 AGENT = "/org/bluadio/agent"
 SEARCH = 12
 LIMIT = 32  # For the search and Pair. Ending them must fit in the 55 s job.
 
 
 NOTED = ("Paired", "Connected", "ServicesResolved")
+DEVICE_NOTED = ("Paired", "Connected", "UUIDs", "Name")
 STEPS = (
     "Pair",
     "CancelPairing",
+    "Connect",
     "ConnectProfile",
     "DisconnectProfile",
     "Disconnect",
@@ -74,9 +78,14 @@ class BlueZ:
         self.owner = ""
         self.agent = False
         self.allowed: dict[str, Callable[[], bool]] = {}
+        self.device_allowed: dict[str, Callable[[], bool]] = {}
         self.paths: dict[str, str] = {}
         self.devices: dict[str, dict] = {}
+        self.batteries: dict[str, dict] = {}
+        self._signal_seq: int = 0
+        self._device_observer: Callable[[dict], None] | None = None
         self.observers: dict[str, Callable[[dict], None]] = {}
+        self.scan_include_all: dict[str, bool] = {}
         self.delays: dict[str, dict] = {}
         self.delay_devices: dict[str, str] = {}
         self.closed_delays: deque[dict] = deque(maxlen=4)
@@ -84,6 +93,8 @@ class BlueZ:
         self.trace: Callable[[str, dict], None] | None = None
         self.repeated = ("", "")
         self.shared: Callable[[str, str], bool] | None = None
+        self.bond_shared: Callable[[str, str], bool] | None = None
+        self.last_shared_profile_released: set[tuple[str, str]] = set()
 
     async def call(
         self,
@@ -105,20 +116,22 @@ class BlueZ:
             signature=sig,
             body=body or [],
         )
-        async with asyncio.timeout(limit or (18 if member == "ConnectProfile" else 5)):
+        async with asyncio.timeout(
+            limit or (18 if member in ("ConnectProfile", "Connect") else 5)
+        ):
             reply = await self.bus.call(msg)
         if not reply:
             raise TimeoutError
         if reply.message_type != MessageType.METHOD_RETURN:
             if (
-                member == "ConnectProfile"
+                member in ("ConnectProfile", "Connect")
                 and reply.sender == self.owner
                 and reply.error_name == "org.bluez.Error.AlreadyConnected"
             ):
                 self.note(member, path, body, "")
                 return []
             self.note(member, path, body, str(reply.error_name))
-            if member in ("Pair", "ConnectProfile") and (
+            if member in ("Pair", "ConnectProfile", "Connect") and (
                 reply.sender != self.owner
                 or reply.error_name
                 in ("org.freedesktop.DBus.Error.NoReply", "org.bluez.Error.InProgress")
@@ -148,6 +161,7 @@ class BlueZ:
 
     async def open(self) -> None:
         async with self.lock:
+            had_owner = bool(self.owner)
             if not self.bus or not self.bus.connected:
                 self.bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
                 self.bus.add_message_handler(self.handle)
@@ -169,9 +183,146 @@ class BlueZ:
             if owner != self.owner:
                 self.agent = False
                 self.allowed.clear()
+                self.device_allowed.clear()
                 for path in list(self.delays):
                     self.end_delay(path)
+                self.batteries.clear()
                 self.owner = owner
+                if had_owner:
+                    self._signal_seq += 1
+                    self._notify_device(
+                        {"type": "bluez_restarted", "signal_seq": self._signal_seq}
+                    )
+
+    def set_device_observer(self, callback: Callable[[dict], None] | None) -> None:
+        self._device_observer = callback
+
+    def _notify_device(self, payload: dict) -> None:
+        if self._device_observer:
+            self._device_observer(payload)
+
+    def _device_identity(self, path: str) -> tuple[str, str] | None:
+        info = self.devices.get(path)
+        if not info:
+            return None
+        addr = info.get("Address")
+        adapter_path = info.get("Adapter")
+        if not addr or not adapter_path:
+            return None
+        for aid, apath in self.paths.items():
+            if apath == adapter_path:
+                return aid, str(addr).upper()
+        return None
+
+    @staticmethod
+    def _parse_battery(values: dict) -> tuple[int | None, str | None, bool]:
+        raw_pct = values.get("Percentage")
+        pct = raw_pct if type(raw_pct) is int and 0 <= raw_pct <= 100 else None
+        raw_src = values.get("Source")
+        src = (
+            raw_src
+            if isinstance(raw_src, str) and raw_src
+            else ("bluez_battery1" if pct is not None else None)
+        )
+        return pct, src, pct is not None
+
+    def _record_battery(
+        self,
+        path: str,
+        values: dict,
+        invalid=(),
+        *,
+        from_snapshot: bool = False,
+        snapshot_seq: int = 0,
+    ) -> None:
+        prev = self.batteries.get(path)
+        if from_snapshot and prev is not None and prev["seq"] > snapshot_seq:
+            return
+        if "Percentage" in values:
+            pct, src, available = self._parse_battery(values)
+        elif "Percentage" in invalid:
+            pct, src, available = None, None, False
+        elif "Source" in values and prev is not None:
+            raw_src = values["Source"]
+            pct = prev["percentage"]
+            available = prev["available"]
+            src = (
+                raw_src
+                if isinstance(raw_src, str) and raw_src
+                else ("bluez_battery1" if available else None)
+            )
+        else:
+            return
+        if from_snapshot:
+            seq = snapshot_seq
+        else:
+            self._signal_seq += 1
+            seq = self._signal_seq
+        changed = prev is None or (
+            prev["percentage"],
+            prev["source"],
+            prev["available"],
+        ) != (pct, src, available)
+        self.batteries[path] = {
+            "percentage": pct,
+            "source": src,
+            "available": available,
+            "seq": seq,
+        }
+        if not from_snapshot and changed:
+            ident = self._device_identity(path)
+            if ident:
+                aid, addr = ident
+                self._notify_device(
+                    {
+                        "type": "battery_changed",
+                        "adapter_id": aid,
+                        "address": addr,
+                        "percentage": pct,
+                        "source": src,
+                        "available": available,
+                        "signal_seq": seq,
+                    }
+                )
+
+    def _emit_device_changed(self, path: str, seq: int) -> None:
+        ident = self._device_identity(path)
+        if not ident:
+            return
+        aid, addr = ident
+        d = self.devices.get(path, {})
+        self._notify_device(
+            {
+                "type": "device_changed",
+                "adapter_id": aid,
+                "address": addr,
+                "paired": bool(d.get("Paired")),
+                "connected": bool(d.get("Connected")),
+                "name": d.get("Name", ""),
+                "uuids": list(d.get("UUIDs", [])),
+                "signal_seq": seq,
+            }
+        )
+
+    def device_snapshot(self, adapter_id: str, address: str) -> dict | None:
+        root = self.paths.get(adapter_id)
+        if not root:
+            return None
+        target = address.upper()
+        for path, d in self.devices.items():
+            if d.get("Adapter") == root and str(d.get("Address", "")).upper() == target:
+                bat = self.batteries.get(path)
+                return {
+                    "paired": bool(d.get("Paired")),
+                    "connected": bool(d.get("Connected")),
+                    "name": d.get("Name", ""),
+                    "uuids": list(d.get("UUIDs", [])),
+                    "battery_percentage": bat["percentage"] if bat else None,
+                    "battery_source": bat["source"] if bat else None,
+                    "battery_available": bool(bat and bat["available"]),
+                    "signal_seq": bat["seq"] if bat else self._signal_seq,
+                }
+        return None
 
     def end_delay(self, path: str) -> None:
         if row := self.delays.pop(path, None):
@@ -236,6 +387,7 @@ class BlueZ:
                 return Message.new_method_return(message)
             if message.body:
                 valid = self.allowed.get(message.body[0])
+                dev_valid = self.device_allowed.get(message.body[0])
                 if (
                     valid
                     and valid()
@@ -246,6 +398,13 @@ class BlueZ:
                             and message.body[1:] == [SINK]
                         )
                     )
+                ):
+                    self.tell("request", method=message.member, allowed=True)
+                    return Message.new_method_return(message)
+                if (
+                    dev_valid
+                    and dev_valid()
+                    and message.member in ("RequestAuthorization", "AuthorizeService")
                 ):
                     self.tell("request", method=message.member, allowed=True)
                     return Message.new_method_return(message)
@@ -264,6 +423,10 @@ class BlueZ:
                 self.observe_delay(path, props(interfaces[MEDIA]), snapshot=True)
             if DEVICE in interfaces:
                 self.update(path, props(interfaces[DEVICE]))
+                self._signal_seq += 1
+                self._emit_device_changed(path, self._signal_seq)
+            if BATTERY in interfaces:
+                self._record_battery(path, props(interfaces[BATTERY]))
         elif (
             message.member == "PropertiesChanged"
             and message.body[0] == MEDIA
@@ -272,16 +435,74 @@ class BlueZ:
             self.observe_delay(message.path, props(message.body[1]), message.body[2])
         elif (
             message.member == "PropertiesChanged"
+            and message.body[0] == BATTERY
+            and message.path
+        ):
+            self._record_battery(message.path, props(message.body[1]), message.body[2])
+        elif (
+            message.member == "PropertiesChanged"
             and message.body[0] == DEVICE
             and message.path
         ):
-            self.update(message.path, props(message.body[1]))
+            delta = props(message.body[1])
+            self.update(message.path, delta)
+            if delta.get("Connected") is False and message.path in self.batteries:
+                self._signal_seq += 1
+                self.batteries[message.path] = {
+                    "percentage": None,
+                    "source": None,
+                    "available": False,
+                    "seq": self._signal_seq,
+                }
+            if any(k in delta for k in DEVICE_NOTED):
+                self._signal_seq += 1
+                self._emit_device_changed(message.path, self._signal_seq)
         elif message.member == "InterfacesRemoved":
             path, removed = message.body
             if MEDIA in removed:
                 self.end_delay(path)
+            if BATTERY in removed:
+                prev_bat = self.batteries.get(path)
+                self._signal_seq += 1
+                # Store a tombstone so in-flight snapshots cannot resurrect stale battery.
+                self.batteries[path] = {
+                    "percentage": None,
+                    "source": None,
+                    "available": False,
+                    "seq": self._signal_seq,
+                }
+                if prev_bat is not None and (
+                    prev_bat["available"] or prev_bat["percentage"] is not None
+                ):
+                    ident = self._device_identity(path)
+                    if ident:
+                        aid, addr = ident
+                        self._notify_device(
+                            {
+                                "type": "battery_changed",
+                                "adapter_id": aid,
+                                "address": addr,
+                                "percentage": None,
+                                "source": None,
+                                "available": False,
+                                "signal_seq": self._signal_seq,
+                            }
+                        )
             if DEVICE in removed:
+                ident = self._device_identity(path)
+                self.batteries.pop(path, None)
                 self.devices.pop(path, None)
+                if ident:
+                    aid, addr = ident
+                    self._signal_seq += 1
+                    self._notify_device(
+                        {
+                            "type": "device_removed",
+                            "adapter_id": aid,
+                            "address": addr,
+                            "signal_seq": self._signal_seq,
+                        }
+                    )
                 self.tell("forgotten", device=ending(path))
         return None
 
@@ -290,7 +511,8 @@ class BlueZ:
         d.update(delta)
         if noted := {k: delta[k] for k in NOTED if k in delta}:
             self.tell("device", device=ending(path), **noted)
-        observe = self.observers.get(d.get("Adapter", ""))
+        adapter_path = d.get("Adapter", "")
+        observe = self.observers.get(adapter_path)
         if (
             not observe
             or "RSSI" not in delta
@@ -298,8 +520,26 @@ class BlueZ:
             or d.get("AddressType") == "random"
         ):
             return
-        is_sink = SINK in d.get("UUIDs", [])
+        uuids = list(d.get("UUIDs", []))
+        is_sink = SINK in uuids
         is_audio = (d.get("Class", 0) & 0x1F00) == 0x400
+        if self.scan_include_all.get(adapter_path):
+            has_battery = path in self.batteries or any(
+                str(u).lower() == BATTERY_SERVICE for u in uuids
+            )
+            observe(
+                {
+                    "address": d["Address"],
+                    "name": d.get("Name"),
+                    "sink": is_sink,
+                    "audio": is_audio,
+                    "uuids": uuids,
+                    "battery": has_battery,
+                    "paired": bool(d.get("Paired")),
+                    "rssi": delta["RSSI"],
+                }
+            )
+            return
         if (
             not is_sink
             and not is_audio
@@ -326,6 +566,7 @@ class BlueZ:
 
     async def adapters(self) -> list[dict]:
         await self.open()
+        snap_seq = self._signal_seq
         objects = await self.objects()
         for path in list(self.delays):
             if MEDIA not in objects.get(path, {}):
@@ -366,7 +607,116 @@ class BlueZ:
                     else "classic_unconfirmed",
                 }
             )
+        for path, interfaces in objects.items():
+            if BATTERY in interfaces:
+                self._record_battery(
+                    path,
+                    props(interfaces[BATTERY]),
+                    from_snapshot=True,
+                    snapshot_seq=snap_seq,
+                )
+        for path in list(self.batteries):
+            if (
+                BATTERY not in objects.get(path, {})
+                and self.batteries[path]["seq"] <= snap_seq
+            ):
+                prev_bat = self.batteries[path]
+                self.batteries[path] = {
+                    "percentage": None,
+                    "source": None,
+                    "available": False,
+                    "seq": snap_seq,
+                }
+                if prev_bat["available"] or prev_bat["percentage"] is not None:
+                    ident = self._device_identity(path)
+                    if ident:
+                        aid, addr = ident
+                        self._notify_device(
+                            {
+                                "type": "battery_changed",
+                                "adapter_id": aid,
+                                "address": addr,
+                                "percentage": None,
+                                "source": None,
+                                "available": False,
+                                "signal_seq": snap_seq,
+                            }
+                        )
         return result
+
+    async def bonded_devices(self) -> list[dict]:
+        """All paired non-random devices across known adapters with battery state."""
+        await self.adapters()
+        names = {path: adapter for adapter, path in self.paths.items()}
+        items: list[dict] = []
+        for path, d in self.devices.items():
+            if (
+                not d.get("Paired")
+                or not d.get("Address")
+                or d.get("AddressType") == "random"
+                or d.get("Adapter") not in names
+            ):
+                continue
+            bat = self.batteries.get(path)
+            items.append(
+                {
+                    "adapter_id": names[d["Adapter"]],
+                    "address": str(d["Address"]).upper(),
+                    "name": d.get("Name", ""),
+                    "connected": bool(d.get("Connected")),
+                    "uuids": list(d.get("UUIDs", [])),
+                    "battery_percentage": bat["percentage"] if bat else None,
+                    "battery_source": bat["source"] if bat else None,
+                    "battery_available": bool(bat and bat["available"]),
+                }
+            )
+        return items
+
+    async def inspect_device(self, adapter_id: str, address: str) -> dict | None:
+        """Read one device and its battery state without overwriting newer signals."""
+        await self.open()
+        path = self.paths.get(adapter_id)
+        if not path:
+            raise Fault("adapter_unavailable", 409)
+        snap_seq = self._signal_seq
+        objects = await self.objects()
+        self.verify(adapter_id, objects.get(path, {}))
+        target = address.upper()
+        for remote, obj in objects.items():
+            if DEVICE not in obj:
+                continue
+            d = props(obj[DEVICE])
+            if d.get("Adapter") == path and str(d.get("Address", "")).upper() == target:
+                self.devices[remote] = d
+                if BATTERY in obj:
+                    self._record_battery(
+                        remote,
+                        props(obj[BATTERY]),
+                        from_snapshot=True,
+                        snapshot_seq=snap_seq,
+                    )
+                elif (
+                    remote in self.batteries
+                    and self.batteries[remote]["seq"] <= snap_seq
+                ):
+                    self.batteries[remote] = {
+                        "percentage": None,
+                        "source": None,
+                        "available": False,
+                        "seq": snap_seq,
+                    }
+                bat = self.batteries.get(remote)
+                return {
+                    "paired": bool(d.get("Paired")),
+                    "connected": bool(d.get("Connected")),
+                    "name": d.get("Name", ""),
+                    "uuids": list(d.get("UUIDs", [])),
+                    "battery_percentage": bat["percentage"] if bat else None,
+                    "battery_source": bat["source"] if bat else None,
+                    "battery_available": bool(bat and bat["available"]),
+                    "signal_seq": bat["seq"] if bat else snap_seq,
+                }
+        return None
 
     async def bonded(self) -> list[tuple[str, str, str, bool]]:
         """Paired speakers: adapter, address, name and whether one is connected."""
@@ -450,7 +800,17 @@ class BlueZ:
                     )
                 await asyncio.sleep(0.5)
 
-    async def scan(self, adapter: str, observe: Callable[[dict], None]) -> None:
+    def set_scan_include_all(self, adapter: str, include_all: bool) -> None:
+        if path := self.paths.get(adapter):
+            self.scan_include_all[path] = include_all
+
+    async def scan(
+        self,
+        adapter: str,
+        observe: Callable[[dict], None],
+        *,
+        include_all: bool = False,
+    ) -> None:
         path = self.paths[adapter]
         await self.call(
             path,
@@ -460,15 +820,19 @@ class BlueZ:
             [{"Transport": Variant("s", "bredr")}],
         )
         self.observers[path] = observe
+        self.scan_include_all[path] = include_all
         try:
             await self.call(path, ADAPTER, "StartDiscovery")
             await asyncio.Event().wait()
         finally:
             self.observers.pop(path, None)
+            self.scan_include_all.pop(path, None)
             await self.call(path, ADAPTER, "StopDiscovery")
 
     async def device(self, a: str, address: str) -> tuple[str, dict]:
-        path = self.paths[a]
+        path = self.paths.get(a)
+        if not path:
+            raise Fault("adapter_unavailable", 409)
         objects = await self.objects()
         self.verify(a, objects.get(path, {}))
         for remote, obj in objects.items():
@@ -478,15 +842,21 @@ class BlueZ:
                     return remote, d
         raise Fault("bond_missing")
 
-    async def find(self, adapter: str, address: str) -> None:
-        """Search until this speaker answers. Other devices are ignored."""
+    async def find(
+        self, adapter: str, address: str, *, include_all: bool = False
+    ) -> None:
+        """Search until this device answers. Other devices are ignored."""
         seen = asyncio.Event()
 
         def observe(found: dict) -> None:
             if found["address"].upper() == address:
                 seen.set()
 
-        scan = asyncio.create_task(self.scan(adapter, observe))
+        scan = asyncio.create_task(
+            self.scan(adapter, observe, include_all=True)
+            if include_all
+            else self.scan(adapter, observe)
+        )
         wait = asyncio.create_task(seen.wait())
         try:
             await asyncio.wait(
@@ -501,7 +871,14 @@ class BlueZ:
             raise Fault("adapter_unavailable")
 
     async def request(
-        self, adapter: str, address: str, path: str, end: float, stop: asyncio.Event
+        self,
+        adapter: str,
+        address: str,
+        path: str,
+        end: float,
+        stop: asyncio.Event,
+        *,
+        can_remove: Callable[[], bool] | None = None,
     ) -> None:
         """Pair, or stop it when asked or at the limit and prove that BlueZ gave up.
 
@@ -527,7 +904,7 @@ class BlueZ:
                 except Fault:
                     raise Fault("timeout") from None
             with suppress(Fault):
-                await self.remove(adapter, address)
+                await self.remove(adapter, address, can_remove=can_remove)
             try:
                 await self.device(adapter, address)
             except Fault as exc:
@@ -630,18 +1007,24 @@ class BlueZ:
             raise
 
     async def disconnect(self, adapter: str, address: str) -> bool:
+        key = (adapter, address.upper())
+        self.last_shared_profile_released.discard(key)
         try:
             path, d = await self.device(adapter, address)
+            profile_released = False
             if d.get("Connected"):
                 try:
                     await self.call(path, DEVICE, "DisconnectProfile", "s", [SINK])
+                    profile_released = True
                 except Fault as exc:
                     if exc.code == "adapter_unavailable":
                         raise
                 path, d = await self.device(adapter, address)
             if d.get("Connected"):
-                # Never drop the whole link when a BLE proxy session shares it.
+                # Never drop the whole link when a BLE proxy or device session shares it.
                 if self.shared and self.shared(adapter, address):
+                    if profile_released:
+                        self.last_shared_profile_released.add(key)
                     return False
                 await self.call(path, DEVICE, "Disconnect")
                 _, d = await self.device(adapter, address)
@@ -649,9 +1032,142 @@ class BlueZ:
         except Fault as exc:
             return exc.code == "bond_missing"
 
-    async def remove(self, adapter: str, address: str) -> None:
+    async def remove(
+        self,
+        adapter: str,
+        address: str,
+        *,
+        can_remove: Callable[[], bool] | None = None,
+    ) -> None:
+        adapter_path = self.paths.get(adapter)
+        if not adapter_path:
+            raise Fault("adapter_unavailable", 409)
         path, _ = await self.device(adapter, address)
-        await self.call(self.paths[adapter], ADAPTER, "RemoveDevice", "o", [path])
+        if can_remove is not None:
+            require(can_remove(), "shared_device", 409)
+        elif self.bond_shared and self.bond_shared(adapter, address):
+            raise Fault("shared_device", 409)
+        await self.call(adapter_path, ADAPTER, "RemoveDevice", "o", [path])
+
+    async def pair_device(
+        self,
+        adapter_id: str,
+        address: str,
+        valid: Callable[[], bool],
+        *,
+        can_remove: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Pair a general Bluetooth device using scoped Just Works authorization."""
+        target = address.upper()
+        clock = asyncio.get_running_loop().time
+        end = clock() + LIMIT
+        try:
+            path, d = await self.device(adapter_id, target)
+        except Fault as exc:
+            if exc.code != "bond_missing":
+                raise
+            await self.find(adapter_id, target, include_all=True)
+            path, d = await self.device(adapter_id, target)
+        if d.get("Paired"):
+            return False
+        async with self.lock:
+            if not self.agent:
+                await self.call(
+                    "/org/bluez",
+                    BLUEZ + ".AgentManager1",
+                    "RegisterAgent",
+                    "os",
+                    [AGENT, "NoInputNoOutput"],
+                )
+                self.agent = True
+        require(valid(), "cancelled", 409)
+        self.device_allowed[path] = valid
+        stop = asyncio.Event()
+
+        async def start_pair() -> None:
+            require(valid(), "cancelled", 409)
+            await self.request(
+                adapter_id, target, path, end, stop, can_remove=can_remove
+            )
+
+        operation = asyncio.create_task(start_pair())
+        try:
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                self.device_allowed.pop(path, None)
+                stop.set()
+                try:
+                    await settle(operation)
+                except Fault:
+                    raise asyncio.CancelledError from None
+                await self.remove(adapter_id, target, can_remove=can_remove)
+                raise
+            try:
+                _, d = await self.device(adapter_id, target)
+                require(bool(d.get("Paired")), "pairing_rejected", 409)
+                return True
+            except BaseException:
+                await self.remove(adapter_id, target, can_remove=can_remove)
+                raise
+        finally:
+            self.device_allowed.pop(path, None)
+
+    async def connect_device(
+        self, adapter_id: str, address: str, valid: Callable[[], bool]
+    ) -> None:
+        """Connect a paired general Bluetooth device via Device1.Connect."""
+        target = address.upper()
+        path, d = await self.device(adapter_id, target)
+        require(d.get("Paired"), "bond_missing", 409)
+        require(valid(), "cancelled", 409)
+
+        async def start_connect() -> None:
+            require(valid(), "cancelled", 409)
+            await self.call(path, DEVICE, "Connect")
+
+        operation = asyncio.create_task(start_connect())
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            await settle(operation)
+            raise
+
+    async def disconnect_device(
+        self,
+        adapter_id: str,
+        address: str,
+        *,
+        can_disconnect_link: Callable[[], bool],
+    ) -> bool:
+        """Disconnect whole link only if shared ownership check allows right before D-Bus call."""
+        target = address.upper()
+        try:
+            path, d = await self.device(adapter_id, target)
+            if d.get("Connected"):
+                if not can_disconnect_link():
+                    return False
+                await self.call(path, DEVICE, "Disconnect")
+                _, d = await self.device(adapter_id, target)
+            return d.get("Connected") is False
+        except Fault as exc:
+            return exc.code == "bond_missing"
+
+    async def remove_device(
+        self,
+        adapter_id: str,
+        address: str,
+        *,
+        can_remove: Callable[[], bool],
+    ) -> None:
+        """Remove OS bond only if shared ownership check allows right before RemoveDevice."""
+        target = address.upper()
+        adapter_path = self.paths.get(adapter_id)
+        if not adapter_path:
+            raise Fault("adapter_unavailable", 409)
+        path, _ = await self.device(adapter_id, target)
+        require(can_remove(), "shared_device", 409)
+        await self.call(adapter_path, ADAPTER, "RemoveDevice", "o", [path])
 
     async def close(self) -> None:
         if self.bus:

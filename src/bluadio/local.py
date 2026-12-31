@@ -378,7 +378,11 @@ class Local:
     async def remove(self, target: str, say: Say) -> None:
         entry = await self.paired(target)
         # Home Assistant would keep a route without a pairing.
-        require(not entry["home_assistant"], "registered")
+        require(
+            not entry["home_assistant"]
+            and not self.proxy._is_bond_shared(entry["adapter"], entry["address"]),
+            "registered",
+        )
         a = entry["adapter"]
         with self.hold(a):
             removal = asyncio.create_task(self.radio.remove(a, entry["address"]))

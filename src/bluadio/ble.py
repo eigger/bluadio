@@ -234,7 +234,7 @@ class BleProxy:
         target = address.upper()
         return any(
             c["adapter_id"] == adapter_id and c["address"] == target
-            for c in self.connections.values()
+            for c in (*self.connections.values(), *self.quarantined.values())
         )
 
     def _slots_total(self, adapter_id: str) -> int:
