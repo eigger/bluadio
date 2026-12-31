@@ -495,3 +495,10 @@ M1–M5 검증 기록
 - [x] **5차 독립 리뷰 P1 차단 결함 수정(PR #41, R31)**:
   - R31: `Scans.available()`에 `audio_allowed` 실시간 필터를 연결하고, `Proxy.sync_ble_roles()`를 추가해 `PUT /v1/ble/config`가 성공·실패(`Fault`) 어느 경로로 종료되든 축소된 BLE 역할을 `scans.adapters`·Classic 검색 중지·`adapter.updated`에 즉시 반영한다. `Proxy.off()`에서도 `ble_audio_allowed()`가 `False`인 어댑터를 제외해 자동 전원 켜기를 방지했다. BLE 전체 끄기(`enabled=False`) 시에는 `audio_allowed()`가 `True`로 유지돼 기존·신규 오디오 동작을 보존한다(`test_r31_disabled_role_save_failure_blocks_classic_scan_and_new_audio_lease_immediately`).
   - Linux Docker 비-root(`bluadio-check-tmp:latest`, Python 3.14.11, `nobody`, `bluadio` console-script shim) 검증: `ruff check .`, `ruff format --check .`(69개 파일), `mypy src`(23개 파일), `pytest -q` **470 passed in 27.74s**, `v1.json` 바이트 일치(`cmp -s`). `hass-bluadio`는 변경하지 않았다(R30은 후속 개선으로 유지). 실기기·장시간 공존·실제 BlueZ 재시작은 여전히 미검증 범위다.
+
+### BLE 프록시 설정 및 어댑터 표시 변경
+
+- [x] 주소 입력 없이 전체 연결을 허용하는 옵션, 1~8개 슬롯(기본 1), 자동·활성·수동 스캔 및 짧은 HA 어댑터 식별자를 양쪽 프로젝트에 반영했다. 기존 설정을 읽을 때 주소 제한을 자동으로 풀지 않는다.
+- [x] 독립 검토에서 발견한 동일 대상 중복 연결, 자동 모드 전환 시 스캐너 재등록, 오프라인 기존 항목 보존, 최초 수동 검색 지원 확인과 구버전 안내를 수정했다. 수정 후 자체 검토와 회귀 시험을 수행했다.
+- [x] HA 2026.8.0 및 2026.10.4에서 각각 `python -m pytest -q tests/components/bluadio` 447건 통과. Linux 컨테이너에서 서비스 wheel을 설치하고 일반 사용자로 `python -m pytest -p no:cacheprovider -q` 472건 통과. 양쪽 변경 Python 파일 Ruff 검사와 포맷 검사, 서비스 `mypy --platform linux src` 통과.
+- [ ] 실기기에서 BlueZ 수동 광고 수신, 자동 전환, 복수 GATT 연결과 A2DP 동시 재생 안정성 및 실제 HA 화면 표시를 확인한다.

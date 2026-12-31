@@ -15,6 +15,8 @@ from typing import Any
 
 from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
+from dbus_fast.constants import PropertyAccess
+from dbus_fast.service import ServiceInterface, dbus_property, method
 
 from .bluez import ADAPTER, BLUEZ, DBUS, DEVICE, SINK, props, transport
 from .ledger import Fault, require
@@ -25,6 +27,40 @@ GATT_DESC = BLUEZ + ".GattDescriptor1"
 BLE_AGENT = "/org/bluadio/ble_agent"
 AGENT_MANAGER = BLUEZ + ".AgentManager1"
 DEFAULT_MTU = 23
+MONITOR_MANAGER = BLUEZ + ".AdvertisementMonitorManager1"
+
+
+class PassiveMonitor(ServiceInterface):
+    """Subscribe to LE advertisements without issuing active scan requests."""
+
+    def __init__(self):
+        super().__init__(BLUEZ + ".AdvertisementMonitor1")
+        self.released = False
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Type(self) -> "s":  # type: ignore[name-defined]  # noqa: F821
+        return "or_patterns"
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Patterns(self) -> "a(yyay)":  # type: ignore[valid-type]  # noqa: F821
+        # Match HA passive flags. BlueZ rejects monitors with over 16 patterns.
+        return [[0, 1, bytes([flag])] for flag in (0x02, 0x04, 0x05, 0x06, 0x18, 0x1A)]
+
+    @method()
+    def Release(self):
+        self.released = True
+
+    @method()
+    def Activate(self):
+        self.released = False
+
+    @method()
+    def DeviceFound(self, device: "o"):  # type: ignore[name-defined]  # noqa: F821
+        pass  # Device1 signals deliver the advertisement payload.
+
+    @method()
+    def DeviceLost(self, device: "o"):  # type: ignore[name-defined]  # noqa: F821
+        pass
 
 
 def _unpack(value: Any) -> Any:
@@ -164,6 +200,8 @@ class BleBlueZ:
         self.adapters_by_path: dict[str, str] = {}
         self.devices: dict[str, dict] = {}
         self.observers: dict[str, Callable[[dict], None]] = {}
+        self.passive_failed: set[str] = set()
+        self.monitors: dict[str, tuple[str, PassiveMonitor]] = {}
         self.scanning: set[str] = set()
         self.scan_uncertain: set[str] = set()
         self.allowed_agent: dict[str, Callable[[], bool]] = {}
@@ -216,6 +254,9 @@ class BleBlueZ:
                 self.bus.add_message_handler(self.handle)
                 self.owner = ""
                 self.agent = False
+                for monitor_id in list(self.monitors):
+                    self._drop_monitor(monitor_id)
+                self.passive_failed.clear()
                 self.scanning.clear()
                 self.scan_uncertain.clear()
                 self.observers.clear()
@@ -248,6 +289,9 @@ class BleBlueZ:
             if owner != self.owner:
                 self.agent = False
                 self.allowed_agent.clear()
+                for monitor_id in list(self.monitors):
+                    self._drop_monitor(monitor_id)
+                self.passive_failed.clear()
                 self.scanning.clear()
                 self.scan_uncertain.clear()
                 self.observers.clear()
@@ -333,9 +377,21 @@ class BleBlueZ:
         return self.gatt_objects
 
     def supported_scan_modes(self, adapter_id: str) -> list[str]:
-        # Standard BlueZ StartDiscovery(Transport=le) is active scanning.
-        # Do not advertise passive scanning unless genuinely supported.
-        return ["active"]
+        if adapter_id in self.passive_failed:
+            return ["active"]
+        manager = self.gatt_objects.get(self.paths.get(adapter_id, ""), {}).get(
+            MONITOR_MANAGER, {}
+        )
+        return (
+            ["active", "passive"]
+            if "or_patterns" in manager.get("SupportedMonitorTypes", [])
+            else ["active"]
+        )
+
+    def _drop_monitor(self, aid: str) -> None:
+        path, monitor = self.monitors.pop(aid)
+        if self.bus and self.bus.connected:
+            self.bus.unexport(path, monitor)
 
     async def adapters(self) -> list[dict]:
         objects = await self.objects()
@@ -353,6 +409,8 @@ class BleBlueZ:
             if not isinstance(address, str) or not address:
                 continue
             aid = _adapter_id(address)
+            if aid in self.monitors and self.monitors[aid][1].released:
+                self.passive_failed.add(aid)
             self.paths[aid] = path
             self.adapters_by_path[path] = aid
             roles = d.get("Roles")
@@ -405,6 +463,9 @@ class BleBlueZ:
             if old_owner and old_owner == self.owner and new_owner != old_owner:
                 self.agent = False
                 self.allowed_agent.clear()
+                for monitor_id in list(self.monitors):
+                    self._drop_monitor(monitor_id)
+                self.passive_failed.clear()
                 self.scanning.clear()
                 self.scan_uncertain.clear()
                 self.observers.clear()
@@ -638,6 +699,28 @@ class BleBlueZ:
             return
         await self.open()
         path = self._adapter_path(adapter_id)
+        if mode == "passive":
+            assert self.bus is not None
+            root = "/org/bluadio/monitor/" + adapter_id.replace("-", "_")
+            monitor = PassiveMonitor()
+            self.monitors[adapter_id] = (root, monitor)
+            self.observers[adapter_id] = observe
+            try:
+                await self.call(path, MONITOR_MANAGER, "RegisterMonitor", "o", [root])
+                # BlueZ consumes InterfacesAdded after registration (as in Bleak).
+                self.bus.export(root, monitor)
+            except (TimeoutError, asyncio.CancelledError):
+                self.observers.pop(adapter_id, None)
+                self.scan_uncertain.add(adapter_id)
+                raise
+            except BaseException:
+                self.passive_failed.add(adapter_id)
+                self.observers.pop(adapter_id, None)
+                if adapter_id in self.monitors:
+                    self._drop_monitor(adapter_id)
+                raise
+            self.scanning.add(adapter_id)
+            return
         await self.call(
             path,
             ADAPTER,
@@ -675,7 +758,20 @@ class BleBlueZ:
         if not path:
             return False
         try:
-            await self.call(path, ADAPTER, "StopDiscovery")
+            if adapter_id in self.monitors:
+                obj, monitor = self.monitors[adapter_id]
+                if not monitor.released:
+                    await self.call(
+                        path,
+                        MONITOR_MANAGER,
+                        "UnregisterMonitor",
+                        "o",
+                        [obj],
+                    )
+                if adapter_id in self.monitors:
+                    self._drop_monitor(adapter_id)
+            else:
+                await self.call(path, ADAPTER, "StopDiscovery")
         except Fault as err:
             if err.code == "not_discovering":
                 self.scanning.discard(adapter_id)
@@ -703,6 +799,12 @@ class BleBlueZ:
             self.scan_uncertain.discard(adapter_id)
             return False
         a = objects[path][ADAPTER]
+        if adapter_id in self.monitors:
+            if not self.monitors[adapter_id][1].released:
+                return True
+            self._drop_monitor(adapter_id)
+            self.scanning.discard(adapter_id)
+            return False
         active = bool(a.get("Powered")) and bool(a.get("Discovering"))
         if not active:
             self.scanning.discard(adapter_id)

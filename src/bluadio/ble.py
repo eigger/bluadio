@@ -50,7 +50,7 @@ GATT_OPERATIONS = (
 )
 DISCONNECT_GRACE_S = 15
 DEFAULT_SLOTS = 1
-VERIFIED_MAX_SLOTS = 1
+MAX_SLOTS = 8
 MAX_WRITE_BYTES = 512
 CONTROL_QUEUE_SIZE = 256
 ADV_QUEUE_SIZE = 256
@@ -126,7 +126,7 @@ class BleProxy:
         unclaimed_ttl_s: float = UNCLAIMED_TTL_S,
         connect_settle_s: float = CONNECT_SETTLE_S,
         max_mutating_requests: int = MAX_HANDLE_MUTATING_REQUESTS,
-        verified_max_slots: int = VERIFIED_MAX_SLOTS,
+        verified_max_slots: int = MAX_SLOTS,
         epoch: str | None = None,
     ) -> None:
         self.bridge_id = bridge_id
@@ -169,6 +169,9 @@ class BleProxy:
         # Active and in-flight connection handles keyed by connection_handle.
         self.connections: dict[str, dict] = {}
         # Atomic slot accounting: adapter_id -> set of connection handles.
+        self.scan_modes: dict[str, str] = {}
+        self.windows: dict[str, asyncio.TimerHandle] = {}
+        self.slot_targets: dict[str, str] = {}
         self.slots: dict[str, set[str]] = {}
         # Idempotency records: non-mutating/connect in self.requests;
         # mutating records live per-handle so reads cannot evict them.
@@ -215,6 +218,7 @@ class BleProxy:
                 max(1, int(raw.get("max_slots", DEFAULT_SLOTS))),
                 self.verified_max_slots,
             ),
+            "allow_all": raw.get("allow_all") is True,
             "approved_devices": list(raw.get("approved_devices", [])),
         }
 
@@ -242,6 +246,12 @@ class BleProxy:
             for entry in self._adapter_cfg(adapter_id)["approved_devices"]
             if isinstance(entry, dict) and isinstance(entry.get("address"), str)
         }
+
+    def _allowed(self, aid: str, address: str, kind: str) -> bool:
+        cfg = self._adapter_cfg(aid)
+        return cfg["connect_enabled"] and (
+            cfg.get("allow_all") is True or (address, kind) in self._approved_set(aid)
+        )
 
     def _source(self, adapter_id: str | None = None) -> str:
         if adapter_id:
@@ -284,7 +294,7 @@ class BleProxy:
         ad_connectable = bool(
             cfg["connect_enabled"]
             and cfg["role"] in ("ble_only", "dual")
-            and (addr, addr_type) in self._approved_set(adapter_id)
+            and self._allowed(adapter_id, addr, addr_type)
         )
         msg = self._make_event(
             "ble.advertisement",
@@ -345,6 +355,7 @@ class BleProxy:
                 "scan_mode": cfg["scan_mode"],
                 "connect_enabled": cfg["connect_enabled"],
                 "max_slots": cfg["max_slots"],
+                "allow_all": cfg.get("allow_all", False),
                 "approved_count": len(devices),
                 "approved_suffixes": [
                     _suffix(d["address"])
@@ -386,7 +397,8 @@ class BleProxy:
                     "le_supported": bool(info.get("le_supported")),
                     "role": role,
                     "ble_enabled": ble_active,
-                    "scan_mode": cfg["scan_mode"]
+                    "requested_mode": cfg["scan_mode"],
+                    "scan_mode": self.scan_modes.get(aid, cfg["scan_mode"])
                     if (
                         aid in self.scanning
                         and self.scan_backend_sessions.get(aid)
@@ -404,6 +416,7 @@ class BleProxy:
                     if self.awaiting_resync
                     else max(0, slots_total - active),
                     "active_connections": active,
+                    "allow_all": cfg.get("allow_all", False),
                     "approved_count": len(cfg["approved_devices"]),
                     "gatt_operations": list(GATT_OPERATIONS),
                     "compatibility": "experimental",
@@ -567,7 +580,7 @@ class BleProxy:
         if not info or not info.get("available") or not info.get("le_supported"):
             return False
         cfg = self._adapter_cfg(adapter_id)
-        return cfg["role"] in ("ble_only", "dual") and cfg["scan_mode"] == mode
+        return cfg["role"] in ("ble_only", "dual") and self._mode(adapter_id) == mode
 
     async def _stop_adapter_scan(
         self, adapter_id: str, *, max_gen: int | None = None
@@ -698,6 +711,7 @@ class BleProxy:
                         self.scan_uncertain.add(adapter_id)
                         self.adapter_errors[adapter_id] = "outcome_unknown"
                     return
+                self.scan_modes[adapter_id] = mode
                 self.scanning.add(adapter_id)
                 self.scan_generations[adapter_id] = gen
                 self.scan_tokens[adapter_id] = token
@@ -709,6 +723,42 @@ class BleProxy:
                 self.starting_scans.pop(adapter_id, None)
             else:
                 self.starting_scans[adapter_id] = remaining
+
+    def _mode(self, aid: str) -> str:
+        requested = self._adapter_cfg(aid)["scan_mode"]
+        if requested != "auto":
+            return requested
+        if aid in self.windows or "passive" not in self.backend.supported_scan_modes(
+            aid
+        ):
+            return "active"
+        return "passive"
+
+    async def active_window(self, body: dict) -> dict:
+        """HA schedules auto scans. Always restore passive locally even if HA exits."""
+        aid = body.get("adapter_id")
+        duration = body.get("duration", 0)
+        require(
+            isinstance(aid, str)
+            and type(duration) in (float, int)
+            and 0 < duration <= 300
+        )
+        if (
+            aid not in self.scanning
+            or self._adapter_cfg(aid)["scan_mode"] != "auto"
+            or aid in self.windows
+            or self._mode(aid) != "passive"
+        ):
+            return {"active": False}
+
+        def restore():
+            self.windows.pop(aid, None)
+            if not self.closed:
+                asyncio.create_task(self._reconcile_scans())
+
+        self.windows[aid] = asyncio.get_running_loop().call_later(duration, restore)
+        await self._reconcile_scans()
+        return {"active": aid in self.scanning and self.scan_modes.get(aid) == "active"}
 
     async def _reconcile_scans(self) -> None:
         await self._sync_backend_session()
@@ -728,12 +778,19 @@ class BleProxy:
                     and info.get("available")
                     and info.get("le_supported")
                 ):
-                    want[aid] = cfg["scan_mode"]
+                    want[aid] = self._mode(aid)
         for aid in list(self.scanning):
-            if aid not in want:
+            if (
+                aid not in want
+                or self.scan_modes.get(aid) != want[aid]
+                or want[aid] not in self.backend.supported_scan_modes(aid)
+            ):
                 await self._stop_adapter_scan(aid, max_gen=self.generation)
         for aid, mode in want.items():
             if aid not in self.scanning:
+                if mode not in self.backend.supported_scan_modes(aid):
+                    self.adapter_errors[aid] = "unsupported_scan_mode"
+                    continue
                 await self._start_adapter_scan(aid, mode)
         if self.scanning and not self.clients and not self.grace_expired:
             self._schedule_grace()
@@ -787,6 +844,11 @@ class BleProxy:
                 "scan_mode": prev["scan_mode"],
                 "connect_enabled": connect_enabled,
                 "max_slots": max_slots,
+                "allow_all": bool(
+                    connect_enabled
+                    and prev.get("allow_all")
+                    and new_raw.get("allow_all")
+                ),
                 "approved_devices": approved_devices,
             }
         return narrowed
@@ -801,6 +863,19 @@ class BleProxy:
         require(type(enabled) is bool)
         adapters_in = body.get("adapters", self.config)
         require(isinstance(adapters_in, dict))
+        # An inactive proxy has not yet opened its BLE bus. Probe only for
+        # an explicit enable, never during disable or background discovery.
+        if enabled and any(
+            isinstance(v, dict) and v.get("scan_mode") == "passive"
+            for v in adapters_in.values()
+        ):
+            if (
+                self.closed
+                or not self._session_active()
+                or (authorized and not authorized())
+            ):
+                raise Fault("unauthorized", 401)
+            await self.backend.adapters()
         normalized: dict[str, dict] = {}
         for aid, raw in adapters_in.items():
             require(isinstance(aid, str) and bool(aid))
@@ -809,7 +884,9 @@ class BleProxy:
             require(role in ROLES)
             scan_mode = raw.get("scan_mode", "active")
             supported = self.backend.supported_scan_modes(aid)
-            if scan_mode not in supported:
+            if scan_mode not in ("active", "passive", "auto") or (
+                enabled and scan_mode != "auto" and scan_mode not in supported
+            ):
                 raise Fault("unsupported_scan_mode", 422)
             connect_enabled = raw.get("connect_enabled", False)
             require(type(connect_enabled) is bool)
@@ -817,6 +894,8 @@ class BleProxy:
             require(
                 type(max_slots) is int and 1 <= max_slots <= self.verified_max_slots
             )
+            allow_all = raw.get("allow_all", False)
+            require(type(allow_all) is bool)
             approved_raw = raw.get("approved_devices", [])
             require(isinstance(approved_raw, list) and len(approved_raw) <= 64)
             approved: list[dict] = []
@@ -833,6 +912,7 @@ class BleProxy:
                 "scan_mode": scan_mode,
                 "connect_enabled": connect_enabled,
                 "max_slots": max_slots,
+                "allow_all": allow_all and connect_enabled,
                 "approved_devices": approved,
             }
 
@@ -881,7 +961,7 @@ class BleProxy:
                         self.enabled
                         and cfg_now["role"] in ("ble_only", "dual")
                         and cfg_now["connect_enabled"]
-                        and (c["address"], c["address_type"]) in self._approved_set(aid)
+                        and self._allowed(aid, c["address"], c["address_type"])
                     )
                     if not still_ok:
                         c["revoked"] = True
@@ -903,6 +983,9 @@ class BleProxy:
                 ),
             ) from None
 
+        for aid in list(self.windows):
+            if not new_enabled or normalized.get(aid) != self.config.get(aid):
+                self.windows.pop(aid).cancel()
         self.enabled = new_enabled
         self.config = normalized
         self.awaiting_resync = False
@@ -917,7 +1000,7 @@ class BleProxy:
                 self.enabled
                 and cfg_now["role"] in ("ble_only", "dual")
                 and cfg_now["connect_enabled"]
-                and (c["address"], c["address_type"]) in self._approved_set(aid)
+                and self._allowed(aid, c["address"], c["address_type"])
             )
             if not still_ok:
                 c["revoked"] = True
@@ -958,11 +1041,9 @@ class BleProxy:
                         if c["adapter_id"] == aid:
                             await self._close_handle(h)
                     continue
-                approved_now = self._approved_set(aid)
                 for h, c in list(self.connections.items()):
-                    if (
-                        c["adapter_id"] == aid
-                        and (c["address"], c["address_type"]) not in approved_now
+                    if c["adapter_id"] == aid and not self._allowed(
+                        aid, c["address"], c["address_type"]
                     ):
                         await self._close_handle(h)
             await self._reconcile_scans()
@@ -1002,6 +1083,9 @@ class BleProxy:
     async def cleanup_all(self, *, close_sockets: bool) -> None:
         cleanup_gen = self.generation
         current = asyncio.current_task()
+        for timer in self.windows.values():
+            timer.cancel()
+        self.windows.clear()
         if self.grace_task and self.grace_task is not current:
             self.grace_task.cancel()
             self.grace_task = None
@@ -1397,7 +1481,7 @@ class BleProxy:
         cfg = self._adapter_cfg(c["adapter_id"])
         if cfg["role"] not in ("ble_only", "dual") or not cfg["connect_enabled"]:
             raise Fault("ble_disabled", 409)
-        if (c["address"], c["address_type"]) not in self._approved_set(c["adapter_id"]):
+        if not self._allowed(c["adapter_id"], c["address"], c["address_type"]):
             raise Fault("not_approved", 403)
         return c
 
@@ -1541,13 +1625,17 @@ class BleProxy:
             "disconnected": disconnected,
         }
 
-    def _reserve_slot(self, adapter_id: str, handle: str) -> None:
+    def _reserve_slot(self, adapter_id: str, handle: str, address: str) -> None:
         used = self.slots.setdefault(adapter_id, set())
         if len(used) >= self._slots_total(adapter_id):
             raise Fault("slots_exhausted", 409)
+        if any(self.slot_targets.get(h) == address for h in used):
+            raise Fault("busy", 409)
+        self.slot_targets[handle] = address
         used.add(handle)
 
     def _release_slot(self, adapter_id: str, handle: str) -> None:
+        self.slot_targets.pop(handle, None)
         used = self.slots.get(adapter_id)
         if used:
             used.discard(handle)
@@ -1609,7 +1697,7 @@ class BleProxy:
             if cfg["role"] not in ("ble_only", "dual") or not cfg["connect_enabled"]:
                 self._finish_idempotent(rid, fp, error="ble_disabled", status=409)
                 raise Fault("ble_disabled", 409)
-            if (address, addr_type) not in self._approved_set(adapter_id):
+            if not self._allowed(adapter_id, address, addr_type):
                 self._finish_idempotent(rid, fp, error="not_approved", status=403)
                 raise Fault("not_approved", 403)
             if self.is_route_device(adapter_id, address):
@@ -1621,7 +1709,7 @@ class BleProxy:
             handle = str(uuid4())
             gen = self.generation
             try:
-                self._reserve_slot(adapter_id, handle)
+                self._reserve_slot(adapter_id, handle, address)
             except Fault as err:
                 self._finish_idempotent(rid, fp, error=err.code, status=err.status)
                 raise
@@ -1704,7 +1792,7 @@ class BleProxy:
                     and not self.grace_expired
                     and cfg_now["role"] in ("ble_only", "dual")
                     and cfg_now["connect_enabled"]
-                    and (address, addr_type) in self._approved_set(adapter_id)
+                    and self._allowed(adapter_id, address, addr_type)
                 )
 
             connect_returned = False
@@ -2228,7 +2316,7 @@ class BleProxy:
                     and not self.grace_expired
                     and cfg_now["role"] in ("ble_only", "dual")
                     and cfg_now["connect_enabled"]
-                    and (address, c["address_type"]) in self._approved_set(adapter_id)
+                    and self._allowed(adapter_id, address, c["address_type"])
                 )
 
             if action == "unpair":

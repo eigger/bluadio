@@ -383,7 +383,7 @@ async def test_ble_proxy_full_lifecycle(tmp_path, capsys):
             assert r.status == 422
             assert (await r.json())["error_code"] == "unsupported_scan_mode"
 
-            # Unverified extra slots > 1 rejected.
+            # Reject slots outside the configurable range.
             r = await client.put(
                 server.make_url("/v1/ble/config"),
                 headers=headers,
@@ -395,7 +395,7 @@ async def test_ble_proxy_full_lifecycle(tmp_path, capsys):
                             "role": "dual",
                             "scan_mode": "active",
                             "connect_enabled": True,
-                            "max_slots": 2,
+                            "max_slots": 9,
                             "approved_devices": [],
                         }
                     },
@@ -4379,4 +4379,59 @@ async def test_r31_disabled_role_save_failure_blocks_classic_scan_and_new_audio_
         db.db.execute("PRAGMA query_only=OFF")
         await client.close()
         await server.close()
+        db.db.close()
+
+
+async def test_open_gatt_slots_and_auto_windows(tmp_path):
+    from bluadio.ble import BleProxy
+
+    db = Database(tmp_path / "open.sqlite")
+    backend = FakeBleBackend()
+    backend.supported_scan_modes = lambda aid: ["active", "passive"]
+    proxy = BleProxy("demo", db, backend, asyncio.get_running_loop().time)
+    aid = "bt-adapter1"
+    cfg = {
+        "role": "dual",
+        "allow_all": True,
+        "connect_enabled": True,
+        "max_slots": 2,
+        "scan_mode": "auto",
+    }
+    body = {"enabled": True, "adapters": {aid: cfg}}
+
+    def connect(last):
+        return proxy.connect(
+            {
+                "adapter_id": aid,
+                "address": f"11:22:33:44:55:{last:02X}",
+                "address_type": "random",
+                "request_id": str(uuid4()),
+            }
+        )
+
+    try:
+        await proxy.apply_config(body)
+        assert backend.scan_starts[-1] == (aid, "passive")
+        assert await proxy.active_window({"adapter_id": aid, "duration": 0.02}) == {
+            "active": True
+        }
+        assert backend.scan_starts[-1] == (aid, "active")
+        async with asyncio.timeout(1):
+            while backend.scan_starts[-1][1] != "passive":
+                await asyncio.sleep(0.01)
+        await connect(1)
+        with pytest.raises(Fault) as exc:
+            await connect(1)
+        assert exc.value.code == "busy"
+        await connect(2)
+        assert proxy.state()["adapters"][0]["slots_free"] == 0
+        with pytest.raises(Fault) as exc:
+            await connect(3)
+        assert exc.value.code == "slots_exhausted"
+        cfg.update(connect_enabled=False, allow_all=False, scan_mode="active")
+        await proxy.apply_config(body)
+        assert not proxy.slots
+        assert backend.scan_starts[-1] == (aid, "active")
+    finally:
+        await proxy.stop()
         db.db.close()
