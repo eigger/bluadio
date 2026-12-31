@@ -47,7 +47,7 @@ Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one.
 
 ## Optional Bluetooth proxy (experimental)
 
-Bluadio includes an optional Home Assistant BLE proxy (`ble_proxy`, API v1) that stays **off by default** for both new and existing installations. When enabled from Home Assistant integration options, it uses a separate D-Bus connection (`Transport=le`) to forward BLE advertisements and approved GATT connections without touching Classic audio discovery. Dual-mode combinations remain unverified and experimental; disable the option in Home Assistant at any time to restore audio-only behavior without restarting playback.
+Bluadio includes an optional Home Assistant BLE proxy (`ble_proxy`, API v1) that stays **off by default** for both new and existing installations. When enabled from Home Assistant integration options, it uses a separate D-Bus connection (BlueZ) to forward BLE advertisements and optional GATT connections without address registration (1–8 slots per adapter, default 1) without touching Classic audio discovery. Dual-mode combinations remain unverified and experimental; disable the option in Home Assistant at any time to restore audio-only behavior without restarting playback.
 
 Stop playback and remove this proxy from Home Assistant before uninstalling.
 

@@ -52,8 +52,8 @@ During playback, check `a2dp_delay` in `bluadio doctor`. Reporting is `available
 The optional `ble_proxy` capability (API v1) is disabled by default for new and existing installations. Configure it from Home Assistant under **Settings → Devices & services → Bluadio → Configure**:
 
 - Per-adapter roles: `audio_only` (default), `ble_only`, `dual` (experimental), or `disabled`.
-- Scanning uses a separate D-Bus client (`Transport=le`, `DuplicateData=true`). Only `active` scanning is advertised by BlueZ D-Bus.
-- GATT connections are disabled by default and require explicit approved addresses (`AA:BB:CC:DD:EE:FF` or `/random`), limited to 1 atomic slot per adapter. Dual-mode devices and existing OS bonds owned by other apps are protected.
+- **Scan mode** defaults to **Automatic**. It listens passively and switches to active scanning when Home Assistant requests it. Without passive support it stays active. **Active** requests extra data. **Passive** listens only, may miss details and requires BlueZ advertisement monitor support.
+- Update both the service and integration, then enable **Allow connections to all BLE devices** for GATT without address registration. Leave it off for advertisements only. Set **Connection slots** to 1–8 per adapter (default 1). Multiple connections are experimental. Reduce to 1 if playback stalls. Upgrading alone keeps legacy restrictions. Choose whether to allow all when saving settings again. Dual-mode devices and OS bonds owned by other apps remain protected.
 - Turning the option off, unplugging the adapter, or losing the BLE event stream past the 15-second grace period cleans up only service-owned BLE scans, subscriptions, and slots while leaving A2DP audio and OS pairings intact.
 - Revoking the token (`bluadio revoke` or `DELETE /v1/session`) ends the controller session: it immediately cleans up service-owned BLE work and stops active audio playback leases, while preserving speaker registrations, other apps' connections, and existing OS pairings.
 - Raw BLE addresses, advertisement payloads, GATT values, and tokens are excluded from API state, diagnostics, and logs.

@@ -1783,3 +1783,31 @@ async def test_r28_explicit_gatt_failed_releases_slot_without_quarantine(tmp_pat
     finally:
         await proxy.stop()
         db.db.close()
+
+
+async def test_passive_monitor_registration_and_release():
+    from unittest.mock import Mock
+
+    from bluadio.ble_bluez import MONITOR_MANAGER
+
+    ble = BleBlueZ()
+    aid = "bt-demo"
+    path = "/org/bluez/hci0"
+    ble.paths[aid] = path
+    ble.gatt_objects[path] = {
+        MONITOR_MANAGER: {"SupportedMonitorTypes": ["or_patterns"]}
+    }
+    ble.bus = Mock(connected=True)
+    ble.open = AsyncMock()
+    ble.call = AsyncMock()
+    await ble.start_scan(aid, "passive", lambda adv: None)
+    obj, monitor = ble.monitors[aid]
+    ble.call.assert_awaited_once_with(
+        path, MONITOR_MANAGER, "RegisterMonitor", "o", [obj]
+    )
+    ble.bus.export.assert_called_once_with(obj, monitor)
+    assert 0 < len(monitor.Patterns) <= 16
+    assert await ble.stop_scan(aid)
+    ble.call.assert_awaited_with(path, MONITOR_MANAGER, "UnregisterMonitor", "o", [obj])
+    ble.bus.unexport.assert_called_once_with(obj, monitor)
+    assert not ble.monitors

@@ -380,6 +380,8 @@ class Control:
                     self.proxy.sync_ble_roles()
                     await self.proxy.refresh()
                 return web.json_response(result)
+            if r.path == "/v1/ble/active-window":
+                return web.json_response(await self.ble.active_window(b))
             if r.path == "/v1/ble/connections":
                 if r.method == "GET":
                     return web.json_response(self.ble.list_connections())
@@ -594,6 +596,7 @@ class Control:
         app.router.add_put("/v1/ble/config", self.ble_http)
         app.router.add_get("/v1/ble/events", self.ble_http, allow_head=False)
         app.router.add_get("/v1/ble/connections", self.ble_http, allow_head=False)
+        app.router.add_post("/v1/ble/active-window", self.ble_http)
         app.router.add_post("/v1/ble/connections", self.ble_http)
         app.router.add_get(
             "/v1/ble/requests/{request_id}", self.ble_http, allow_head=False
