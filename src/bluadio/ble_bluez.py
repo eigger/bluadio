@@ -146,6 +146,7 @@ class BleBlueZ:
             str, tuple[int, Callable[[str, bytes], None]]
         ] = {}
         self.notify_paths: dict[tuple[str, str, int], str] = {}
+        self.owned_connections: set[tuple[str, str]] = set()
         self.gatt_cache: dict[tuple[str, str], dict] = {}
         self.gatt_objects: dict[str, dict[str, dict]] = {}
 
@@ -200,8 +201,10 @@ class BleBlueZ:
             raise TimeoutError
         if reply.message_type != MessageType.METHOD_RETURN:
             err_name = str(reply.error_name or "")
+            if member == "Connect" and err_name == "org.bluez.Error.AlreadyConnected":
+                raise Fault("busy", 409)
             if (
-                member in ("Connect", "StartNotify")
+                member == "StartNotify"
                 and err_name == "org.bluez.Error.AlreadyConnected"
             ):
                 return []
@@ -347,6 +350,7 @@ class BleBlueZ:
         aid = self.adapters_by_path.get(d.get("Adapter", ""))
         address = str(d.get("Address", "")).upper()
         if aid and address:
+            self.owned_connections.discard((aid, address))
             self.gatt_cache.pop((aid, address), None)
             if cb := self.disconnect_cbs.pop((aid, address), None):
                 cb()
@@ -511,12 +515,20 @@ class BleBlueZ:
     ) -> dict:
         target = address.upper()
         dev_path, d = await self._find_device(adapter_id, target)
+        # Verify the actual BlueZ AddressType matches the approved entry.
+        actual_type = d.get("AddressType")
+        if actual_type not in ("public", "random") or actual_type != address_type:
+            raise Fault("not_approved", 403)
         if _is_dual_mode(d):
             raise Fault("dual_mode_unsupported", 409)
+        if d.get("Connected"):
+            # Never hijack or later drop an existing external BLE connection.
+            raise Fault("busy", 409)
         if pair and not d.get("Paired"):
             await self.pair(adapter_id, target, valid or (lambda: True))
         self.disconnect_cbs[(adapter_id, target)] = on_disconnect
         self.services_changed_cbs[(adapter_id, target)] = on_services_changed
+        self.owned_connections.add((adapter_id, target))
         try:
             await self.call(dev_path, DEVICE, "Connect", limit=max(1.0, timeout_s))
             deadline = self.clock() + max(1.0, timeout_s)
@@ -541,6 +553,12 @@ class BleBlueZ:
                 "paired": bool(d.get("Paired")),
                 "services_resolved": bool(d.get("ServicesResolved")),
             }
+        except Fault as err:
+            if err.code == "busy":
+                self.owned_connections.discard((adapter_id, target))
+            self.disconnect_cbs.pop((adapter_id, target), None)
+            self.services_changed_cbs.pop((adapter_id, target), None)
+            raise
         except BaseException:
             self.disconnect_cbs.pop((adapter_id, target), None)
             self.services_changed_cbs.pop((adapter_id, target), None)
@@ -559,15 +577,21 @@ class BleBlueZ:
                 with suppress(Fault, TimeoutError):
                     await self.call(char_path, GATT_CHAR, "StopNotify", limit=3.0)
         self.gatt_cache.pop((adapter_id, target), None)
+        owned = (adapter_id, target) in self.owned_connections
+        if not owned:
+            # Never disconnect an external app's BLE connection.
+            return True
         try:
             dev_path, d = await self._find_device(adapter_id, target)
         except Fault:
+            self.owned_connections.discard((adapter_id, target))
             return True
         if _is_dual_mode(d):
             # Refuse whole-device Disconnect on dual-mode devices.
             return not bool(d.get("Connected"))
         if d.get("Connected"):
             await self.call(dev_path, DEVICE, "Disconnect", limit=5.0)
+        self.owned_connections.discard((adapter_id, target))
         return True
 
     async def services(
@@ -780,6 +804,7 @@ class BleBlueZ:
         self.notify_cbs.clear()
         self.notify_cbs_by_path.clear()
         self.notify_paths.clear()
+        self.owned_connections.clear()
         if self.bus:
             self.bus.disconnect()
             self.bus = None

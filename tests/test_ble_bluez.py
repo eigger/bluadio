@@ -397,3 +397,179 @@ async def test_separate_dbus_coexistence_and_gatt(monkeypatch):
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+async def test_r02_and_r03_ownership_and_address_type_validation(monkeypatch):
+    daemon = await asyncio.create_subprocess_exec(
+        "dbus-daemon",
+        "--session",
+        "--nofork",
+        "--print-address=1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    ble = BleBlueZ()
+    server = None
+    try:
+        address = (await asyncio.wait_for(daemon.stdout.readline(), 2)).decode().strip()
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+
+        adapter_path = "/org/bluez/hci0"
+        adapter_mac = "02:00:00:00:00:01"
+        aid = _adapter_id(adapter_mac)
+        ext_dev = adapter_path + "/dev_11_22_33_44_55_01"
+        race_dev = adapter_path + "/dev_11_22_33_44_55_02"
+        rand_dev = adapter_path + "/dev_11_22_33_44_55_03"
+        missing_type_dev = adapter_path + "/dev_11_22_33_44_55_04"
+
+        ext_props = {
+            "Adapter": Variant("o", adapter_path),
+            "Address": Variant("s", "11:22:33:44:55:01"),
+            "AddressType": Variant("s", "public"),
+            "Paired": Variant("b", False),
+            "Connected": Variant("b", True),
+            "ServicesResolved": Variant("b", True),
+        }
+        race_props = {
+            "Adapter": Variant("o", adapter_path),
+            "Address": Variant("s", "11:22:33:44:55:02"),
+            "AddressType": Variant("s", "public"),
+            "Paired": Variant("b", False),
+            "Connected": Variant("b", False),
+            "ServicesResolved": Variant("b", False),
+        }
+        rand_props = {
+            "Adapter": Variant("o", adapter_path),
+            "Address": Variant("s", "11:22:33:44:55:03"),
+            "AddressType": Variant("s", "random"),
+            "Paired": Variant("b", False),
+            "Connected": Variant("b", False),
+            "ServicesResolved": Variant("b", False),
+        }
+        missing_props = {
+            "Adapter": Variant("o", adapter_path),
+            "Address": Variant("s", "11:22:33:44:55:04"),
+            "Paired": Variant("b", False),
+            "Connected": Variant("b", False),
+            "ServicesResolved": Variant("b", False),
+        }
+        objects = {
+            adapter_path: {
+                ADAPTER: {
+                    "Address": Variant("s", adapter_mac),
+                    "Name": Variant("s", "hci0"),
+                    "Powered": Variant("b", True),
+                    "Roles": Variant("as", ["central"]),
+                }
+            },
+            ext_dev: {DEVICE: ext_props},
+            race_dev: {DEVICE: race_props},
+            rand_dev: {DEVICE: rand_props},
+            missing_type_dev: {DEVICE: missing_props},
+        }
+        connect_calls = []
+        disconnect_calls = []
+        pair_calls = []
+
+        def handle(msg):
+            if msg.message_type != MessageType.METHOD_CALL:
+                return None
+            if msg.member == "GetManagedObjects":
+                return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "Pair":
+                pair_calls.append(msg.path)
+                return Message.new_method_return(msg)
+            if msg.member == "Connect":
+                connect_calls.append(msg.path)
+                if msg.path == race_dev:
+                    race_props["Connected"] = Variant("b", True)
+                    return Message.new_error(
+                        msg, "org.bluez.Error.AlreadyConnected", "Already connected"
+                    )
+                objects[msg.path][DEVICE]["Connected"] = Variant("b", True)
+                objects[msg.path][DEVICE]["ServicesResolved"] = Variant("b", True)
+                return Message.new_method_return(msg)
+            if msg.member == "Disconnect":
+                disconnect_calls.append(msg.path)
+                objects[msg.path][DEVICE]["Connected"] = Variant("b", False)
+                return Message.new_method_return(msg)
+            return Message.new_method_return(msg)
+
+        server.add_message_handler(handle)
+        await ble.adapters()
+
+        # R02a: Pre-existing external connection refused with busy; never disconnected.
+        with pytest.raises(Fault) as exc:
+            await ble.connect(
+                aid,
+                "11:22:33:44:55:01",
+                "public",
+                5.0,
+                False,
+                lambda: None,
+                lambda: None,
+            )
+        assert exc.value.code == "busy"
+        assert ext_dev not in connect_calls
+        await ble.disconnect(aid, "11:22:33:44:55:01")
+        assert ext_dev not in disconnect_calls
+
+        # R02b: Race returning AlreadyConnected refused with busy; never disconnected.
+        with pytest.raises(Fault) as exc:
+            await ble.connect(
+                aid,
+                "11:22:33:44:55:02",
+                "public",
+                5.0,
+                False,
+                lambda: None,
+                lambda: None,
+            )
+        assert exc.value.code == "busy"
+        await ble.disconnect(aid, "11:22:33:44:55:02")
+        assert race_dev not in disconnect_calls
+
+        # R03a: AddressType mismatch (actual random, requested public) rejected.
+        with pytest.raises(Fault) as exc:
+            await ble.connect(
+                aid,
+                "11:22:33:44:55:03",
+                "public",
+                5.0,
+                True,
+                lambda: None,
+                lambda: None,
+            )
+        assert exc.value.code == "not_approved"
+        assert rand_dev not in connect_calls
+        assert rand_dev not in pair_calls
+
+        # R03b: Missing AddressType rejected.
+        with pytest.raises(Fault) as exc:
+            await ble.connect(
+                aid,
+                "11:22:33:44:55:04",
+                "public",
+                5.0,
+                True,
+                lambda: None,
+                lambda: None,
+            )
+        assert exc.value.code == "not_approved"
+        assert missing_type_dev not in connect_calls
+        assert missing_type_dev not in pair_calls
+
+        # R03c: Matching AddressType succeeds and is owned/disconnected normally.
+        await ble.connect(
+            aid, "11:22:33:44:55:03", "random", 5.0, False, lambda: None, lambda: None
+        )
+        assert rand_dev in connect_calls
+        await ble.disconnect(aid, "11:22:33:44:55:03")
+        assert rand_dev in disconnect_calls
+    finally:
+        await ble.close()
+        if server:
+            server.disconnect()
+        daemon.terminate()
+        await daemon.wait()

@@ -305,6 +305,8 @@ class Control:
                 self.background.append(asyncio.create_task(self.updates.watch()))
             if self.ble:
                 self.background.append(asyncio.create_task(self._watch_maintenance()))
+                if self.ble.enabled and not self.ble.clients:
+                    self.ble._schedule_grace()
 
     async def _watch_maintenance(self) -> None:
         assert self.proxy and self.ble

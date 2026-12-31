@@ -431,3 +431,12 @@ M1–M5 검증 기록
 - [x] 설치·옵트인·어댑터 역할·승인·비활성화·복구·업데이트·제거 안내를 `README.md`, `README.ko.md`, `INSTALL.md`, `INSTALL.ko.md`에 반영했다.
 - [ ] **조합별 안정성 시험 (미검증)**: 승인된 실기기 환경(SSH 키 없음, 본 작업 범위 외)에서 A2DP 단독 기준선, BLE 단독 기준선, 별도 광고 송신기와 GATT 대상, 허용치, 60분 이상 병행 시험, 2.4GHz Wi-Fi 부하, 실제 음향 및 누락률·최대 공백·GATT 지연 실측이 남아 있다.
 - [ ] **독립 리뷰 대기**: 구현에 참여하지 않은 별도 Codex 세션에서 변경분 및 검증 근거를 독립 검토해야 한다.
+- [x] **독립 리뷰 결함 수정(PR #40 / #41, R01–R08)**:
+  - R01: 동일 `request_id` 동시 GATT 쓰기(`read`/`write`/`notify`/`pair`/`clear_cache`/`connect` 포함)를 `inflight` Future로 합쳐 단일 실행·충돌 시 `409 request_conflict`로 차단했다(`test_r01_concurrent_identical_write_single_execution`).
+  - R02: `BleBlueZ`가 `owned_connections`로 직접 연 연결만 해제하며, 사전 연결/동시 `AlreadyConnected`를 `409 busy`로 거절하고 `BleProxy.connect`에서도 외부 연결에 `disconnect`를 호출하지 않도록 고쳤다(`test_r02_and_r03_ownership_and_address_type_validation`, `test_r02_external_connection_busy_does_not_disconnect`).
+  - R03: `BleBlueZ.connect`에서 실제 BlueZ `AddressType`을 승인된 `address_type`과 대조해 누락/불일치 시 `403 not_approved`로 `Pair`/`Connect` 전에 차단했다.
+  - R05: `enabled=True`로 서비스가 시작되거나 HA 미접속 상태로 설정을 켰을 때도 15초 유예 타이머를 시작해 만료 시 스캔을 중지하고 `refresh_adapters`가 재시작하지 않게 했다(`test_r05_startup_without_ha_expires_scan_grace`).
+  - R06: 연결 해제 결과가 `False`이거나 타임아웃/예외로 불명확하면 `quarantined`로 슬롯을 격리해 재사용을 막고, `refresh_adapters`에서 해제 확인 또는 어댑터 제거 시에만 반환하도록 했다(`test_r06_uncertain_disconnect_quarantines_slot`).
+  - R07: `services_changed=True` 상태에서 `read`/`write`/`notify`를 `409 gatt_failed`로 차단하고 서비스 재조회/`clear_cache` 이후에만 허용했다(`test_r07_services_changed_blocks_stale_gatt_ops`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **431 passed, 0 failed**.
+- [ ] **독립 재리뷰 대기**: R01–R08 수정분에 대한 별도 세션 재검토가 남아 있다.
