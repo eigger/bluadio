@@ -19,17 +19,21 @@ from combine import ARCHES
 
 TRUST = Path(__file__).with_name("trust.json")
 SIGNATURE = "release.json.sig"
+# The start of a 64-bit little-endian ELF file, and its processor numbers.
+ELF = b"\x7fELF\x02\x01"
+MACHINES = {"arm64": 183, "x86_64": 62}
 
 
-def program_size(archive: Path) -> int:
+def program_size(archive: Path, arch: str) -> int:
     try:
         with tarfile.open(archive, "r:gz") as tar:
-            members = tar.getmembers()
+            [program] = [m for m in tar.getmembers() if m.name == "bluadio"]
+            stream = tar.extractfile(program) if program.isreg() else None
+            head = stream.read(20) if stream else b""
     except (tarfile.TarError, EOFError, zlib.error):
         raise ValueError(f"{archive.name} is damaged") from None
-    [program] = [member for member in members if member.name == "bluadio"]
-    if not program.isreg():
-        raise ValueError(f"{archive.name} has no program")
+    if not head.startswith(ELF) or head[18:] != MACHINES[arch].to_bytes(2, "little"):
+        raise ValueError(f"{archive.name} does not hold a program for {arch}")
     return program.size
 
 
@@ -65,7 +69,7 @@ def check(folder: Path, tag: str, trust: dict) -> None:
                 "arch": arch,
                 "glibc": glibc,
                 "size": (folder / name).stat().st_size,
-                "unpacked": program_size(folder / name),
+                "unpacked": program_size(folder / name, arch),
                 "sha256": checksum,
             }
         )

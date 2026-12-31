@@ -26,6 +26,13 @@ esac
 """
 
 
+MACHINES = {"arm64": 183, "x86_64": 62}
+
+
+def elf(machine):
+    return b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little") + b"code"
+
+
 class Owner:
     def __init__(self, home):
         self.home, self.tools = home, home / "repo/tools"
@@ -83,14 +90,14 @@ class Owner:
         builds = str(self.home / "builds")
         return self.run(sys.executable, script, builds, str(self.out))
 
-    def pack(self, version="1.2.3"):
+    def pack(self, version="1.2.3", programs=None):
         shutil.rmtree(self.out, ignore_errors=True)
         self.out.mkdir()
         assets = []
         for arch, glibc in (("arm64", "2.39"), ("x86_64", "2.41")):
             archive = self.out / f"bluadio-{version}-linux-{arch}.tar.gz"
             program = self.home / arch
-            program.write_text(GH + arch)
+            program.write_bytes((programs or {}).get(arch, elf(MACHINES[arch])))
             with tarfile.open(archive, "w:gz") as tar:
                 tar.add(program, "bluadio")
             asset = {
@@ -341,6 +348,26 @@ def test_archive_without_the_program_is_not_signed(owner, arch):
         result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
         assert result.returncode == 1 and "Not signed" in result.stderr
         assert not (owner.out / "release.json.sig").exists()
+
+
+@pytest.mark.parametrize(
+    ("programs", "arch"),
+    [
+        ({"arm64": elf(62), "x86_64": elf(183)}, "arm64"),
+        ({"arm64": elf(62)}, "arm64"),
+        ({"x86_64": elf(183)}, "x86_64"),
+        ({"x86_64": GH.encode()}, "x86_64"),
+        ({"x86_64": elf(62)[:19]}, "x86_64"),
+        ({"x86_64": b""}, "x86_64"),
+    ],
+)
+def test_program_for_another_processor_is_not_signed(owner, programs, arch):
+    owner.new_key()
+    owner.pack(programs=programs)
+    result = owner.tool("sign", RELEASE_KEY=owner.key.read_text())
+    assert result.returncode == 1
+    assert f"does not hold a program for {arch}" in result.stderr
+    assert not (owner.out / "release.json.sig").exists()
 
 
 def test_only_the_tagged_stable_version_is_signed(owner):
