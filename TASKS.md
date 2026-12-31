@@ -519,6 +519,28 @@ M1–M5 검증 기록
 - [ ] 단계별로 자동 시험과 실기기 결과를 구분해 양쪽 SHA, 버전, 장치·어댑터 조합, 재현 절차와 미검증 범위를 기록한다. 기존 재생·BLE 회귀와 인증·권한·소유권·출력 격리 변경의 독립 리뷰를 마친다.
 - [ ] 출시 전 한·영 설치 및 사용 문서에 지원 조건, 기본값, 첫 설정, 오류 복구, 업데이트·비활성화·제거와 기존 페어링 보존 절차를 반영한다. 진단 자료에서 개인 식별값·PIN·입력 내용·음성을 제외한다.
 
+### S-D1 · S-D2 진행 기록 (PR 1, 독립 리뷰 `APPROVE` · 실기기/H-D1·H-D2 미완료)
+
+- 브랜치 `feat/bluetooth-devices-d1-d2` (기준 `bc88828`). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 6건, P2 8건, P3 6건) → 2차 `REQUEST_CHANGES`(P1 2건, P3 1건) → 3차 최종 확인 **`APPROVE`** 판정.
+- 변경 범위: DB 스키마 v6 → v7(테이블 추가 전용: `devices`, `device_removed`, `device_requests`), `DeviceBackend` 프로토콜([runtime.py](src/bluadio/runtime.py), [cli.py](src/bluadio/cli.py)), BlueZ `Battery1` 구독·일반 장치 작업([bluez.py](src/bluadio/bluez.py)), 수동 배터리 추적([battery.py](src/bluadio/battery.py)), 장치 등록·공유 소유권·재연결 정책·WSS 이벤트([devices.py](src/bluadio/devices.py)), 스캔/프록시/BLE/로컬/API 연동([scans.py](src/bluadio/scans.py), [proxy.py](src/bluadio/proxy.py), [ble.py](src/bluadio/ble.py), [local.py](src/bluadio/local.py), [api.py](src/bluadio/api.py)), `tests/fixtures/v1.json`의 `devices` 섹션 추가 및 런타임 키 동기화, `tests/test_devices.py` 및 `tests/test_devices_bluez.py` 추가.
+- 독립 리뷰 주요 수정:
+  - **P1-1**: 다중 프로필 공유 링크에서 `DisconnectProfile(SINK)` 성공 시 `last_shared_profile_released`를 기록해 `Proxy.drain()`이 전체 `Disconnect` 없이 임대를 `released`로 정리하도록 수정.
+  - **P1-2**: `register()`/`_register_task()`의 어댑터 점유(`audio_busy`) 확인 및 `yield_scan`(`pause` 포함) 추가, `Proxy.device_busy` 연동(`Proxy.acquire()` 포함), `BlueZ.remove()`/`Proxy.pair_task()`/`Proxy.delete()`의 `bond_shared`·`can_remove` 재검사, `pair_device()`/`request()` 정리 시 외부 소유자만 확인하는 `can_remove` 전달, `_external_link_users`/`_external_bond_users`에 `operations`·`local`·`quiet`·`BleProxy.quarantined` 반영.
+  - **P1-3**: `on_session_change()`에서 `_op_tasks`까지 취소하고 세션 철회 시 `explicit_hold` 해제, `api.py`의 모든 `await` 뒤 `authorized()` 재검사.
+  - **P1-4**: `connect`/`disconnect`의 동시 동일 `request_id` 병합(`_inflight`, 예외 회수 콜백 포함), 재시작 후 `unknown` 요청에 `409 outcome_unknown` 반환, `disconnect()` 예외/취소 시 `uncertain_disconnect`·요청 상태 마감, `BlueZ` 어댑터 누락 시 `KeyError` 대신 `Fault("adapter_unavailable")`.
+  - **P1-5**: 무세션 상태 `tick()` 중단, `deferred_busy` 복귀 시 `next_attempt_at` 백오프 보존.
+  - **P1-6**: `BatteryMonitor.observe()`가 미연결/미등록 상태에서 `connection_epoch`를 자동 생성하지 않도록 수정, `BlueZ` `InterfacesRemoved(Battery1)` 및 `Connected=False` 시 tombstone 기록으로 스냅샷 역전·동일 퍼센트 재연결 누락 방지, 버스 재연결 시 `bluez_restarted` 발행 보존.
+  - **P2/P3**: `v1.json` 전체 payload·오류 `recovery` 동기화, 삭제된 `speaker_id`로 인한 영구 `shared_preserved` 해소, `["audio_output", "battery"]` 결합 시 `use_speaker_lease` 거부, 동시 스캔 `include_all` 승격, DB 선기록 및 `503 storage_error` 일관화, 재연결 취소 대기, 동일 리비전 no-op `request_id` 기록, `pair_device` 타임아웃 어댑터 격리, `Local.remove()` 보호, 교차 테이블 `request_id` 충돌 검사.
+- 최종 검증 결과 (`bluadio-check-tmp:latest`, Python 3.14.11, non-root `nobody`, `bluadio` shim):
+  - `ruff format --check .`: **73 files already formatted**
+  - `ruff check .`: **All checks passed**
+  - `mypy --platform linux src`: **Success: no issues found in 25 source files**
+  - `pytest -p no:cacheprovider -q`: **490 passed in 29.82s** (0 failed; `test_devices.py`·`test_devices_bluez.py` 18개 + `update.fit()` v7→v6 다운그레이드 포함)
+- 외부 PR #47 리뷰(기준 `692fe89`) 수정:
+  - **P1**: `disconnect()`/`connect()`/`delete()`에서 `_cancel_reconnect_and_wait()` 호출 전에 `self._op_tasks[device_id]`를 선점하고 `finally`에서 해제하며 `_reconnect_attempt.valid()`에도 `device_id not in self._op_tasks`를 추가해 취소 대기 중 `tick()`의 재연결 재시도를 차단(`test_disconnect_blocks_tick_reconnect_during_cancel_wait`).
+  - **P2**: `_DeviceRecord.state_seq` 및 `BlueZ._device_seqs`를 추가해 `inspect_device()`/`adapters()`/`sync()` 대기 중 라이브 상태 신호가 도착한 경우 오래된 스냅샷의 `connected=True` 덮어쓰기를 폐기(`test_sync_discards_stale_snapshot_after_live_disconnect`).
+- 미검증 범위: `hass-bluadio` `H-D1`·`H-D2` 연동 및 양쪽 `v1.json` 동기화, 실제 BlueZ·실기기 동작.
+
 ### D1–D9 추가 회귀 시험
 
 - [ ] D1–D2 — 재생 중 다른 장치의 재연결 예약, 사용자의 연결 해제, 반복 단절과 BlueZ 조회 실패를 각각 재현한다. 이전 연결의 배터리 보고가 늦게 도착해도 새 연결의 0%를 보존한다.

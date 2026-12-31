@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import secrets
 from collections.abc import Callable
 from contextlib import suppress
@@ -14,7 +15,8 @@ from aiohttp import web
 from yarl import URL
 
 from .ble import BleProxy
-from .bluez import BlueZ
+from .bluez import SINK, BlueZ
+from .devices import DeviceManager
 from .ledger import Fault, require
 from .maintenance import Maintenance
 from .proxy import Proxy
@@ -85,14 +87,49 @@ class Control:
                 has_session=lambda: bool(self.session and self.session.token_hash),
                 epoch=self.epoch,
             )
-            if self.proxy:
-                self.proxy.ble_shared = self.ble.is_shared
+        self.devices: DeviceManager | None = None
+        if runtime.devices and isinstance(runtime.store, Database):
+            self.devices = DeviceManager(
+                runtime.store.identity(),
+                runtime.store,
+                runtime.devices,
+                runtime.clock,
+                has_session=lambda: bool(self.session and self.session.token_hash),
+                is_maintenance=lambda: bool(self.proxy and self.proxy.maintenance),
+                is_adapter_busy=lambda a: bool(
+                    self.proxy and a in self.proxy.audio_busy()
+                ),
+                is_adapter_available=lambda a: bool(
+                    self.proxy and a in self.proxy.scans.radios()
+                ),
+                adapter_role=lambda a: self.ble.adapter_role(a) if self.ble else "dual",
+                external_link_users=self._external_link_users,
+                external_bond_users=self._external_bond_users,
+                find_route_by_key=self._find_route_by_key,
+                find_route_by_sid=self._find_route_by_sid,
+                find_candidate=(
+                    self.proxy.scans.candidate_device if self.proxy else None
+                ),
+                yield_scan=self._yield_scan,
+                has_external_request=lambda rid: bool(
+                    self.proxy and self.proxy.book.request(rid)
+                ),
+                epoch=self.epoch,
+            )
+        if self.proxy:
+            if self.ble or self.devices:
+                self.proxy.ble_shared = self._is_link_shared
+                self.proxy.bond_shared = self._is_bond_shared
+                self.proxy.on_adapters = self._on_adapters
+            if self.devices:
+                self.proxy.device_busy = self.devices.busy_adapters
+            if self.ble:
                 self.proxy.ble_audio_allowed = self.ble.audio_allowed
                 self.proxy.ble_role = self.ble.adapter_role
-                self.proxy.on_adapters = self.ble.refresh_adapters
                 self.proxy.scans.audio_allowed = self.ble.audio_allowed
-            if isinstance(runtime.bluetooth, BlueZ):
-                runtime.bluetooth.shared = self.ble.is_shared
+        if isinstance(runtime.bluetooth, BlueZ) and (self.ble or self.devices):
+            runtime.bluetooth.shared = self._is_link_shared
+            runtime.bluetooth.bond_shared = self._is_bond_shared
 
         self.updates = None
         self.updates_error = "update_unavailable"
@@ -148,6 +185,8 @@ class Control:
         )
         if self.ble:
             await self.ble.on_session_change(authorized=True)
+        if self.devices:
+            await self.devices.on_session_change(authorized=True)
         await self.close(r.app)
         return web.json_response(
             {
@@ -163,18 +202,121 @@ class Control:
         self.runtime.store.save(session)
         self.session = session
 
-    def _is_route_device(self, adapter_id: str, address: str) -> bool:
+    async def _yield_scan(self, adapter_id: str) -> None:
+        if self.proxy:
+            self.proxy.scans.pause(adapter_id)
+            await self.proxy.yield_scan(adapter_id)
+
+    async def _on_adapters(self, adapters: dict[str, dict]) -> None:
+        if self.ble:
+            with suppress(Exception):
+                async with asyncio.timeout(5):
+                    await self.ble.refresh_adapters(adapters)
+        if self.devices:
+            with suppress(Exception):
+                async with asyncio.timeout(5):
+                    await self.devices.sync(adapters)
+
+    def _has_route_device(self, adapter_id: str, address: str) -> bool:
         if not self.proxy:
             return False
         rows = self.proxy.db.execute(
             "SELECT body, address FROM routes WHERE upper(address)=?",
             (address.upper(),),
         ).fetchall()
-        import json
-
         return any(
             json.loads(body).get("adapter_id") == adapter_id for body, _addr in rows
         )
+
+    def _is_route_device(self, adapter_id: str, address: str) -> bool:
+        return self._has_route_device(adapter_id, address) or bool(
+            self.devices and self.devices.is_bond_shared(adapter_id, address)
+        )
+
+    def _is_link_shared(self, adapter_id: str, address: str) -> bool:
+        return bool(
+            (self.ble and self.ble.is_shared(adapter_id, address))
+            or (self.devices and self.devices.is_link_held(adapter_id, address))
+        )
+
+    def _is_bond_shared(self, adapter_id: str, address: str) -> bool:
+        return bool(
+            (self.ble and self.ble.is_shared(adapter_id, address))
+            or (self.devices and self.devices.is_bond_shared(adapter_id, address))
+        )
+
+    def _external_link_users(self, adapter_id: str, address: str) -> set[str] | None:
+        users: set[str] = set()
+        target = address.upper()
+        if self.proxy:
+            for lease in self.proxy.book.live():
+                if lease.get("adapter_id") != adapter_id:
+                    continue
+                sid = lease.get("speaker_id")
+                if sid:
+                    row = self.proxy.db.execute(
+                        "SELECT address FROM routes WHERE sid=?", (sid,)
+                    ).fetchone()
+                    if row and str(row[0]).upper() == target:
+                        users.add("audio_output")
+                op_row = self.proxy.db.execute(
+                    "SELECT address FROM operations WHERE lid=?", (lease["lease_id"],)
+                ).fetchone()
+                if op_row and str(op_row[0]).upper() == target:
+                    users.add("audio_output")
+            if adapter_id in self.proxy.local:
+                users.add("local_audio")
+            if (
+                self.proxy.runtime.quiet
+                and not adapter_id.startswith("pw-")
+                and self.proxy.linked(adapter_id, target)
+                and not self.proxy.runtime.quiet(adapter_id, target)
+            ):
+                users.add("external_audio")
+        if self.ble and self.ble.is_shared(adapter_id, target):
+            users.add("ble_proxy")
+        return users
+
+    def _external_bond_users(self, adapter_id: str, address: str) -> set[str] | None:
+        users: set[str] = set()
+        target = address.upper()
+        if self._has_route_device(adapter_id, target):
+            users.add("audio_output")
+        if self.proxy:
+            for lease in self.proxy.book.live():
+                if lease.get("adapter_id") != adapter_id:
+                    continue
+                op_row = self.proxy.db.execute(
+                    "SELECT address FROM operations WHERE lid=?", (lease["lease_id"],)
+                ).fetchone()
+                if op_row and str(op_row[0]).upper() == target:
+                    users.add("audio_output")
+        if (self.ble and self.ble.is_shared(adapter_id, target)) or (
+            isinstance(self.runtime.store, Database)
+            and self.runtime.store.has_ble_bond(adapter_id, target)
+        ):
+            users.add("ble_proxy")
+        return users
+
+    def _find_route_by_key(self, device_key: str) -> dict | None:
+        if not self.proxy:
+            return None
+        row = self.proxy.db.execute(
+            "SELECT body, address FROM routes WHERE device=?", (device_key,)
+        ).fetchone()
+        if not row:
+            return None
+        return {**json.loads(row[0]), "address": row[1]}
+
+    def _find_route_by_sid(self, speaker_id: str) -> dict | None:
+        if not self.proxy:
+            return None
+        row = self.proxy.db.execute(
+            "SELECT body, address FROM routes WHERE sid=?", (speaker_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return {**json.loads(row[0]), "address": row[1]}
 
     async def revoke(self) -> None:
         self.attempts = 0
@@ -186,6 +328,8 @@ class Control:
             self.persist(replace(self.session, token_hash=""))
         if self.ble:
             await self.ble.revoke()
+        if self.devices:
+            await self.devices.revoke()
         await self.disconnect_clients()
 
     async def disconnect_clients(self) -> None:
@@ -203,6 +347,8 @@ class Control:
         )
         if self.ble:
             capabilities.append("ble_proxy")
+        if self.devices:
+            capabilities.extend(["bluetooth_devices", "battery"])
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
@@ -336,6 +482,8 @@ class Control:
                 self.enabled,
                 bool(self.clients and self.session and self.session.token_hash),
             )
+            if self.devices:
+                self.devices.tick()
             await asyncio.sleep(0.2)
 
     async def shutdown(self, app: web.Application) -> None:
@@ -346,6 +494,8 @@ class Control:
             await self.updates.close()
         if self.ble:
             await self.ble.stop()
+        if self.devices:
+            await self.devices.stop()
         await self.close(app)
         if self.proxy:
             await self.proxy.radio.close()
@@ -422,6 +572,68 @@ class Control:
                 payload["request_id"] = b["request_id"]
             return web.json_response(payload, status=fault.status)
 
+    async def devices_http(self, r: web.Request) -> web.StreamResponse:
+        if not self.authorized(r):
+            return error(401, "unauthorized")
+        if not self.devices:
+            return error(404, "not_found")
+        if r.path == "/v1/devices/events":
+            return await self.devices.handle_ws(
+                r, authorized=lambda: self.authorized(r)
+            )
+        b: dict = {}
+        try:
+            if r.method in ("POST", "PUT"):
+                data = await r.json()
+                require(isinstance(data, dict))
+                b = data
+            if not self.authorized(r) or not self.session:
+                return error(401, "unauthorized")
+            method = r.method
+            ident = r.match_info.get("id", "")
+            if r.path == "/v1/devices":
+                if method == "GET":
+                    return web.json_response(self.devices.list_devices())
+                return web.json_response(self.devices.register(b), status=202)
+            if r.path.endswith("/connect"):
+                res = await self.devices.connect(ident, b)
+                if not self.authorized(r) or not self.session:
+                    return error(401, "unauthorized")
+                return web.json_response(res)
+            if r.path.endswith("/disconnect"):
+                res = await self.devices.disconnect(ident, b)
+                if not self.authorized(r) or not self.session:
+                    return error(401, "unauthorized")
+                return web.json_response(res)
+            if r.path.endswith("/config"):
+                return web.json_response(self.devices.update_config(ident, b))
+            if method == "GET":
+                return web.json_response(self.devices.get_device(ident))
+            if method == "DELETE":
+                unpair = r.query.get("unpair", "false")
+                confirm = r.query.get("confirm_shared", "false")
+                require(unpair in ("true", "false") and confirm in ("true", "false"))
+                req_id = r.query.get("request_id")
+                res = await self.devices.delete(
+                    ident,
+                    unpair=unpair == "true",
+                    confirm_shared=confirm == "true",
+                    request_id=req_id,
+                )
+                if not self.authorized(r) or not self.session:
+                    return error(401, "unauthorized")
+                return web.json_response(res)
+            raise Fault("not_found", 404)
+        except (ValueError, KeyError, TypeError, Fault) as exc:
+            fault = exc if isinstance(exc, Fault) else Fault("invalid_argument", 422)
+            payload: dict = {"error_code": fault.code, "retryable": fault.retryable}
+            if fault.recovery:
+                payload["recovery"] = fault.recovery
+            req_id = b.get("request_id") or r.query.get("request_id")
+            if isinstance(req_id, str) and len(req_id) == 36:
+                payload["request_id"] = req_id
+            return web.json_response(payload, status=fault.status)
+
     async def service(self, r: web.Request) -> web.Response:
         if not self.authorized(r):
             return error(401, "unauthorized")
@@ -450,6 +662,8 @@ class Control:
                 match = match[1:-1]
             if resource == "requests":
                 result = p.book.request(ident)
+                if not result and self.devices:
+                    result = self.devices.request(ident)
                 if not result:
                     raise Fault("not_found", 404)
                 return web.json_response(result)
@@ -467,6 +681,10 @@ class Control:
                 return web.json_response(self.updates.request(b), status=202)
             if resource == "scans":
                 if method == "POST":
+                    scope = b.get("scope", "audio")
+                    require(scope in ("audio", "devices"))
+                    if scope == "devices" and not self.devices:
+                        raise Fault("not_found", 404)
                     wanted = set(p.scans.adapters)
                     if "adapter_id" in b:
                         wanted &= {b["adapter_id"]}
@@ -479,42 +697,77 @@ class Control:
                         await p.wake(p.off() & wanted)
                         if not self.authorized(r) or not self.session:
                             return error(401, "unauthorized")
-                    available = p.scans.available() & wanted
+                    available = (
+                        p.scans.radios() if scope == "devices" else p.scans.available()
+                    ) & wanted
                     require(available, "adapter_unavailable", 409)
                     if not available - p.busy():
                         for a in available & p.parting.keys():
                             await p.parted(a)
                         if not self.authorized(r) or not self.session:
                             return error(401, "unauthorized")
-                        available = p.scans.available() & wanted
+                        available = (
+                            p.scans.radios()
+                            if scope == "devices"
+                            else p.scans.available()
+                        ) & wanted
                     require(available - p.busy(), "busy", 409)
                     remaining = deadline - self.runtime.clock()
                     bonded: list[tuple[str, str, str, bool]] = []
+                    bonded_dev: list[dict] = []
                     if remaining > 0 and p.scans.radios() & available:
                         try:
                             async with asyncio.timeout(min(3, remaining)):
-                                bonded = await p.radio.bonded()
+                                if scope == "devices" and self.devices:
+                                    bonded_dev = (
+                                        await self.devices.backend.bonded_devices()
+                                    )
+                                else:
+                                    bonded = await p.radio.bonded()
                         except Exception:
                             bonded = []
+                            bonded_dev = []
                     if not self.authorized(r) or not self.session:
                         return error(401, "unauthorized")
-                    available = p.scans.available() & wanted
+                    available = (
+                        p.scans.radios() if scope == "devices" else p.scans.available()
+                    ) & wanted
                     require(available, "adapter_unavailable", 409)
                     targets = available - p.busy()
-                    scan_id = p.scans.start(targets)
-                    for a, address, name, _ in bonded:
-                        if a in targets:
-                            with suppress(Fault):
-                                p.scans.observe(
-                                    a,
-                                    {
-                                        "address": address,
-                                        "name": name,
-                                        "sink": True,
-                                        "paired": True,
-                                    },
-                                    only=scan_id,
-                                )
+                    scan_id = p.scans.start(targets, scope=scope)
+                    if scope == "devices":
+                        for item in bonded_dev:
+                            if item["adapter_id"] in targets:
+                                uuids = list(item.get("uuids", []))
+                                with suppress(Fault):
+                                    p.scans.observe(
+                                        item["adapter_id"],
+                                        {
+                                            "address": item["address"],
+                                            "name": item.get("name", ""),
+                                            "sink": SINK in [u.lower() for u in uuids],
+                                            "uuids": uuids,
+                                            "battery": bool(
+                                                item.get("battery_available")
+                                            ),
+                                            "paired": True,
+                                        },
+                                        only=scan_id,
+                                    )
+                    else:
+                        for a, address, name, _ in bonded:
+                            if a in targets:
+                                with suppress(Fault):
+                                    p.scans.observe(
+                                        a,
+                                        {
+                                            "address": address,
+                                            "name": name,
+                                            "sink": True,
+                                            "paired": True,
+                                        },
+                                        only=scan_id,
+                                    )
                     return web.json_response({"scan_id": scan_id}, status=202)
                 if method == "GET":
                     return web.json_response(p.scans.result(ident))
@@ -547,7 +800,18 @@ class Control:
             if resource == "pairings":
                 if method == "POST":
                     return web.json_response(p.pair(b, match), status=202)
-                result = p.job(ident)
+                try:
+                    result = p.job(ident)
+                except Fault as exc:
+                    if exc.code == "not_found" and self.devices:
+                        dev_job = self.devices.job(ident)
+                        if dev_job is not None:
+                            if method == "DELETE" and dev_job["status"] == "pending":
+                                dev_job = await self.devices.cancel_job(ident)
+                                if not self.authorized(r) or not self.session:
+                                    return error(401, "unauthorized")
+                            return web.json_response(dev_job)
+                    raise
                 if method == "DELETE" and result["status"] == "pending":
                     lid = result["lease_id"]
                     lease = p.book.get(lid)
@@ -608,6 +872,15 @@ class Control:
         )
         for op in ("read", "write", "notify", "pair", "clear-cache"):
             app.router.add_post(f"/v1/ble/connections/{{handle}}/{op}", self.ble_http)
+        # Register /v1/devices/events before /v1/devices/{id}.
+        app.router.add_get("/v1/devices", self.devices_http, allow_head=False)
+        app.router.add_post("/v1/devices", self.devices_http)
+        app.router.add_get("/v1/devices/events", self.devices_http, allow_head=False)
+        app.router.add_get("/v1/devices/{id}", self.devices_http, allow_head=False)
+        app.router.add_delete("/v1/devices/{id}", self.devices_http)
+        app.router.add_post("/v1/devices/{id}/connect", self.devices_http)
+        app.router.add_post("/v1/devices/{id}/disconnect", self.devices_http)
+        app.router.add_put("/v1/devices/{id}/config", self.devices_http)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
         return app

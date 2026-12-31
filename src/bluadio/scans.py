@@ -2,12 +2,15 @@
 
 import asyncio
 import hmac
+import inspect
 import math
 import re
 from collections.abc import Callable
 from functools import partial
+from typing import Any, cast
 from uuid import uuid4
 
+from .bluez import BATTERY_SERVICE, SINK
 from .ledger import Fault, require
 from .runtime import Bluetooth, Session
 
@@ -61,9 +64,15 @@ class Scans:
         session = self.session()
         if not session or not session.token_hash or a not in self.available():
             return
-        if not obs.get("sink") and not obs.get("audio"):
-            return
         wired = a.startswith("pw-")
+        is_audio = bool(obs.get("sink") or obs.get("audio"))
+        matching = [
+            (sid, s)
+            for sid, s in self.scans.items()
+            if (only is None or sid == only) and a in s["running"]
+        ]
+        if not matching:
+            return
         address = a if wired else obs["address"].upper()
         device = (
             hmac.digest(
@@ -72,11 +81,24 @@ class Scans:
             if wired
             else device_key(session.secret, address)
         )
-        for sid, s in self.scans.items():
-            if (only is not None and sid != only) or a not in s["running"]:
+        uuids = [str(u).lower() for u in obs.get("uuids", [])]
+        detected: list[str] = []
+        if obs.get("sink") or SINK in uuids:
+            detected.append("audio_output")
+        if obs.get("battery") or BATTERY_SERVICE in uuids:
+            detected.append("battery")
+        for sid, s in matching:
+            scope = s.get("scope", "audio")
+            if scope == "audio" and not is_audio:
+                continue
+            if scope == "devices" and wired:
                 continue
             cid = s["ids"].setdefault((a, device), str(uuid4()))
             previous = self.found.get(cid, {}).get("data", {})
+            if scope == "devices":
+                capability = "a2dp_sink" if obs.get("sink") else "bluetooth_device"
+            else:
+                capability = "a2dp_sink" if obs.get("sink") else "unknown"
             data = {
                 "scan_id": sid,
                 "candidate_id": cid,
@@ -84,8 +106,13 @@ class Scans:
                 "adapter_id": a,
                 "name": obs.get("name") or "Bluetooth",
                 "address_suffix": address[-5:],
-                "capability": "a2dp_sink" if obs.get("sink") else "unknown",
+                "capability": capability,
             }
+            if scope == "devices":
+                merged = sorted(
+                    set(previous.get("detected_capabilities", [])) | set(detected)
+                )
+                data["detected_capabilities"] = merged
             if wired:
                 data.update(
                     capability="local_output",
@@ -121,12 +148,33 @@ class Scans:
         )
         return c["address"]
 
-    async def run(self, a: str) -> None:
+    def candidate_device(self, b: dict) -> tuple[str, dict]:
+        c = self.found.get(b["candidate_id"])
+        if not c or c["expires"] <= self.clock():
+            raise Fault("candidate_expired")
+        d = c["data"]
+        require(
+            d["scan_id"] == b["scan_id"]
+            and d["adapter_id"] == b["adapter_id"]
+            and d["device_key"] == b["device_key"],
+            "candidate_expired",
+            409,
+        )
+        return c["address"], dict(d)
+
+    async def run(self, a: str, *, include_all: bool = False) -> None:
         try:
             async with asyncio.timeout(30):
-                await self.radio.scan(
-                    a, lambda observation: self.observe(a, observation)
-                )
+                scan_fn = self.radio.scan
+                params = inspect.signature(scan_fn).parameters
+                if include_all and "include_all" in params:
+                    await cast(Any, scan_fn)(
+                        a,
+                        lambda observation: self.observe(a, observation),
+                        include_all=True,
+                    )
+                else:
+                    await scan_fn(a, lambda observation: self.observe(a, observation))
         except TimeoutError:
             pass
         except Exception:
@@ -138,26 +186,41 @@ class Scans:
                 s["running"].discard(a)
             self.tasks.pop(a, None)
 
-    def start(self, adapters: set[str], auto: bool = False) -> str:
+    def _sync_include_all(self, a: str) -> None:
+        if a in self.tasks and hasattr(self.radio, "set_scan_include_all"):
+            need = any(
+                s.get("scope") == "devices" and a in s["running"]
+                for s in self.scans.values()
+            )
+            self.radio.set_scan_include_all(a, need)
+
+    def start(
+        self, adapters: set[str], auto: bool = False, *, scope: str = "audio"
+    ) -> str:
         require(adapters, "busy", 409)
         sid = str(uuid4())
         self.scans[sid] = {
             "running": set(adapters),
             "auto": auto,
+            "scope": scope,
             "end": self.clock() + (10 if auto else 30),
             "ids": {},
             "failed": False,
         }
+        include_all = scope == "devices"
         for a in adapters:
             if a.startswith("pw-"):
-                self.observe(
-                    a, {"sink": True, "name": self.adapters[a]["name"]}, only=sid
-                )
+                if scope == "audio":
+                    self.observe(
+                        a, {"sink": True, "name": self.adapters[a]["name"]}, only=sid
+                    )
                 self.scans[sid]["running"].discard(a)
             elif a not in self.tasks:
-                task = asyncio.create_task(self.run(a))
+                task = asyncio.create_task(self.run(a, include_all=include_all))
                 self.tasks[a] = task
                 task.add_done_callback(partial(self.done, a))
+            else:
+                self._sync_include_all(a)
         return sid
 
     def done(self, a: str, t: asyncio.Task) -> None:
@@ -198,6 +261,8 @@ class Scans:
                 a in s["running"] for s in self.scans.values()
             ):
                 t.cancel()
+            else:
+                self._sync_include_all(a)
 
     def pause(self, a: str) -> None:
         for s in self.scans.values():

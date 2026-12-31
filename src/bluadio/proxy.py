@@ -84,6 +84,8 @@ class Proxy:
         self.parting: dict[str, asyncio.Event] = {}  # Adapters ending one now.
         self.missed = 0  # Refreshes in a row that BlueZ did not answer.
         self.ble_shared: Callable[[str, str], bool] | None = None
+        self.bond_shared: Callable[[str, str], bool] | None = None
+        self.device_busy: Callable[[], set[str]] | None = None
         self.ble_audio_allowed: Callable[[str], bool] | None = None
         self.ble_role: Callable[[str], str] | None = None
         self.on_adapters: Callable[[dict[str, dict]], object] | None = None
@@ -294,6 +296,8 @@ class Proxy:
             self.removing.add(a)  # No playback may start on it meanwhile.
             self.parting[a] = asyncio.Event()
             try:
+                if self.ble_shared and self.ble_shared(a, address):
+                    continue
                 with suppress(Fault, TimeoutError):
                     async with asyncio.timeout(PARTING):
                         if await self.radio.disconnect(a, address):
@@ -354,11 +358,15 @@ class Proxy:
                 self.wakes[a] -= 1
             await self.wake(due)
 
-    def busy(self) -> set[str]:
+    def audio_busy(self) -> set[str]:
         if self.maintenance:
             return set(self.scans.adapters)
         live = {x["adapter_id"] for x in self.book.live()}
         return live | self.removing | self.local
+
+    def busy(self) -> set[str]:
+        extra = self.device_busy() if self.device_busy else set()
+        return self.audio_busy() | extra
 
     def tick(self, enabled: bool, subscribed: bool) -> None:
         for lease in self.book.live():
@@ -451,7 +459,8 @@ class Proxy:
 
     def acquire(self, b: dict, controller: str) -> dict:
         # A repeated request still gets its recorded result from the ledger.
-        borrowed = b.get("adapter_id") in self.local
+        extra = self.device_busy() if self.device_busy else set()
+        borrowed = b.get("adapter_id") in (self.local | extra)
         if (self.maintenance or borrowed) and not self.book.request(b["request_id"]):
             raise Fault("busy")
         lease = self.book.acquire(b, controller, self.scans.available() - self.removing)
@@ -554,7 +563,15 @@ class Proxy:
             if not keep and not lease["adapter_id"].startswith("pw-"):
                 async with asyncio.timeout(12):
                     if not await self.radio.disconnect(lease["adapter_id"], address):
-                        return
+                        shared_ok = bool(
+                            self.ble_shared
+                            and self.ble_shared(lease["adapter_id"], address)
+                        ) and (
+                            lease["adapter_id"],
+                            address.upper(),
+                        ) in getattr(self.radio, "last_shared_profile_released", ())
+                        if not shared_ok:
+                            return
             self.released(lid)
             if lid in self.stopping:
                 self.finish_command(*self.stopping.pop(lid), None)
@@ -725,12 +742,12 @@ class Proxy:
                     "SELECT 1 FROM radio_pending WHERE lid=? AND boot IN (?, '')",
                     (lid, self.boot),
                 ).fetchone()
-                if made and not quarantined:
+                if made and not quarantined and not self._is_bond_shared(a, address):
                     try:
                         with self.pending(lid):
                             await self.radio.remove(a, address)
                     except Fault as cleanup:
-                        if cleanup.code != "bond_missing":
+                        if cleanup.code not in ("bond_missing", "shared_device"):
                             with self.db:
                                 self.book.finish(rid, "failed", "bond_cleanup_failed")
                     except Exception:
@@ -828,7 +845,7 @@ class Proxy:
         address, owned = self.db.execute(
             "SELECT address,owned FROM routes WHERE sid=?", (sid,)
         ).fetchone()
-        shared = bool(self.ble_shared and self.ble_shared(a, address))
+        shared = self._is_bond_shared(a, address)
         result = {
             "unpair_status": "not_requested"
             if not unpair
@@ -848,8 +865,15 @@ class Proxy:
         if unpair and owned and not shared:
             self.removing.add(a)
             try:
-                await self.radio.remove(a, address)
-                result["unpair_status"] = "succeeded"
+                if self._is_bond_shared(a, address):
+                    result["unpair_status"] = "shared_preserved"
+                else:
+                    await self.radio.remove(a, address)
+                    result["unpair_status"] = "succeeded"
+            except Fault as exc:
+                result["unpair_status"] = (
+                    "shared_preserved" if exc.code == "shared_device" else "failed"
+                )
             except Exception:
                 result["unpair_status"] = "failed"
             finally:
@@ -860,6 +884,12 @@ class Proxy:
                     (json.dumps(result), match),
                 )
         return result
+
+    def _is_bond_shared(self, adapter: str, address: str) -> bool:
+        return bool(
+            (self.ble_shared and self.ble_shared(adapter, address))
+            or (self.bond_shared and self.bond_shared(adapter, address))
+        )
 
     def command(self, sid: str, b: dict) -> dict:
         rid = uuid(b["request_id"])

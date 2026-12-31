@@ -1181,5 +1181,474 @@
         }
       }
     ]
+  },
+  "devices": {
+    "capabilities": [
+      "bluetooth_devices",
+      "battery"
+    ],
+    "http": {
+      "POST /v1/scans (devices)": {
+        "body": {
+          "adapter_id": "adapter-demo",
+          "scope": "devices"
+        },
+        "status": 202,
+        "response": {
+          "scan_id": "00000000-0000-4000-8000-000000000009"
+        }
+      },
+      "GET /v1/devices": {
+        "body": null,
+        "status": 200,
+        "response": {
+          "devices": [
+            {
+              "device_id": "00000000-0000-4000-8000-000000000020",
+              "device_key": "abababababababababababababababababababababababababababababababab",
+              "adapter_id": "adapter-demo",
+              "speaker_id": "00000000-0000-4000-8000-000000000003",
+              "name": "Demo Headset",
+              "device_name": "Demo Headset",
+              "display_name": null,
+              "address_suffix": "AB:CD",
+              "paired": true,
+              "connected": true,
+              "connection_epoch": "00000000-0000-4000-8000-000000000021",
+              "profiles": {
+                "audio_output": "connected",
+                "battery": "available"
+              },
+              "capabilities": [
+                "audio_output",
+                "battery"
+              ],
+              "enabled_features": [
+                "battery"
+              ],
+              "config_revision": 1,
+              "reconnect_policy": "off",
+              "reconnect_state": "idle",
+              "input_allowlist": [],
+              "battery": {
+                "percentage": 80,
+                "source": "bluez_battery1",
+                "available": true,
+                "connection_epoch": "00000000-0000-4000-8000-000000000021"
+              }
+            }
+          ]
+        }
+      },
+      "GET /v1/devices/{device_id}": {
+        "body": null,
+        "status": 200,
+        "response": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "speaker_id": "00000000-0000-4000-8000-000000000003",
+          "name": "Demo Headset",
+          "device_name": "Demo Headset",
+          "display_name": null,
+          "address_suffix": "AB:CD",
+          "paired": true,
+          "connected": true,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "profiles": {
+            "audio_output": "connected",
+            "battery": "available"
+          },
+          "capabilities": [
+            "audio_output",
+            "battery"
+          ],
+          "enabled_features": [
+            "battery"
+          ],
+          "config_revision": 1,
+          "reconnect_policy": "off",
+          "reconnect_state": "idle",
+          "input_allowlist": [],
+          "battery": {
+            "percentage": 80,
+            "source": "bluez_battery1",
+            "available": true,
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          }
+        }
+      },
+      "POST /v1/devices": {
+        "body": {
+          "request_id": "00000000-0000-4000-8000-000000000022",
+          "scan_id": "00000000-0000-4000-8000-000000000009",
+          "candidate_id": "00000000-0000-4000-8000-00000000000a",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "enabled_features": [
+            "battery"
+          ],
+          "reconnect_policy": "off"
+        },
+        "status": 202,
+        "response": {
+          "job_id": "00000000-0000-4000-8000-000000000023",
+          "request_id": "00000000-0000-4000-8000-000000000022"
+        }
+      },
+      "DELETE /v1/devices/{device_id}": {
+        "body": null,
+        "status": 200,
+        "response": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "unpair_status": "shared_preserved"
+        }
+      },
+      "POST /v1/devices/{device_id}/connect": {
+        "body": {
+          "request_id": "00000000-0000-4000-8000-000000000024",
+          "features": [
+            "battery"
+          ]
+        },
+        "status": 200,
+        "response": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "speaker_id": "00000000-0000-4000-8000-000000000003",
+          "name": "Demo Headset",
+          "device_name": "Demo Headset",
+          "display_name": null,
+          "address_suffix": "AB:CD",
+          "paired": true,
+          "connected": true,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "profiles": {
+            "audio_output": "connected",
+            "battery": "available"
+          },
+          "capabilities": [
+            "audio_output",
+            "battery"
+          ],
+          "enabled_features": [
+            "battery"
+          ],
+          "config_revision": 1,
+          "reconnect_policy": "off",
+          "reconnect_state": "idle",
+          "input_allowlist": [],
+          "battery": {
+            "percentage": 80,
+            "source": "bluez_battery1",
+            "available": true,
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          }
+        }
+      },
+      "POST /v1/devices/{device_id}/disconnect": {
+        "body": {
+          "request_id": "00000000-0000-4000-8000-000000000025"
+        },
+        "status": 200,
+        "response": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "speaker_id": "00000000-0000-4000-8000-000000000003",
+          "name": "Demo Headset",
+          "device_name": "Demo Headset",
+          "display_name": null,
+          "address_suffix": "AB:CD",
+          "paired": true,
+          "connected": false,
+          "connection_epoch": null,
+          "profiles": {
+            "audio_output": "disconnected",
+            "battery": "unavailable"
+          },
+          "capabilities": [
+            "audio_output",
+            "battery"
+          ],
+          "enabled_features": [
+            "battery"
+          ],
+          "config_revision": 1,
+          "reconnect_policy": "off",
+          "reconnect_state": "idle",
+          "input_allowlist": [],
+          "battery": {
+            "percentage": null,
+            "source": null,
+            "available": false,
+            "connection_epoch": null
+          }
+        }
+      },
+      "PUT /v1/devices/{device_id}/config": {
+        "body": {
+          "request_id": "00000000-0000-4000-8000-000000000026",
+          "config_revision": 2,
+          "enabled_features": [
+            "battery"
+          ],
+          "reconnect_policy": "auto",
+          "input_allowlist": []
+        },
+        "status": 200,
+        "response": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "speaker_id": "00000000-0000-4000-8000-000000000003",
+          "name": "Demo Headset",
+          "device_name": "Demo Headset",
+          "display_name": null,
+          "address_suffix": "AB:CD",
+          "paired": true,
+          "connected": true,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "profiles": {
+            "audio_output": "connected",
+            "battery": "available"
+          },
+          "capabilities": [
+            "audio_output",
+            "battery"
+          ],
+          "enabled_features": [
+            "battery"
+          ],
+          "config_revision": 2,
+          "reconnect_policy": "auto",
+          "reconnect_state": "idle",
+          "input_allowlist": [],
+          "battery": {
+            "percentage": 80,
+            "source": "bluez_battery1",
+            "available": true,
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          }
+        }
+      },
+      "GET /v1/pairings/{job_id} (device)": {
+        "body": null,
+        "status": 200,
+        "response": {
+          "kind": "device_registration",
+          "status": "succeeded",
+          "error_code": null,
+          "job_id": "00000000-0000-4000-8000-000000000023",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "speaker_id": "00000000-0000-4000-8000-000000000003"
+        }
+      },
+      "GET /v1/devices/events": {
+        "body": null,
+        "status": 101,
+        "response": null
+      }
+    },
+    "events": [
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 1,
+        "device_id": null,
+        "type": "device.snapshot",
+        "data": {
+          "devices": []
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 2,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "device.connected",
+        "data": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "speaker_id": "00000000-0000-4000-8000-000000000003",
+          "name": "Demo Headset",
+          "device_name": "Demo Headset",
+          "display_name": null,
+          "address_suffix": "AB:CD",
+          "paired": true,
+          "connected": true,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "profiles": {
+            "audio_output": "connected",
+            "battery": "available"
+          },
+          "capabilities": [
+            "audio_output",
+            "battery"
+          ],
+          "enabled_features": [
+            "battery"
+          ],
+          "config_revision": 1,
+          "reconnect_policy": "off",
+          "reconnect_state": "idle",
+          "input_allowlist": [],
+          "battery": {
+            "percentage": 80,
+            "source": "bluez_battery1",
+            "available": true,
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          }
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 3,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "battery.changed",
+        "data": {
+          "percentage": 0,
+          "source": "bluez_battery1",
+          "available": true,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021"
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 4,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "battery.changed",
+        "data": {
+          "percentage": null,
+          "source": null,
+          "available": false,
+          "connection_epoch": null
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 5,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "device.capabilities_changed",
+        "data": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "speaker_id": "00000000-0000-4000-8000-000000000003",
+          "name": "Demo Headset",
+          "device_name": "Demo Headset",
+          "display_name": null,
+          "address_suffix": "AB:CD",
+          "paired": true,
+          "connected": true,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "profiles": {
+            "audio_output": "connected",
+            "battery": "available"
+          },
+          "capabilities": [
+            "audio_output",
+            "battery"
+          ],
+          "enabled_features": [
+            "battery"
+          ],
+          "config_revision": 2,
+          "reconnect_policy": "auto",
+          "reconnect_state": "idle",
+          "input_allowlist": [],
+          "battery": {
+            "percentage": 80,
+            "source": "bluez_battery1",
+            "available": true,
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          }
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 6,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "device.disconnected",
+        "data": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "reason": "link_lost"
+        }
+      }
+    ],
+    "errors": [
+      {
+        "status": 409,
+        "response": {
+          "error_code": "already_registered",
+          "retryable": false,
+          "recovery": "Update or remove the existing device before registering again."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "shared_device",
+          "retryable": false,
+          "recovery": "Shared with audio_output. Pass confirm_shared=true to remove only this device record."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "device_in_use",
+          "retryable": false,
+          "recovery": "Link is in use by: audio_output. Stop active features and retry."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "unsupported_feature",
+          "retryable": false,
+          "recovery": "Supported features in this build: audio_output, battery."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "stale_revision",
+          "retryable": false
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "request_conflict",
+          "retryable": false
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "use_speaker_lease",
+          "retryable": false,
+          "recovery": "Use POST /v1/leases for speaker audio output connections."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "outcome_unknown",
+          "retryable": false
+        }
+      },
+      {
+        "status": 503,
+        "response": {
+          "error_code": "storage_error",
+          "retryable": true,
+          "recovery": "Check disk space and database permissions, then retry."
+        }
+      }
+    ]
   }
 }

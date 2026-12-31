@@ -1,0 +1,1659 @@
+"""Common Bluetooth device registration, shared ownership, reconnect, and WSS events.
+
+All ownership transitions occur synchronously on the service event loop before
+awaiting the Bluetooth backend. Never expose raw Bluetooth addresses in HTTP
+responses, WebSocket events, errors, or logs.
+"""
+
+import asyncio
+import json
+import sqlite3
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from aiohttp import web
+
+from .battery import BatteryMonitor
+from .bluez import BATTERY_SERVICE, SINK
+from .ledger import Fault, integer, key, require, signature, uuid
+from .runtime import Database, DeviceBackend
+
+SUPPORTED_FEATURES = ("audio_output", "battery")
+RECONNECT_POLICIES = ("off", "auto")
+RECONNECT_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
+FLAP_WINDOW_S = 60.0
+FLAP_LIMIT = 3
+DEVICE_WS_QUEUE_SIZE = 256
+STORAGE_RECOVERY = "Check disk space and database permissions, then retry."
+
+
+def _alias(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 256:
+        raise Fault("invalid_argument", 422)
+    return value.strip() or None
+
+
+def _features_list(value: object, *, default: list[str] | None = None) -> list[str]:
+    if value is None:
+        return list(default) if default is not None else []
+    require(isinstance(value, list))
+    assert isinstance(value, list)
+    result: list[str] = []
+    for item in value:
+        require(isinstance(item, str))
+        if item not in SUPPORTED_FEATURES:
+            raise Fault(
+                "unsupported_feature",
+                409,
+                recovery=f"Supported features in this build: {', '.join(SUPPORTED_FEATURES)}.",
+            )
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def _allowlist(value: object, *, default: list[str] | None = None) -> list[str]:
+    if value is None:
+        return list(default) if default is not None else []
+    require(isinstance(value, list) and len(value) <= 64)
+    assert isinstance(value, list)
+    result: list[str] = []
+    for item in value:
+        require(isinstance(item, str) and 0 < len(item) <= 64)
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def _capabilities_from_info(
+    uuids: list[str], *, battery_available: bool = False
+) -> list[str]:
+    caps: list[str] = []
+    lower = {str(u).lower() for u in uuids}
+    if SINK in lower:
+        caps.append("audio_output")
+    if battery_available or BATTERY_SERVICE in lower:
+        caps.append("battery")
+    return sorted(caps)
+
+
+def _storage_fault(exc: BaseException) -> Fault:
+    return Fault(
+        "storage_error",
+        503,
+        retryable=True,
+        recovery=STORAGE_RECOVERY,
+    )
+
+
+@dataclass
+class _DeviceRecord:
+    device_id: str
+    device_key: str
+    adapter_id: str
+    address: str
+    speaker_id: str | None
+    owned: bool
+    config_revision: int
+    device_name: str
+    display_name: str | None
+    enabled_features: list[str]
+    reconnect_policy: str
+    input_allowlist: list[str]
+    paired: bool | None = True
+    connected: bool = False
+    connection_epoch: str | None = None
+    capabilities: list[str] = field(default_factory=list)
+    uuids: list[str] = field(default_factory=list)
+    explicit_hold: bool = False
+    uncertain_disconnect: bool = False
+    user_disconnected: bool = False
+    reconnect_state: str = "idle"
+    reconnect_failures: int = 0
+    next_attempt_at: float = 0.0
+    disconnect_times: list[float] = field(default_factory=list)
+    state_seq: int = 0
+
+
+@dataclass
+class _DeviceClient:
+    stream_id: str
+    queue: deque[dict] = field(default_factory=deque)
+    wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    sequence: int = 0
+    sender: asyncio.Task | None = None
+
+
+class DeviceManager:
+    """Manages common Bluetooth device registrations, passive battery, and events."""
+
+    def __init__(
+        self,
+        bridge_id: str,
+        store: Database,
+        backend: DeviceBackend,
+        clock: Callable[[], float],
+        *,
+        has_session: Callable[[], bool] | None = None,
+        is_maintenance: Callable[[], bool] | None = None,
+        is_adapter_busy: Callable[[str], bool] | None = None,
+        is_adapter_available: Callable[[str], bool] | None = None,
+        adapter_role: Callable[[str], str] | None = None,
+        external_link_users: Callable[[str, str], set[str] | None] | None = None,
+        external_bond_users: Callable[[str, str], set[str] | None] | None = None,
+        find_route_by_key: Callable[[str], dict | None] | None = None,
+        find_route_by_sid: Callable[[str], dict | None] | None = None,
+        find_candidate: Callable[[dict], tuple[str, dict]] | None = None,
+        yield_scan: Callable[[str], Awaitable[None]] | None = None,
+        has_external_request: Callable[[str], bool] | None = None,
+        epoch: str | None = None,
+    ) -> None:
+        self.bridge_id = bridge_id
+        self.store = store
+        self.db = store.db
+        self.backend = backend
+        self.clock = clock
+        self.has_session = has_session or (lambda: True)
+        self.is_maintenance = is_maintenance or (lambda: False)
+        self.is_adapter_busy = is_adapter_busy or (lambda _a: False)
+        self.is_adapter_available = is_adapter_available or (lambda _a: True)
+        self.adapter_role = adapter_role or (lambda _a: "dual")
+        self.external_link_users = external_link_users or (lambda _a, _addr: set())
+        self.external_bond_users = external_bond_users or (lambda _a, _addr: set())
+        self.find_route_by_key = find_route_by_key or (lambda _k: None)
+        self.find_route_by_sid = find_route_by_sid or (lambda _sid: None)
+        self.find_candidate = find_candidate
+        self.yield_scan = yield_scan
+        self.has_external_request = has_external_request
+        self.epoch = epoch or str(uuid4())
+
+        self.battery = BatteryMonitor()
+        self._records: dict[str, _DeviceRecord] = {}
+        self._by_key: dict[str, str] = {}
+        self._reg_tasks: dict[str, asyncio.Task] = {}
+        self._reg_targets: dict[str, tuple[str, str, str]] = {}
+        self._op_tasks: dict[str, asyncio.Task] = {}
+        self._reconnect_tasks: dict[str, asyncio.Task] = {}
+        self._inflight: dict[str, asyncio.Future] = {}
+        self._quarantined_adapters: set[str] = set()
+        self._clients: dict[web.WebSocketResponse, _DeviceClient] = {}
+
+        with self.db:
+            self.db.execute(
+                "UPDATE device_requests SET result=json_set(result,'$.status','unknown') "
+                "WHERE json_extract(result,'$.status')='pending'"
+            )
+        self._load()
+        # Subscribe before any snapshot read so early live signals are never lost.
+        self.backend.set_device_observer(self._on_backend_event)
+
+    def _load(self) -> None:
+        rows = self.db.execute(
+            "SELECT device_id, device_key, adapter_id, address, speaker_id, "
+            "owned, config_revision, body FROM devices"
+        ).fetchall()
+        for did, dkey, aid, addr, sid, owned, rev, raw in rows:
+            body = json.loads(raw)
+            rec = _DeviceRecord(
+                device_id=did,
+                device_key=dkey,
+                adapter_id=aid,
+                address=addr.upper(),
+                speaker_id=sid,
+                owned=bool(owned),
+                config_revision=int(rev),
+                device_name=body.get("device_name", "Bluetooth"),
+                display_name=body.get("display_name"),
+                enabled_features=list(body.get("enabled_features", ["battery"])),
+                reconnect_policy=body.get("reconnect_policy", "off"),
+                input_allowlist=list(body.get("input_allowlist", [])),
+                capabilities=list(body.get("capabilities", [])),
+                uuids=list(body.get("uuids", [])),
+                paired=body.get("paired", True),
+            )
+            self._records[did] = rec
+            self._by_key[dkey] = did
+
+    def _save_record(self, rec: _DeviceRecord) -> None:
+        body = {
+            "device_name": rec.device_name,
+            "display_name": rec.display_name,
+            "enabled_features": rec.enabled_features,
+            "reconnect_policy": rec.reconnect_policy,
+            "input_allowlist": rec.input_allowlist,
+            "capabilities": rec.capabilities,
+            "uuids": rec.uuids,
+            "paired": rec.paired,
+        }
+        self.db.execute(
+            "INSERT INTO devices VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(device_id) DO UPDATE SET "
+            "adapter_id=excluded.adapter_id, address=excluded.address, "
+            "speaker_id=excluded.speaker_id, owned=excluded.owned, "
+            "config_revision=excluded.config_revision, body=excluded.body",
+            (
+                rec.device_id,
+                rec.device_key,
+                rec.adapter_id,
+                rec.address,
+                rec.speaker_id,
+                int(rec.owned),
+                rec.config_revision,
+                json.dumps(body),
+            ),
+        )
+
+    def _find_by_addr(self, adapter_id: str, address: str) -> _DeviceRecord | None:
+        target = address.upper()
+        for rec in self._records.values():
+            if rec.adapter_id == adapter_id and rec.address == target:
+                return rec
+        return None
+
+    # Shared ownership & adapter exclusivity queries
+
+    def busy_adapters(self) -> set[str]:
+        """Adapters currently executing device pairing/ops/reconnect or quarantined.
+
+        Passive or idle connected non-audio devices never occupy audio adapters.
+        """
+        busy = set(self._quarantined_adapters)
+        for aid, _addr, _dkey in self._reg_targets.values():
+            busy.add(aid)
+        for did in (*self._op_tasks.keys(), *self._reconnect_tasks.keys()):
+            if rec := self._records.get(did):
+                busy.add(rec.adapter_id)
+        return busy
+
+    def is_link_held(self, adapter_id: str, address: str) -> bool:
+        """True only when a device actively holds the link or has an uncertain op.
+
+        Passive battery observation alone does NOT hold the link, preserving
+        normal idle audio speaker disconnect behavior.
+        """
+        target = address.upper()
+        for aid, addr, _dkey in self._reg_targets.values():
+            if aid == adapter_id and addr == target:
+                return True
+        rec = self._find_by_addr(adapter_id, target)
+        if rec is None:
+            return False
+        return (
+            rec.explicit_hold
+            or rec.uncertain_disconnect
+            or rec.device_id in self._op_tasks
+            or rec.device_id in self._reconnect_tasks
+        )
+
+    def is_bond_shared(self, adapter_id: str, address: str) -> bool:
+        """True when any registered device or in-flight registration uses this bond."""
+        target = address.upper()
+        for aid, addr, _dkey in self._reg_targets.values():
+            if aid == adapter_id and addr == target:
+                return True
+        return self._find_by_addr(adapter_id, target) is not None
+
+    # Request tracking
+
+    def request(self, rid: str, fingerprint: str | None = None) -> dict | None:
+        valid_rid = uuid(rid)
+        row = self.db.execute(
+            "SELECT fingerprint, result FROM device_requests WHERE id=?", (valid_rid,)
+        ).fetchone()
+        if not row:
+            if (
+                fingerprint
+                and self.has_external_request
+                and self.has_external_request(valid_rid)
+            ):
+                raise Fault("request_conflict", 409)
+            return None
+        require(not fingerprint or row[0] == fingerprint, "request_conflict", 409)
+        return json.loads(row[1])
+
+    def _record_request(self, rid: str, fp: str, kind: str, **extra: object) -> None:
+        result: dict = {"kind": kind, "status": "pending", "error_code": None}
+        result.update(extra)
+        self.db.execute(
+            "INSERT INTO device_requests VALUES(?,?,?,?)",
+            (rid, fp, json.dumps(result), result.get("job_id")),
+        )
+
+    def _finish_request(
+        self, rid: str, status: str, error_code: str | None = None, **extra: object
+    ) -> dict:
+        row = self.db.execute(
+            "SELECT result FROM device_requests WHERE id=?", (rid,)
+        ).fetchone()
+        assert row is not None
+        result = json.loads(row[0])
+        result.update(status=status, error_code=error_code, **extra)
+        self.db.execute(
+            "UPDATE device_requests SET result=? WHERE id=?",
+            (json.dumps(result), rid),
+        )
+        return result
+
+    async def _resolve_existing(
+        self,
+        rid: str,
+        existing: dict,
+        result_builder: Callable[[dict], dict],
+    ) -> dict:
+        status = existing.get("status")
+        if status == "succeeded":
+            return result_builder(existing)
+        if status == "pending":
+            fut = self._inflight.get(rid)
+            if fut is not None:
+                return await asyncio.shield(fut)
+            raise Fault(
+                "outcome_unknown",
+                409,
+                recovery="Query GET /v1/devices to verify state before retrying.",
+            )
+        if status == "unknown":
+            raise Fault(
+                "outcome_unknown",
+                409,
+                recovery="Query GET /v1/devices to verify state before retrying with a new request_id.",
+            )
+        raise Fault(existing.get("error_code") or str(status or "failed"), 409)
+
+    def job(self, jid: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT result FROM device_requests WHERE job=?", (uuid(jid),)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    async def cancel_job(self, jid: str) -> dict | None:
+        result = self.job(jid)
+        if result is None:
+            return None
+        task = self._reg_tasks.get(jid)
+        if task and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait([task], timeout=5)
+        return self.job(jid)
+
+    # Public payloads (never expose raw Bluetooth addresses)
+
+    def _public(self, rec: _DeviceRecord) -> dict:
+        battery = self.battery.get(rec.device_id)
+        profiles = {
+            "audio_output": (
+                "connected"
+                if rec.connected and "audio_output" in rec.capabilities
+                else "disconnected"
+                if "audio_output" in rec.capabilities
+                else "unsupported"
+            ),
+            "battery": (
+                "available"
+                if battery["available"]
+                else "unavailable"
+                if "battery" in rec.capabilities
+                else "unsupported"
+            ),
+        }
+        return {
+            "device_id": rec.device_id,
+            "device_key": rec.device_key,
+            "adapter_id": rec.adapter_id,
+            "speaker_id": rec.speaker_id,
+            "name": rec.display_name or rec.device_name,
+            "device_name": rec.device_name,
+            "display_name": rec.display_name,
+            "address_suffix": rec.address[-5:],
+            "paired": rec.paired,
+            "connected": rec.connected,
+            "connection_epoch": rec.connection_epoch,
+            "profiles": profiles,
+            "capabilities": list(rec.capabilities),
+            "enabled_features": list(rec.enabled_features),
+            "config_revision": rec.config_revision,
+            "reconnect_policy": rec.reconnect_policy,
+            "reconnect_state": rec.reconnect_state,
+            "input_allowlist": list(rec.input_allowlist),
+            "battery": battery,
+        }
+
+    def list_devices(self) -> dict:
+        return {"devices": [self._public(rec) for rec in self._records.values()]}
+
+    def get_device(self, device_id: str) -> dict:
+        rec = self._records.get(uuid(device_id))
+        if rec is None:
+            raise Fault("not_found", 404)
+        return self._public(rec)
+
+    # Registration
+
+    def register(self, body: dict) -> dict:
+        rid = uuid(body["request_id"])
+        dkey = key(body["device_key"])
+        adapter_id = body["adapter_id"]
+        require(isinstance(adapter_id, str) and bool(adapter_id))
+        enabled_features = _features_list(
+            body.get("enabled_features"), default=["battery"]
+        )
+        reconnect_policy = body.get("reconnect_policy", "off")
+        require(reconnect_policy in RECONNECT_POLICIES)
+        display_name = _alias(body.get("display_name"))
+        input_allowlist = _allowlist(body.get("input_allowlist"), default=[])
+        req_sid = body.get("speaker_id")
+        if req_sid is not None:
+            req_sid = uuid(req_sid)
+
+        fp = signature({"register": body})
+        existing = self.request(rid, fp)
+        if existing is not None:
+            return {"job_id": existing["job_id"], "request_id": rid}
+
+        require(not self.is_maintenance(), "busy", 409)
+        require(
+            self.is_adapter_available(adapter_id)
+            and self.adapter_role(adapter_id) != "disabled",
+            "adapter_unavailable",
+            409,
+        )
+        if adapter_id in self._quarantined_adapters:
+            raise Fault(
+                "outcome_unknown",
+                409,
+                recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
+            )
+        require(not self.is_adapter_busy(adapter_id), "busy", 409)
+        if any(a == adapter_id for a, _addr, _dk in self._reg_targets.values()):
+            raise Fault("busy", 409)
+        if dkey in self._by_key:
+            raise Fault(
+                "already_registered",
+                409,
+                recovery="Update or remove the existing device before registering again.",
+            )
+        if any(dk == dkey for _a, _addr, dk in self._reg_targets.values()):
+            raise Fault("busy", 409)
+
+        has_cand = "scan_id" in body or "candidate_id" in body
+        linked_sid: str | None = None
+        if has_cand:
+            require("scan_id" in body and "candidate_id" in body)
+            require(self.find_candidate is not None, "adapter_unavailable", 409)
+            assert self.find_candidate is not None
+            address, cand = self.find_candidate(body)
+            address = address.upper()
+            name = str(cand.get("name") or "Bluetooth")
+            route = self.find_route_by_key(dkey)
+            if route is not None:
+                if route["adapter_id"] != adapter_id:
+                    raise Fault("identity_conflict", 409)
+                if req_sid is not None and req_sid != route["speaker_id"]:
+                    raise Fault("identity_conflict", 409)
+                linked_sid = route["speaker_id"]
+            elif req_sid is not None:
+                other = self.find_route_by_sid(req_sid)
+                if other is not None:
+                    raise Fault("identity_conflict", 409)
+                linked_sid = req_sid
+        elif req_sid is not None:
+            route = self.find_route_by_sid(req_sid)
+            if route is None:
+                raise Fault("not_found", 404)
+            if route["device_key"] != dkey or route["adapter_id"] != adapter_id:
+                raise Fault("identity_conflict", 409)
+            address = str(route["address"]).upper()
+            name = str(route.get("device_name") or "Bluetooth")
+            linked_sid = req_sid
+        else:
+            raise Fault("invalid_argument", 422)
+
+        jid = str(uuid4())
+        try:
+            with self.db:
+                self._record_request(
+                    rid,
+                    fp,
+                    "device_registration",
+                    job_id=jid,
+                    device_key=dkey,
+                    adapter_id=adapter_id,
+                )
+        except (sqlite3.Error, OSError) as exc:
+            raise _storage_fault(exc) from exc
+        self._reg_targets[jid] = (adapter_id, address, dkey)
+        task = asyncio.create_task(
+            self._register_task(
+                jid=jid,
+                rid=rid,
+                dkey=dkey,
+                adapter_id=adapter_id,
+                address=address,
+                fallback_name=name,
+                speaker_id=linked_sid,
+                display_name=display_name,
+                enabled_features=enabled_features,
+                reconnect_policy=reconnect_policy,
+                input_allowlist=input_allowlist,
+            )
+        )
+        self._reg_tasks[jid] = task
+        return {"job_id": jid, "request_id": rid}
+
+    async def _register_task(
+        self,
+        *,
+        jid: str,
+        rid: str,
+        dkey: str,
+        adapter_id: str,
+        address: str,
+        fallback_name: str,
+        speaker_id: str | None,
+        display_name: str | None,
+        enabled_features: list[str],
+        reconnect_policy: str,
+        input_allowlist: list[str],
+    ) -> None:
+        made = False
+        saved = False
+        uncertain_pair = False
+
+        def valid() -> bool:
+            return (
+                self.has_session()
+                and not self.is_maintenance()
+                and self.is_adapter_available(adapter_id)
+                and self.adapter_role(adapter_id) != "disabled"
+                and not self.is_adapter_busy(adapter_id)
+                and adapter_id not in self._quarantined_adapters
+            )
+
+        try:
+            async with asyncio.timeout(55):
+                if self.yield_scan is not None:
+                    await self.yield_scan(adapter_id)
+                require(valid(), "cancelled", 409)
+                try:
+                    made = await self.backend.pair_device(
+                        adapter_id,
+                        address,
+                        valid,
+                        can_remove=lambda: (
+                            self.external_bond_users(adapter_id, address) == set()
+                            and self.external_link_users(adapter_id, address) == set()
+                        ),
+                    )
+                except TimeoutError:
+                    uncertain_pair = True
+                    self._quarantined_adapters.add(adapter_id)
+                    raise
+                require(valid(), "cancelled", 409)
+                info = await self.backend.inspect_device(adapter_id, address)
+                require(valid(), "cancelled", 409)
+                if dkey in self._by_key:
+                    raise Fault("already_registered", 409)
+                uuids = list(info["uuids"]) if info else []
+                bat_avail = bool(info and info.get("battery_available"))
+                name = (info.get("name") if info else "") or fallback_name
+                caps = _capabilities_from_info(uuids, battery_available=bat_avail)
+                did = str(uuid4())
+                connected = bool(info and info.get("connected"))
+                conn_epoch = str(uuid4()) if connected else None
+                rec = _DeviceRecord(
+                    device_id=did,
+                    device_key=dkey,
+                    adapter_id=adapter_id,
+                    address=address,
+                    speaker_id=speaker_id,
+                    owned=made,
+                    config_revision=1,
+                    device_name=name,
+                    display_name=display_name,
+                    enabled_features=enabled_features,
+                    reconnect_policy=reconnect_policy,
+                    input_allowlist=input_allowlist,
+                    paired=True,
+                    connected=connected,
+                    connection_epoch=conn_epoch,
+                    capabilities=caps,
+                    uuids=uuids,
+                )
+                with self.db:
+                    self._save_record(rec)
+                    self._finish_request(
+                        rid, "succeeded", device_id=did, speaker_id=speaker_id
+                    )
+                saved = True
+                self._records[did] = rec
+                self._by_key[dkey] = did
+                if connected and conn_epoch is not None:
+                    self.battery.on_connected(did, conn_epoch)
+                    bat_update = None
+                    if info is not None:
+                        bat_update = self.battery.observe(
+                            did,
+                            connection_epoch=conn_epoch,
+                            percentage=info.get("battery_percentage"),
+                            source=info.get("battery_source"),
+                            available=bool(info.get("battery_available")),
+                            signal_seq=int(info.get("signal_seq", 0)),
+                            from_snapshot=True,
+                        )
+                    self._emit(did, "device.connected", self._public(rec))
+                    if bat_update is not None and "battery" in rec.enabled_features:
+                        self._emit(did, "battery.changed", bat_update)
+        except (Exception, asyncio.CancelledError) as exc:
+            if not saved:
+                is_cancel = isinstance(exc, asyncio.CancelledError)
+                code = (
+                    "outcome_unknown"
+                    if uncertain_pair
+                    else exc.code
+                    if isinstance(exc, Fault)
+                    else "timeout"
+                    if isinstance(exc, TimeoutError)
+                    else "cancelled"
+                    if is_cancel
+                    else "storage_error"
+                    if isinstance(exc, (sqlite3.Error, OSError))
+                    else "pairing_rejected"
+                )
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(
+                            rid, "cancelled" if is_cancel else "failed", code
+                        )
+                if made and not uncertain_pair:
+                    bond_users = self.external_bond_users(adapter_id, address)
+                    link_users = self.external_link_users(adapter_id, address)
+                    if bond_users == set() and link_users == set():
+                        with suppress(Exception):
+                            await self.backend.remove_device(
+                                adapter_id,
+                                address,
+                                can_remove=lambda: (
+                                    self.external_bond_users(adapter_id, address)
+                                    == set()
+                                    and self.external_link_users(adapter_id, address)
+                                    == set()
+                                ),
+                            )
+        finally:
+            self._reg_tasks.pop(jid, None)
+            self._reg_targets.pop(jid, None)
+
+    # Deletion
+
+    async def delete(
+        self,
+        device_id: str,
+        *,
+        unpair: bool = False,
+        confirm_shared: bool = False,
+        request_id: str | None = None,
+    ) -> dict:
+        did = uuid(device_id)
+        fp = (
+            signature(
+                {
+                    "delete_device": did,
+                    "unpair": unpair,
+                    "confirm_shared": confirm_shared,
+                }
+            )
+            if request_id
+            else ""
+        )
+        if request_id:
+            existing = self.request(request_id, fp)
+            if existing is not None:
+                return await self._resolve_existing(
+                    request_id,
+                    existing,
+                    lambda res: {
+                        "device_id": did,
+                        "unpair_status": res.get("unpair_status", "not_requested"),
+                    },
+                )
+        prev = self.db.execute(
+            "SELECT result FROM device_removed WHERE device_id=?", (did,)
+        ).fetchone()
+        if prev:
+            return json.loads(prev[0])
+        rec = self._records.get(did)
+        if rec is None:
+            raise Fault("not_found", 404)
+        require(did not in self._op_tasks, "busy", 409)
+        task = asyncio.current_task()
+        if task is not None:
+            self._op_tasks[did] = task
+        try:
+            await self._cancel_reconnect_and_wait(rec)
+
+            route_active = bool(
+                rec.speaker_id and self.find_route_by_sid(rec.speaker_id) is not None
+            )
+            bond_users = self.external_bond_users(rec.adapter_id, rec.address)
+            link_users = self.external_link_users(rec.adapter_id, rec.address)
+            affected: set[str] = set()
+            if route_active:
+                affected.add("audio_output")
+            if bond_users is None or link_users is None:
+                affected.add("unknown_shared")
+            if bond_users:
+                affected.update(bond_users)
+            if link_users:
+                affected.update(link_users)
+            if affected and not confirm_shared:
+                raise Fault(
+                    "shared_device",
+                    409,
+                    recovery=(
+                        f"Shared with {', '.join(sorted(affected))}. "
+                        "Pass confirm_shared=true to remove only this device record."
+                    ),
+                )
+
+            shared_for_bond = bool(
+                route_active
+                or bond_users is None
+                or bond_users
+                or link_users is None
+                or link_users
+            )
+            unpair_status = (
+                "not_requested"
+                if not unpair
+                else "shared_preserved"
+                if shared_for_bond
+                else "unknown"
+                if rec.owned
+                else "not_owned"
+            )
+            was_connected = rec.connected
+            adapter_id, address = rec.adapter_id, rec.address
+            result = {"device_id": did, "unpair_status": unpair_status}
+            try:
+                with self.db:
+                    if request_id:
+                        self._record_request(request_id, fp, "device_delete")
+                    self.db.execute(
+                        "INSERT INTO device_removed VALUES(?,?)",
+                        (did, json.dumps(result)),
+                    )
+                    self.db.execute("DELETE FROM devices WHERE device_id=?", (did,))
+            except (sqlite3.Error, OSError) as exc:
+                raise _storage_fault(exc) from exc
+            self._records.pop(did, None)
+            self._by_key.pop(rec.device_key, None)
+            self.battery.forget(did)
+            if was_connected:
+                self._emit(
+                    did,
+                    "device.disconnected",
+                    {
+                        "device_id": did,
+                        "connection_epoch": rec.connection_epoch,
+                        "reason": "removed",
+                    },
+                )
+            if unpair_status == "unknown":
+                try:
+                    await self.backend.remove_device(
+                        adapter_id,
+                        address,
+                        can_remove=lambda: self._can_remove_bond(adapter_id, address),
+                    )
+                    result["unpair_status"] = "succeeded"
+                except Fault as exc:
+                    result["unpair_status"] = (
+                        "shared_preserved" if exc.code == "shared_device" else "failed"
+                    )
+                except Exception:
+                    result["unpair_status"] = "failed"
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE device_removed SET result=? WHERE device_id=?",
+                            (json.dumps(result), did),
+                        )
+            if request_id:
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(
+                            request_id,
+                            "succeeded",
+                            unpair_status=result["unpair_status"],
+                        )
+            return result
+        finally:
+            if self._op_tasks.get(did) is task:
+                self._op_tasks.pop(did, None)
+
+    def _can_remove_bond(self, adapter_id: str, address: str) -> bool:
+        return (
+            not self.is_bond_shared(adapter_id, address)
+            and self.external_bond_users(adapter_id, address) == set()
+            and self.external_link_users(adapter_id, address) == set()
+        )
+
+    def _can_disconnect_link(self, adapter_id: str, address: str) -> bool:
+        return self.external_link_users(adapter_id, address) == set()
+
+    # Connect / Disconnect
+
+    async def connect(self, device_id: str, body: dict) -> dict:
+        rid = uuid(body["request_id"])
+        fp = signature({"connect_device": device_id, "body": body})
+        existing = self.request(rid, fp)
+        if existing is not None:
+            return await self._resolve_existing(
+                rid, existing, lambda _res: self.get_device(device_id)
+            )
+        rec = self._records.get(uuid(device_id))
+        if rec is None:
+            raise Fault("not_found", 404)
+        raw_features = body.get("features")
+        if raw_features is None:
+            non_audio = [f for f in rec.enabled_features if f != "audio_output"]
+            if not non_audio and "audio_output" in rec.enabled_features:
+                raise Fault(
+                    "use_speaker_lease",
+                    409,
+                    recovery="Use POST /v1/leases for speaker audio output connections.",
+                )
+            features = non_audio
+        else:
+            features = _features_list(raw_features)
+        if "audio_output" in features:
+            raise Fault(
+                "use_speaker_lease",
+                409,
+                recovery="Use POST /v1/leases for speaker audio output connections.",
+            )
+        require(rec.paired is not False, "bond_missing", 409)
+        require(not self.is_maintenance(), "busy", 409)
+        require(
+            self.is_adapter_available(rec.adapter_id)
+            and self.adapter_role(rec.adapter_id) != "disabled",
+            "adapter_unavailable",
+            409,
+        )
+        if rec.adapter_id in self._quarantined_adapters:
+            raise Fault(
+                "outcome_unknown",
+                409,
+                recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
+            )
+        require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
+        require(rec.device_id not in self._op_tasks, "busy", 409)
+
+        # Claim device op slot BEFORE awaiting reconnect cancellation.
+        task = asyncio.current_task()
+        if task is not None:
+            self._op_tasks[rec.device_id] = task
+        fut: asyncio.Future | None = None
+        try:
+            await self._cancel_reconnect_and_wait(rec)
+            # Write pending request BEFORE mutating in-memory ownership flags.
+            try:
+                with self.db:
+                    self._record_request(
+                        rid, fp, "device_connect", device_id=rec.device_id
+                    )
+            except (sqlite3.Error, OSError) as exc:
+                raise _storage_fault(exc) from exc
+
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(
+                lambda f: f.exception() if not f.cancelled() else None
+            )
+            self._inflight[rid] = fut
+            rec.user_disconnected = False
+            rec.explicit_hold = True
+
+            def valid() -> bool:
+                return (
+                    self.has_session()
+                    and not self.is_maintenance()
+                    and self.is_adapter_available(rec.adapter_id)
+                    and self.adapter_role(rec.adapter_id) != "disabled"
+                    and not self.is_adapter_busy(rec.adapter_id)
+                    and not rec.user_disconnected
+                    and rec.device_id in self._records
+                )
+
+            await self.backend.connect_device(rec.adapter_id, rec.address, valid)
+            if not valid():
+                if not rec.connected:
+                    rec.explicit_hold = False
+                raise Fault("cancelled", 409)
+            was_connected = rec.connected
+            rec.connected = True
+            rec.state_seq += 1
+            rec.uncertain_disconnect = False
+            rec.reconnect_failures = 0
+            rec.reconnect_state = "idle"
+            if not was_connected or rec.connection_epoch is None:
+                rec.connection_epoch = str(uuid4())
+                self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self._emit(rec.device_id, "device.connected", self._public(rec))
+            with self.db:
+                self._finish_request(rid, "succeeded", device_id=rec.device_id)
+            result = self._public(rec)
+            if not fut.done():
+                fut.set_result(result)
+            return result
+        except TimeoutError:
+            if fut is not None:
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "timeout")
+                err = Fault("timeout", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from None
+            raise Fault("timeout", 409) from None
+        except Fault as exc:
+            if fut is not None:
+                if not rec.connected:
+                    rec.explicit_hold = False
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", exc.code)
+                if not fut.done():
+                    fut.set_exception(exc)
+            raise
+        except asyncio.CancelledError:
+            if fut is not None:
+                if not rec.connected:
+                    rec.explicit_hold = False
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "cancelled", "cancelled")
+                if not fut.done():
+                    fut.set_exception(Fault("cancelled", 409))
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            err = _storage_fault(exc)
+            if fut is not None and not fut.done():
+                fut.set_exception(err)
+            raise err from exc
+        except Exception as exc:
+            if fut is not None:
+                if not rec.connected:
+                    rec.explicit_hold = False
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "disconnected")
+                err = Fault("disconnected", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from exc
+            raise Fault("disconnected", 409) from exc
+        finally:
+            self._inflight.pop(rid, None)
+            if self._op_tasks.get(rec.device_id) is task:
+                self._op_tasks.pop(rec.device_id, None)
+
+    async def disconnect(self, device_id: str, body: dict) -> dict:
+        rid = uuid(body["request_id"])
+        fp = signature({"disconnect_device": device_id, "body": body})
+        existing = self.request(rid, fp)
+        if existing is not None:
+            return await self._resolve_existing(
+                rid, existing, lambda _res: self.get_device(device_id)
+            )
+        rec = self._records.get(uuid(device_id))
+        if rec is None:
+            raise Fault("not_found", 404)
+        require(rec.device_id not in self._op_tasks, "busy", 409)
+
+        # Claim device op slot synchronously BEFORE awaiting reconnect cancellation
+        # so tick() cannot spawn a new reconnect while cancelling the old one.
+        task = asyncio.current_task()
+        if task is not None:
+            self._op_tasks[rec.device_id] = task
+        fut: asyncio.Future | None = None
+        try:
+            link_users = self.external_link_users(rec.adapter_id, rec.address)
+            if link_users is None or bool(link_users):
+                names = ", ".join(sorted(link_users)) if link_users else "unknown"
+                try:
+                    with self.db:
+                        self._record_request(
+                            rid, fp, "device_disconnect", device_id=rec.device_id
+                        )
+                        self._finish_request(rid, "failed", "device_in_use")
+                except (sqlite3.Error, OSError) as exc:
+                    raise _storage_fault(exc) from exc
+                await self._cancel_reconnect_and_wait(rec)
+                rec.user_disconnected = True
+                rec.explicit_hold = False
+                rec.reconnect_state = "idle"
+                rec.next_attempt_at = 0.0
+                raise Fault(
+                    "device_in_use",
+                    409,
+                    recovery=f"Link is in use by: {names}. Stop active features and retry.",
+                )
+
+            require(not self.is_maintenance(), "busy", 409)
+            if rec.adapter_id in self._quarantined_adapters:
+                raise Fault(
+                    "outcome_unknown",
+                    409,
+                    recovery="Adapter pairing state is uncertain. Wait for BlueZ restart or reboot before retrying.",
+                )
+            require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
+
+            await self._cancel_reconnect_and_wait(rec)
+            # Write pending request BEFORE mutating in-memory ownership flags.
+            try:
+                with self.db:
+                    self._record_request(
+                        rid, fp, "device_disconnect", device_id=rec.device_id
+                    )
+            except (sqlite3.Error, OSError) as exc:
+                raise _storage_fault(exc) from exc
+
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(
+                lambda f: f.exception() if not f.cancelled() else None
+            )
+            self._inflight[rid] = fut
+            rec.user_disconnected = True
+            rec.explicit_hold = False
+            rec.reconnect_state = "idle"
+            rec.next_attempt_at = 0.0
+
+            ok = await self.backend.disconnect_device(
+                rec.adapter_id,
+                rec.address,
+                can_disconnect_link=lambda: self._can_disconnect_link(
+                    rec.adapter_id, rec.address
+                ),
+            )
+            if not ok:
+                latest_users = self.external_link_users(rec.adapter_id, rec.address)
+                if latest_users is None or bool(latest_users):
+                    names = (
+                        ", ".join(sorted(latest_users)) if latest_users else "unknown"
+                    )
+                    with suppress(sqlite3.Error, OSError):
+                        with self.db:
+                            self._finish_request(rid, "failed", "device_in_use")
+                    err = Fault(
+                        "device_in_use",
+                        409,
+                        recovery=(
+                            f"Link is in use by: {names}. Stop active features and retry."
+                        ),
+                    )
+                    if not fut.done():
+                        fut.set_exception(err)
+                    raise err
+                rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "outcome_unknown")
+                err = Fault("outcome_unknown", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err
+            rec.uncertain_disconnect = False
+            self._mark_disconnected(rec, reason="user_disconnect")
+            with self.db:
+                self._finish_request(rid, "succeeded", device_id=rec.device_id)
+            result = self._public(rec)
+            if not fut.done():
+                fut.set_result(result)
+            return result
+        except TimeoutError:
+            if fut is not None:
+                rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "outcome_unknown")
+                err = Fault("outcome_unknown", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from None
+            raise Fault("outcome_unknown", 409) from None
+        except Fault as exc:
+            if fut is not None:
+                if exc.code not in ("device_in_use", "bond_missing"):
+                    rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", exc.code)
+                if not fut.done():
+                    fut.set_exception(exc)
+            raise
+        except asyncio.CancelledError:
+            if fut is not None:
+                rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "cancelled", "cancelled")
+                if not fut.done():
+                    fut.set_exception(Fault("cancelled", 409))
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            err = _storage_fault(exc)
+            if fut is not None and not fut.done():
+                fut.set_exception(err)
+            raise err from exc
+        except Exception as exc:
+            if fut is not None:
+                rec.uncertain_disconnect = True
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "failed", "outcome_unknown")
+                err = Fault("outcome_unknown", 409)
+                if not fut.done():
+                    fut.set_exception(err)
+                raise err from exc
+            raise Fault("outcome_unknown", 409) from exc
+        finally:
+            self._inflight.pop(rid, None)
+            if self._op_tasks.get(rec.device_id) is task:
+                self._op_tasks.pop(rec.device_id, None)
+
+    # Config update (persist before mutating memory)
+
+    def update_config(self, device_id: str, body: dict) -> dict:
+        rid = uuid(body["request_id"])
+        rev = integer(body["config_revision"])
+        did = uuid(device_id)
+        enabled_features = _features_list(body["enabled_features"])
+        reconnect_policy = body["reconnect_policy"]
+        require(reconnect_policy in RECONNECT_POLICIES)
+        if "input_allowlist" in body:
+            input_allowlist = _allowlist(body["input_allowlist"])
+        else:
+            existing_rec = self._records.get(did)
+            input_allowlist = list(existing_rec.input_allowlist) if existing_rec else []
+        fp = signature({"config": did, "body": body})
+        existing = self.request(rid, fp)
+        if existing is not None:
+            if existing.get("status") == "succeeded":
+                return self.get_device(did)
+            raise Fault(
+                existing.get("error_code") or existing.get("status") or "failed", 409
+            )
+        rec = self._records.get(did)
+        if rec is None:
+            raise Fault("not_found", 404)
+        if rev == rec.config_revision:
+            if (
+                enabled_features == rec.enabled_features
+                and reconnect_policy == rec.reconnect_policy
+                and input_allowlist == rec.input_allowlist
+            ):
+                try:
+                    with self.db:
+                        self._record_request(rid, fp, "device_config", device_id=did)
+                        self._finish_request(rid, "succeeded", device_id=did)
+                except (sqlite3.Error, OSError) as exc:
+                    raise _storage_fault(exc) from exc
+                return self._public(rec)
+            raise Fault("stale_revision", 409)
+        if rev < rec.config_revision:
+            raise Fault("stale_revision", 409)
+
+        # Build updated copy and write to SQLite before touching in-memory state.
+        updated_body = {
+            "device_name": rec.device_name,
+            "display_name": rec.display_name,
+            "enabled_features": enabled_features,
+            "reconnect_policy": reconnect_policy,
+            "input_allowlist": input_allowlist,
+            "capabilities": rec.capabilities,
+            "uuids": rec.uuids,
+            "paired": rec.paired,
+        }
+        try:
+            with self.db:
+                self._record_request(rid, fp, "device_config", device_id=rec.device_id)
+                self.db.execute(
+                    "UPDATE devices SET config_revision=?, body=? WHERE device_id=?",
+                    (rev, json.dumps(updated_body), rec.device_id),
+                )
+                self._finish_request(rid, "succeeded", device_id=rec.device_id)
+        except (sqlite3.Error, OSError) as exc:
+            raise _storage_fault(exc) from exc
+
+        rec.config_revision = rev
+        rec.enabled_features = enabled_features
+        rec.reconnect_policy = reconnect_policy
+        rec.input_allowlist = input_allowlist
+        if reconnect_policy == "off":
+            self._cancel_reconnect(rec)
+            rec.reconnect_state = "idle"
+            rec.reconnect_failures = 0
+            rec.next_attempt_at = 0.0
+        self._emit(rec.device_id, "device.capabilities_changed", self._public(rec))
+        return self._public(rec)
+
+    # Reconnect scheduler
+
+    def _cancel_reconnect(self, rec: _DeviceRecord) -> asyncio.Task | None:
+        task = self._reconnect_tasks.pop(rec.device_id, None)
+        if task and not task.done():
+            task.cancel()
+            return task
+        return None
+
+    async def _cancel_reconnect_and_wait(self, rec: _DeviceRecord) -> None:
+        task = self._cancel_reconnect(rec)
+        if task is not None:
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait([task], timeout=5)
+
+    def _record_unexpected_disconnect(self, rec: _DeviceRecord) -> None:
+        now = self.clock()
+        rec.disconnect_times = [
+            t for t in rec.disconnect_times if now - t < FLAP_WINDOW_S
+        ]
+        rec.disconnect_times.append(now)
+        if len(rec.disconnect_times) >= FLAP_LIMIT:
+            self._cancel_reconnect(rec)
+            rec.reconnect_state = "paused_flapping"
+            rec.next_attempt_at = 0.0
+            return
+        if rec.reconnect_policy == "auto" and not rec.user_disconnected:
+            delay = RECONNECT_BACKOFF_S[
+                min(rec.reconnect_failures, len(RECONNECT_BACKOFF_S) - 1)
+            ]
+            rec.reconnect_state = "scheduled"
+            rec.next_attempt_at = now + delay
+
+    def tick(self) -> None:
+        if not self.has_session():
+            return
+        now = self.clock()
+        for rec in list(self._records.values()):
+            if (
+                rec.reconnect_policy != "auto"
+                or rec.paired is not True
+                or rec.connected
+                or rec.user_disconnected
+                or rec.reconnect_state == "paused_flapping"
+                or rec.device_id in self._op_tasks
+                or rec.device_id in self._reconnect_tasks
+            ):
+                continue
+            if (
+                self.is_maintenance()
+                or not self.is_adapter_available(rec.adapter_id)
+                or self.adapter_role(rec.adapter_id) == "disabled"
+                or rec.adapter_id in self._quarantined_adapters
+                or self.is_adapter_busy(rec.adapter_id)
+            ):
+                rec.reconnect_state = "deferred_busy"
+                continue
+            if rec.reconnect_state == "deferred_busy":
+                # Preserve existing next_attempt_at so backoff is not bypassed.
+                rec.reconnect_state = "scheduled"
+            if rec.reconnect_state == "idle":
+                rec.reconnect_state = "scheduled"
+                rec.next_attempt_at = now
+            if now >= rec.next_attempt_at:
+                self._reconnect_tasks[rec.device_id] = asyncio.create_task(
+                    self._reconnect_attempt(rec.device_id)
+                )
+
+    async def _reconnect_attempt(self, device_id: str) -> None:
+        rec = self._records.get(device_id)
+        if rec is None:
+            return
+        try:
+
+            def valid() -> bool:
+                return (
+                    self.has_session()
+                    and not self.is_maintenance()
+                    and self.is_adapter_available(rec.adapter_id)
+                    and self.adapter_role(rec.adapter_id) != "disabled"
+                    and rec.adapter_id not in self._quarantined_adapters
+                    and not self.is_adapter_busy(rec.adapter_id)
+                    and rec.reconnect_policy == "auto"
+                    and not rec.user_disconnected
+                    and rec.reconnect_state != "paused_flapping"
+                    and rec.device_id not in self._op_tasks
+                    and rec.device_id in self._records
+                )
+
+            if not valid():
+                if rec.reconnect_policy == "auto" and not rec.user_disconnected:
+                    rec.reconnect_state = "deferred_busy"
+                return
+            await self.backend.connect_device(rec.adapter_id, rec.address, valid)
+            if not valid():
+                if rec.reconnect_policy == "auto" and not rec.user_disconnected:
+                    rec.reconnect_state = "deferred_busy"
+                return
+            if not rec.connected:
+                rec.connected = True
+                rec.state_seq += 1
+                rec.connection_epoch = str(uuid4())
+                self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self._emit(rec.device_id, "device.connected", self._public(rec))
+            rec.reconnect_failures = 0
+            rec.reconnect_state = "idle"
+            rec.next_attempt_at = 0.0
+        except asyncio.CancelledError:
+            raise
+        except (Fault, TimeoutError):
+            if rec.reconnect_policy == "auto" and not rec.user_disconnected:
+                if (
+                    not self.has_session()
+                    or self.is_maintenance()
+                    or not self.is_adapter_available(rec.adapter_id)
+                    or self.adapter_role(rec.adapter_id) == "disabled"
+                    or rec.adapter_id in self._quarantined_adapters
+                    or self.is_adapter_busy(rec.adapter_id)
+                ):
+                    rec.reconnect_state = "deferred_busy"
+                else:
+                    rec.reconnect_failures += 1
+                    delay = RECONNECT_BACKOFF_S[
+                        min(rec.reconnect_failures - 1, len(RECONNECT_BACKOFF_S) - 1)
+                    ]
+                    rec.reconnect_state = "scheduled"
+                    rec.next_attempt_at = self.clock() + delay
+        finally:
+            self._reconnect_tasks.pop(device_id, None)
+
+    # Backend live signals & sync
+
+    def _mark_disconnected(self, rec: _DeviceRecord, *, reason: str) -> None:
+        was_connected = rec.connected
+        old_epoch = rec.connection_epoch
+        rec.connected = False
+        rec.state_seq += 1
+        rec.connection_epoch = None
+        rec.explicit_hold = False
+        bat_update = self.battery.on_disconnected(rec.device_id)
+        if was_connected:
+            self._emit(
+                rec.device_id,
+                "device.disconnected",
+                {
+                    "device_id": rec.device_id,
+                    "connection_epoch": old_epoch,
+                    "reason": reason,
+                },
+            )
+        if bat_update is not None and "battery" in rec.enabled_features:
+            self._emit(rec.device_id, "battery.changed", bat_update)
+
+    def _on_backend_event(self, payload: dict) -> None:
+        kind = payload.get("type")
+        if kind == "bluez_restarted":
+            self._quarantined_adapters.clear()
+            for item in self._records.values():
+                item.state_seq += 1
+                if item.connected:
+                    self._mark_disconnected(item, reason="bluez_restarted")
+            for did, bat in self.battery.on_bluez_restarted():
+                target = self._records.get(did)
+                if target and "battery" in target.enabled_features:
+                    self._emit(did, "battery.changed", bat)
+            return
+        adapter_id = payload.get("adapter_id")
+        address = payload.get("address")
+        if not isinstance(adapter_id, str) or not isinstance(address, str):
+            return
+        rec = self._find_by_addr(adapter_id, address)
+        if rec is None:
+            return
+        if kind == "device_removed":
+            rec.paired = False
+            rec.state_seq += 1
+            self._mark_disconnected(rec, reason="device_removed")
+            return
+        if kind == "battery_changed":
+            bat_update = self.battery.observe(
+                rec.device_id,
+                connection_epoch=rec.connection_epoch,
+                percentage=payload.get("percentage"),
+                source=payload.get("source"),
+                available=bool(payload.get("available")),
+                signal_seq=int(payload.get("signal_seq", 0)),
+                from_snapshot=False,
+            )
+            if bat_update is not None:
+                if bat_update["available"] and "battery" not in rec.capabilities:
+                    rec.capabilities = sorted({*rec.capabilities, "battery"})
+                    self._emit(
+                        rec.device_id,
+                        "device.capabilities_changed",
+                        self._public(rec),
+                    )
+                if "battery" in rec.enabled_features:
+                    self._emit(rec.device_id, "battery.changed", bat_update)
+            return
+        if kind == "device_changed":
+            old_caps = list(rec.capabilities)
+            rec.state_seq += 1
+            if "paired" in payload:
+                rec.paired = bool(payload["paired"])
+            if "uuids" in payload:
+                rec.uuids = list(payload["uuids"])
+            if payload.get("name"):
+                rec.device_name = str(payload["name"])
+            rec.capabilities = _capabilities_from_info(
+                rec.uuids,
+                battery_available=self.battery.get(rec.device_id)["available"],
+            )
+            new_connected = bool(payload.get("connected", rec.connected))
+            if new_connected and not rec.connected:
+                self._cancel_reconnect(rec)
+                rec.connected = True
+                rec.connection_epoch = str(uuid4())
+                rec.reconnect_failures = 0
+                rec.reconnect_state = "idle"
+                rec.next_attempt_at = 0.0
+                self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self._emit(rec.device_id, "device.connected", self._public(rec))
+            elif not new_connected and rec.connected:
+                self._mark_disconnected(rec, reason="link_lost")
+                if not rec.user_disconnected:
+                    self._record_unexpected_disconnect(rec)
+            elif rec.capabilities != old_caps:
+                self._emit(
+                    rec.device_id, "device.capabilities_changed", self._public(rec)
+                )
+
+    def observe_battery_report(
+        self,
+        device_id: str,
+        *,
+        connection_epoch: str | None,
+        percentage: object,
+        source: str | None,
+        available: bool,
+        signal_seq: int,
+        from_snapshot: bool = False,
+    ) -> dict | None:
+        """Apply an epoch-scoped battery observation and emit when visible."""
+        rec = self._records.get(device_id)
+        if (
+            rec is None
+            or not rec.connected
+            or rec.connection_epoch is None
+            or connection_epoch != rec.connection_epoch
+        ):
+            return None
+        bat_update = self.battery.observe(
+            device_id,
+            connection_epoch=connection_epoch,
+            percentage=percentage,
+            source=source,
+            available=available,
+            signal_seq=signal_seq,
+            from_snapshot=from_snapshot,
+        )
+        if bat_update is not None and "battery" in rec.enabled_features:
+            self._emit(device_id, "battery.changed", bat_update)
+        return bat_update
+
+    async def sync(self, _adapters: dict[str, dict] | None = None) -> None:
+        """Reconcile devices with BlueZ without turning lookup failures into unpair."""
+        for rec in list(self._records.values()):
+            before_seq = rec.state_seq
+            try:
+                info = await self.backend.inspect_device(rec.adapter_id, rec.address)
+            except Exception:
+                # Never treat lookup failure as unpaired or reset the adapter.
+                continue
+            if info is None:
+                continue
+            if rec.device_id not in self._records or rec.state_seq != before_seq:
+                # Discard snapshots overtaken by newer live state signals.
+                continue
+            old_caps = list(rec.capabilities)
+            rec.paired = bool(info.get("paired"))
+            rec.uuids = list(info.get("uuids", []))
+            if info.get("name"):
+                rec.device_name = str(info["name"])
+            new_connected = bool(info.get("connected"))
+            if new_connected and not rec.connected:
+                self._cancel_reconnect(rec)
+                rec.connected = True
+                rec.connection_epoch = str(uuid4())
+                rec.reconnect_failures = 0
+                rec.reconnect_state = "idle"
+                rec.next_attempt_at = 0.0
+                self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self._emit(rec.device_id, "device.connected", self._public(rec))
+            elif not new_connected and rec.connected:
+                self._mark_disconnected(rec, reason="link_lost")
+                if not rec.user_disconnected:
+                    self._record_unexpected_disconnect(rec)
+            bat_update = self.battery.observe(
+                rec.device_id,
+                connection_epoch=rec.connection_epoch,
+                percentage=info.get("battery_percentage"),
+                source=info.get("battery_source"),
+                available=bool(info.get("battery_available")),
+                signal_seq=int(info.get("signal_seq", 0)),
+                from_snapshot=True,
+            )
+            rec.capabilities = _capabilities_from_info(
+                rec.uuids,
+                battery_available=self.battery.get(rec.device_id)["available"],
+            )
+            if bat_update is not None and "battery" in rec.enabled_features:
+                self._emit(rec.device_id, "battery.changed", bat_update)
+            elif rec.capabilities != old_caps:
+                self._emit(
+                    rec.device_id, "device.capabilities_changed", self._public(rec)
+                )
+
+    # WebSocket event stream
+
+    def _emit(self, device_id: str | None, event_type: str, data: dict) -> None:
+        for ws, client in list(self._clients.items()):
+            if len(client.queue) >= DEVICE_WS_QUEUE_SIZE:
+                self._clients.pop(ws, None)
+                asyncio.create_task(ws.close(code=1013))
+                continue
+            client.sequence += 1
+            client.queue.append(
+                {
+                    "stream_id": client.stream_id,
+                    "sequence": client.sequence,
+                    "device_id": device_id,
+                    "type": event_type,
+                    "data": data,
+                }
+            )
+            client.wakeup.set()
+
+    async def _send_loop(
+        self, ws: web.WebSocketResponse, client: _DeviceClient
+    ) -> None:
+        try:
+            while not ws.closed:
+                while client.queue:
+                    await ws.send_json(client.queue.popleft())
+                client.wakeup.clear()
+                if not client.queue:
+                    await client.wakeup.wait()
+        except (ConnectionError, RuntimeError):
+            with suppress(Exception):
+                await ws.close()
+
+    async def handle_ws(
+        self, r: web.Request, *, authorized: Callable[[], bool]
+    ) -> web.StreamResponse:
+        ws = web.WebSocketResponse(heartbeat=30, timeout=2)
+        await ws.prepare(r)
+        if not authorized() or not self.has_session():
+            await ws.close(code=1008)
+            return ws
+        client = _DeviceClient(stream_id=str(uuid4()))
+        client.sequence = 1
+        client.queue.append(
+            {
+                "stream_id": client.stream_id,
+                "sequence": 1,
+                "device_id": None,
+                "type": "device.snapshot",
+                "data": self.list_devices(),
+            }
+        )
+        client.wakeup.set()
+        self._clients[ws] = client
+        client.sender = asyncio.create_task(self._send_loop(ws, client))
+        try:
+            async for _ in ws:
+                await ws.close(code=1008)
+        finally:
+            self._clients.pop(ws, None)
+            if client.sender is not None:
+                client.sender.cancel()
+                await asyncio.gather(client.sender, return_exceptions=True)
+        return ws
+
+    # Session lifecycle
+
+    async def on_session_change(self, *, authorized: bool) -> None:
+        clients = tuple(self._clients)
+        self._clients.clear()
+        await asyncio.gather(
+            *(ws.close(code=1008) for ws in clients), return_exceptions=True
+        )
+        await self._cancel_background()
+        if not authorized:
+            for rec in self._records.values():
+                rec.explicit_hold = False
+
+    async def revoke(self) -> None:
+        await self.on_session_change(authorized=False)
+
+    async def stop(self) -> None:
+        self.backend.set_device_observer(None)
+        await self.on_session_change(authorized=False)
+
+    async def _cancel_background(self) -> None:
+        tasks = [
+            *self._reg_tasks.values(),
+            *self._reconnect_tasks.values(),
+            *self._op_tasks.values(),
+        ]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

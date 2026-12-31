@@ -130,6 +130,39 @@ class BleBackend(Protocol):
     async def close(self) -> None: ...
 
 
+class DeviceBackend(Protocol):
+    async def adapters(self) -> list[dict]: ...
+    async def bonded_devices(self) -> list[dict]: ...
+    async def inspect_device(self, adapter_id: str, address: str) -> dict | None: ...
+    async def pair_device(
+        self,
+        adapter_id: str,
+        address: str,
+        valid: Callable[[], bool],
+        *,
+        can_remove: Callable[[], bool] | None = None,
+    ) -> bool: ...
+    async def connect_device(
+        self, adapter_id: str, address: str, valid: Callable[[], bool]
+    ) -> None: ...
+    async def disconnect_device(
+        self,
+        adapter_id: str,
+        address: str,
+        *,
+        can_disconnect_link: Callable[[], bool],
+    ) -> bool: ...
+    async def remove_device(
+        self,
+        adapter_id: str,
+        address: str,
+        *,
+        can_remove: Callable[[], bool],
+    ) -> None: ...
+    def set_device_observer(self, callback: Callable[[dict], None] | None) -> None: ...
+    def device_snapshot(self, adapter_id: str, address: str) -> dict | None: ...
+
+
 @dataclass(frozen=True)
 class Runtime:
     store: Store
@@ -142,6 +175,7 @@ class Runtime:
     output_delay: Callable[[str, str], dict | None] | None = None
     quiet: Callable[[str, str], bool] | None = None
     ble: BleBackend | None = None
+    devices: DeviceBackend | None = None
 
 
 class Database:
@@ -175,7 +209,7 @@ class Database:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 6:
+                if version > 7:
                     raise RuntimeError(
                         "Newer database schema. Restore the matching service version."
                     )
@@ -225,7 +259,31 @@ class Database:
                     self.db.execute(
                         "CREATE TABLE ble_bonds(adapter TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY(adapter, address))"
                     )
-                    self.db.execute("PRAGMA user_version=6")
+                if version < 7:
+                    self.db.execute(
+                        "CREATE TABLE devices("
+                        "device_id TEXT PRIMARY KEY, "
+                        "device_key TEXT UNIQUE NOT NULL, "
+                        "adapter_id TEXT NOT NULL, "
+                        "address TEXT NOT NULL, "
+                        "speaker_id TEXT, "
+                        "owned INTEGER NOT NULL DEFAULT 0, "
+                        "config_revision INTEGER NOT NULL DEFAULT 1, "
+                        "body TEXT NOT NULL)"
+                    )
+                    self.db.execute(
+                        "CREATE TABLE device_removed("
+                        "device_id TEXT PRIMARY KEY, "
+                        "result TEXT NOT NULL)"
+                    )
+                    self.db.execute(
+                        "CREATE TABLE device_requests("
+                        "id TEXT PRIMARY KEY, "
+                        "fingerprint TEXT NOT NULL, "
+                        "result TEXT NOT NULL, "
+                        "job TEXT UNIQUE)"
+                    )
+                    self.db.execute("PRAGMA user_version=7")
         except BaseException:
             self.db.close()
             raise

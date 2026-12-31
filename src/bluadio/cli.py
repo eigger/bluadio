@@ -239,6 +239,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                     output_delay=radio.output_delay,
                     quiet=quiet,
                     ble=ble_radio,
+                    devices=radio,
                 ),
                 stop,
                 path,
