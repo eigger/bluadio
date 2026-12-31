@@ -13,6 +13,7 @@ Linux 호스트를 통해 Home Assistant 미디어를 블루투스 스피커 또
 
 - 64비트 ARM(arm64) 또는 Intel/AMD(amd64)의 Debian 13, Raspberry Pi OS 13(trixie), Ubuntu 24.04 이상. amd64는 Bluadio 0.10.0부터 지원하며 실제 스피커로는 아직 확인하지 않았습니다. Debian 12(bookworm)에서는 아무것도 바꾸지 않고 설치를 멈춥니다.
 - 유선 출력 또는 Classic Bluetooth 어댑터와 A2DP 스피커.
+- 유선랜 연결을 권장합니다. 라즈베리 파이 같은 보드는 Wi-Fi와 Bluetooth가 칩 하나를 함께 쓰므로 Wi-Fi에서는 재생이 멈추거나 끊길 수 있습니다. Wi-Fi를 써야 한다면 5GHz를 권장합니다.
 - Home Assistant 2026.8.0 이상과 [Bluadio 통합](https://github.com/eigger/hass-bluadio).
 
 ## 첫 실행

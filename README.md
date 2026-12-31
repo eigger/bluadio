@@ -13,6 +13,7 @@ Play Home Assistant media on Bluetooth speakers or wired outputs through a Linux
 
 - A 64-bit ARM (arm64) or Intel/AMD (amd64) host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. amd64 needs Bluadio 0.10.0 or newer and has not been tested with physical speakers yet. On Debian 12 (bookworm) the installer stops without changes.
 - A wired output or a Classic Bluetooth adapter with an A2DP speaker.
+- Ethernet is recommended. Boards such as the Raspberry Pi use one chip for Wi-Fi and Bluetooth, so playback over Wi-Fi can stall or stop. If you must use Wi-Fi, prefer 5 GHz.
 - Home Assistant 2026.8.0 or newer with the [Bluadio integration](https://github.com/eigger/hass-bluadio).
 
 ## First run
