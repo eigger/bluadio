@@ -335,8 +335,6 @@ class AudioInputManager:
         sess.deadline = self.clock() + sess.max_duration_s
         ws = web.WebSocketResponse(heartbeat=15, timeout=2)
         sess.ws = ws
-        await ws.prepare(r)
-
         stream: CaptureStream | None = None
         reader_task: asyncio.Task | None = None
         sender_task: asyncio.Task | None = None
@@ -346,6 +344,7 @@ class AudioInputManager:
         wakeup = asyncio.Event()
         close_code = 1000
         try:
+            await ws.prepare(r)
             if not authorized():
                 self._request_stop(sess, "unauthorized")
                 close_code = 1008

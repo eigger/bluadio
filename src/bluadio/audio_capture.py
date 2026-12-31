@@ -266,5 +266,5 @@ class PipeWireCaptureBackend:
             env=protected_capture_env(token),
         )
         return PipeWireCaptureStream(
-            process, graph, src, token, valid=valid, on_error=on_error
+            process, Graph(), src, token, valid=valid, on_error=on_error
         )

@@ -2124,10 +2124,14 @@ class DeviceManager:
         if existing is not None:
             if existing.get("status") == "succeeded":
                 # Never persist or replay stream_token from SQLite.
+                status = self.audio_input.device_status(did)
+                session_id = existing.get("session_id")
                 return {
-                    "session_id": existing.get("session_id"),
+                    "session_id": session_id,
                     "device_id": did,
-                    "status": self.audio_input.device_status(did)["state"],
+                    "status": status["state"]
+                    if status["session_id"] == session_id
+                    else "stopped",
                 }
             raise Fault(
                 existing.get("error_code") or existing.get("status") or "failed", 409

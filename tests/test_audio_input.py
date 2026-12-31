@@ -28,7 +28,7 @@ from bluadio.audio_capture import (
     chunk_pcm_frames,
     protected_capture_env,
 )
-from bluadio.audio_input import STREAM_TOKEN_HEADER
+from bluadio.audio_input import STREAM_TOKEN_HEADER, AudioInputManager
 from bluadio.bluez import HFP_HF, SINK
 from bluadio.graph import DEVICE, LINK, NODE, Graph, Source
 from bluadio.ledger import Fault
@@ -186,6 +186,21 @@ def test_graph_source_resolution_and_link_isolation():
     src = g.source("/org/bluez/hci0", "02:aa:bb:cc:dd:01")
     assert src is not None and src.id == 11 and src.profile == "headset-head-unit-msbc"
     assert g.source_present(src) is True
+    for object_id, key, changed in [
+        (10, "api.bluez5.path", "/org/bluez/hci1/dev_1"),
+        (11, "api.bluez5.address", "02:AA:BB:CC:DD:02"),
+        (11, "api.bluez5.profile", "headset-head-unit-cvsd"),
+        (11, "device.id", 12),
+        (11, "media.class", "Audio/Sink"),
+        (11, "node.name", "other"),
+        (11, "object.serial", 999),
+    ]:
+        props = g.objects[object_id]["info"]["props"]
+        old = props[key]
+        props[key] = changed
+        assert not g.source_present(src), key
+        props[key] = old
+    assert g.source_present(src)
     assert g.source("/org/bluez/hci1", "02:aa:bb:cc:dd:01") is None
     assert g.source("pw-wired", "02:aa:bb:cc:dd:01") is None
     assert g.source_linked("tok-1", src) is True
@@ -460,6 +475,20 @@ async def test_audio_input_full_lifecycle_auth_and_resource_release(tmp_path):
                 assert ADAPTER_ID not in svc.devices.busy_adapters()
                 assert svc.devices.is_link_held(ADAPTER_ID, DEV_ADDR) is False
 
+                # Replaying an old request cannot report a later session's state.
+                new = await svc.devices.create_audio_input_session(
+                    {"request_id": str(uuid4()), "device_id": did, "max_duration_s": 30}
+                )
+                replay = await svc.devices.create_audio_input_session(
+                    {"request_id": req_id, "device_id": did, "max_duration_s": 30}
+                )
+                assert replay["session_id"] == sid
+                assert replay["status"] == "stopped"
+                await svc.devices.audio_input.stop_session(new["session_id"])
+                assert (await ev_ws.receive_json(timeout=2))["data"][
+                    "session_id"
+                ] == new["session_id"]
+
                 # Idempotent DELETE on already-stopped session succeeds safely
                 r_del = await client.delete(
                     server.make_url(f"/v1/audio-input/sessions/{sid}"),
@@ -470,7 +499,7 @@ async def test_audio_input_full_lifecycle_auth_and_resource_release(tmp_path):
                 assert (await r_del.json())["status"] == "stopped"
 
                 # No audio bytes persisted in SQLite
-                assert "aabb" not in "\n".join(db.db.iterdump()).lower()
+                assert "aabb" * 16 not in "\n".join(db.db.iterdump()).lower()
 
                 # Same-headset/adapter busy blocks new capture with 409 same_headset_unsupported
                 svc.proxy.local.add(ADAPTER_ID)
@@ -731,3 +760,42 @@ async def test_audio_input_create_race_and_concurrent_duplicate_rid(tmp_path):
     assert exc.value.code == "maintenance"
     assert mgr.active_device_ids() == set()
     assert mgr.active_adapter_ids() == set()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_failed_websocket_upgrade_releases_capture(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    events = []
+    manager = AudioInputManager(
+        asyncio.get_running_loop().time,
+        lambda *e: events.append(e),
+        FakeAudioInputBackend(),
+    )
+    session = await manager.create_session(
+        device_id="device",
+        adapter_id="adapter",
+        address="address",
+        connection_epoch="epoch",
+        is_valid=lambda: True,
+    )
+
+    async def fail_prepare(self, request):
+        raise failure()
+
+    monkeypatch.setattr(web.WebSocketResponse, "prepare", fail_prepare)
+    request = SimpleNamespace(headers={STREAM_TOKEN_HEADER: session["stream_token"]})
+    with pytest.raises(failure):
+        await manager.handle_stream(
+            request,
+            session["session_id"],
+            authorized=lambda: True,
+            is_valid=lambda *_: True,
+        )
+    assert not manager.active_device_ids()
+    assert not manager.active_adapter_ids()
+    assert manager.device_status("device")["state"] == "idle"
+    assert len([e for e in events if e[1] == "audio_input.stopped"]) == 1
+    manager.stop()

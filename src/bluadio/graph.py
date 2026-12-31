@@ -37,6 +37,9 @@ class Source:
     serial: object
     device: object
     profile: str
+    adapter: str = ""
+    address: str = ""
+    path: str = ""
 
 
 class Graph:
@@ -157,15 +160,22 @@ class Graph:
                 and not name.endswith(".monitor")
             ):
                 found.append(
-                    Source(i, name, p.get("object.serial"), p.get("device.id"), prof)
+                    Source(
+                        i,
+                        name,
+                        p.get("object.serial"),
+                        p.get("device.id"),
+                        prof,
+                        adapter,
+                        target,
+                        path,
+                    )
                 )
         return found[0] if len(found) == 1 else None
 
     def source_present(self, source: Source) -> bool:
-        p = self.objects.get(source.id, {}).get("info", {}).get("props", {})
-        return (
-            p.get("node.name") == source.name
-            and p.get("object.serial") == source.serial
+        return bool(source.adapter and source.address and source.path) and (
+            self.source(source.adapter, source.address) == source
         )
 
     def incoming(self, node: int) -> set[int]:
