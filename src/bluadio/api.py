@@ -13,6 +13,8 @@ from uuid import UUID, uuid4
 from aiohttp import web
 from yarl import URL
 
+from .ble import BleProxy
+from .bluez import BlueZ
 from .ledger import Fault, require
 from .maintenance import Maintenance
 from .proxy import Proxy
@@ -71,6 +73,24 @@ class Control:
             if runtime.bluetooth and isinstance(runtime.store, Database)
             else None
         )
+        self.ble: BleProxy | None = None
+        if runtime.ble and isinstance(runtime.store, Database):
+            self.ble = BleProxy(
+                runtime.store.identity(),
+                runtime.store,
+                runtime.ble,
+                runtime.clock,
+                is_route_device=self._is_route_device,
+                is_maintenance=lambda: bool(self.proxy and self.proxy.maintenance),
+                epoch=self.epoch,
+            )
+            if self.proxy:
+                self.proxy.ble_shared = self.ble.is_shared
+                self.proxy.ble_audio_allowed = self.ble.audio_allowed
+                self.proxy.ble_role = self.ble.adapter_role
+                self.proxy.on_adapters = self.ble.refresh_adapters
+            if isinstance(runtime.bluetooth, BlueZ):
+                runtime.bluetooth.shared = self.ble.is_shared
 
         self.updates = None
         self.updates_error = "update_unavailable"
@@ -139,6 +159,19 @@ class Control:
         self.runtime.store.save(session)
         self.session = session
 
+    def _is_route_device(self, adapter_id: str, address: str) -> bool:
+        if not self.proxy:
+            return False
+        rows = self.proxy.db.execute(
+            "SELECT body, address FROM routes WHERE upper(address)=?",
+            (address.upper(),),
+        ).fetchall()
+        import json
+
+        return any(
+            json.loads(body).get("adapter_id") == adapter_id for body, _addr in rows
+        )
+
     async def revoke(self) -> None:
         self.attempts = 0
         self.code_hash = ""
@@ -147,6 +180,8 @@ class Control:
     async def end_session(self) -> None:
         if self.session:
             self.persist(replace(self.session, token_hash=""))
+        if self.ble:
+            await self.ble.revoke()
         await self.disconnect_clients()
 
     async def disconnect_clients(self) -> None:
@@ -159,15 +194,18 @@ class Control:
         )
 
     def state(self) -> dict:
-        return {
+        capabilities = (
+            ["self_update"] if self.updates and self.updates.updater.source else []
+        )
+        if self.ble:
+            capabilities.append("ble_proxy")
+        payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
             "service_version": version("bluadio"),
             "deployment": "standalone",
             "scopes": SCOPES,
-            "capabilities": ["self_update"]
-            if self.updates and self.updates.updater.source
-            else [],
+            "capabilities": capabilities,
             "epoch": self.epoch,
             "seq": self.seq,
             "adapters": [],
@@ -178,6 +216,9 @@ class Control:
             "maintenance": False,
             **(self.proxy.state() if self.proxy else {}),
         }
+        if self.ble:
+            payload["ble_proxy"] = self.ble.state()
+        return payload
 
     def event(self, kind: str, data: dict) -> dict:
         return {"epoch": self.epoch, "seq": self.seq, "type": kind, "data": data}
@@ -263,6 +304,22 @@ class Control:
             ]
             if self.updates:
                 self.background.append(asyncio.create_task(self.updates.watch()))
+            if self.ble:
+                self.background.append(asyncio.create_task(self._watch_maintenance()))
+                if self.ble.enabled and not self.ble.clients:
+                    self.ble._schedule_grace()
+
+    async def _watch_maintenance(self) -> None:
+        assert self.proxy and self.ble
+        was = self.proxy.maintenance
+        while True:
+            cur = self.proxy.maintenance
+            if cur and not was:
+                await self.ble.pause_for_maintenance()
+            elif was and not cur:
+                await self.ble.refresh_adapters()
+            was = cur
+            await asyncio.sleep(0.2)
 
     async def watch(self) -> None:
         assert self.proxy
@@ -279,9 +336,66 @@ class Control:
         await asyncio.gather(*self.background, return_exceptions=True)
         if self.updates:
             await self.updates.close()
+        if self.ble:
+            await self.ble.stop()
         await self.close(app)
         if self.proxy:
             await self.proxy.radio.close()
+
+    async def ble_http(self, r: web.Request) -> web.StreamResponse:
+        if not self.authorized(r):
+            return error(401, "unauthorized")
+        if not self.ble:
+            return error(404, "not_found")
+        if r.path == "/v1/ble/events":
+            return await self.ble.handle_ws(r)
+        b: dict = {}
+        try:
+            if r.method in ("POST", "PUT"):
+                data = await r.json()
+                require(isinstance(data, dict))
+                b = data
+            if not self.authorized(r):
+                return error(401, "unauthorized")
+            if r.path == "/v1/ble/config":
+                if r.method == "GET":
+                    return web.json_response(self.ble.public_config())
+                result = await self.ble.apply_config(b)
+                if self.proxy:
+                    await self.proxy.refresh()
+                return web.json_response(result)
+            if r.path == "/v1/ble/connections":
+                if r.method == "GET":
+                    return web.json_response(self.ble.list_connections())
+                return web.json_response(await self.ble.connect(b), status=201)
+            handle = r.match_info["handle"]
+            if r.method == "DELETE":
+                gen = int(r.query["generation"])
+                return web.json_response(await self.ble.disconnect(handle, gen))
+            if r.path.endswith("/services"):
+                gen = int(r.query["generation"])
+                refresh = r.query.get("refresh", "false")
+                require(refresh in ("true", "false"))
+                return web.json_response(
+                    await self.ble.services(handle, gen, refresh == "true")
+                )
+            if r.path.endswith("/read"):
+                return web.json_response(await self.ble.read(handle, b))
+            if r.path.endswith("/write"):
+                return web.json_response(await self.ble.write(handle, b))
+            if r.path.endswith("/notify"):
+                return web.json_response(await self.ble.notify(handle, b))
+            if r.path.endswith("/pair"):
+                return web.json_response(await self.ble.pair(handle, b))
+            if r.path.endswith("/clear-cache"):
+                return web.json_response(await self.ble.clear_cache(handle, b))
+            raise Fault("not_found", 404)
+        except (ValueError, KeyError, TypeError, Fault) as exc:
+            fault = exc if isinstance(exc, Fault) else Fault("invalid_argument", 422)
+            payload = {"error_code": fault.code, "retryable": False}
+            if isinstance(b.get("request_id"), str) and len(b["request_id"]) == 36:
+                payload["request_id"] = b["request_id"]
+            return web.json_response(payload, status=fault.status)
 
     async def service(self, r: web.Request) -> web.Response:
         if not self.authorized(r):
@@ -432,7 +546,7 @@ class Control:
             return web.json_response(payload, status=fault.status)
 
     def app(self) -> web.Application:
-        app = web.Application(client_max_size=8192)
+        app = web.Application(client_max_size=65536)
         app.router.add_put("/v1/media-origins", self.handle)
         app.router.add_put("/v1/discovery", self.handle)
         app.router.add_post("/v1/enroll", self.enroll)
@@ -451,6 +565,17 @@ class Control:
         app.router.add_get("/v1/update", self.service, allow_head=False)
         app.router.add_post("/v1/update", self.service)
         app.router.add_post("/v1/update/check", self.service)
+        app.router.add_get("/v1/ble/config", self.ble_http, allow_head=False)
+        app.router.add_put("/v1/ble/config", self.ble_http)
+        app.router.add_get("/v1/ble/events", self.ble_http, allow_head=False)
+        app.router.add_get("/v1/ble/connections", self.ble_http, allow_head=False)
+        app.router.add_post("/v1/ble/connections", self.ble_http)
+        app.router.add_delete("/v1/ble/connections/{handle}", self.ble_http)
+        app.router.add_get(
+            "/v1/ble/connections/{handle}/services", self.ble_http, allow_head=False
+        )
+        for op in ("read", "write", "notify", "pair", "clear-cache"):
+            app.router.add_post(f"/v1/ble/connections/{{handle}}/{op}", self.ble_http)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
         return app

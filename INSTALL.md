@@ -47,6 +47,16 @@ Playback ends when the terminal closes. While Home Assistant uses the adapter th
 
 During playback, check `a2dp_delay` in `bluadio doctor`. Reporting is `available` if BlueZ exposed a Delay value and `unknown` if unconfirmed. An empty list means no output transport was observed. `initial_ms` and `current_ms` show the first observed and current reported values. A missing value is `null`, distinct from zero. Each transport retains its last 16 `changes` with Unix time in seconds, delay in ms and transport state. The last four closed transports remain available until service restart. Watch new `bluetooth.delay` events with `bluadio monitor`. This neither measures acoustic latency nor adjusts playback.
 
+## Optional BLE proxy
+
+The optional `ble_proxy` capability (API v1) is disabled by default for new and existing installations. Configure it from Home Assistant under **Settings → Devices & services → Bluadio → Configure**:
+
+- Per-adapter roles: `audio_only` (default), `ble_only`, `dual` (experimental), or `disabled`.
+- Scanning uses a separate D-Bus client (`Transport=le`, `DuplicateData=true`). Only `active` scanning is advertised by BlueZ D-Bus.
+- GATT connections are disabled by default and require explicit approved addresses (`AA:BB:CC:DD:EE:FF` or `/random`), limited to 1 atomic slot per adapter. Dual-mode devices and existing OS bonds owned by other apps are protected.
+- Turning the option off, revoking the token (`bluadio revoke`), unplugging the adapter, or losing the BLE event stream past the 15-second grace period cleans up only service-owned BLE scans, subscriptions, and slots while leaving A2DP audio and OS pairings intact.
+- Raw BLE addresses, advertisement payloads, GATT values, and tokens are excluded from API state, diagnostics, and logs.
+
 ## Maintenance
 
 Stop playback first. Then install the update from its entity in Home Assistant, or on the host:

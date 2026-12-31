@@ -83,6 +83,10 @@ class Proxy:
         self.ended: dict[str, list[float]] = {}  # When such links were ended.
         self.parting: dict[str, asyncio.Event] = {}  # Adapters ending one now.
         self.missed = 0  # Refreshes in a row that BlueZ did not answer.
+        self.ble_shared: Callable[[str, str], bool] | None = None
+        self.ble_audio_allowed: Callable[[str], bool] | None = None
+        self.ble_role: Callable[[str], str] | None = None
+        self.on_adapters: Callable[[dict[str, dict]], object] | None = None
 
     def emit(self, kind: str, data: dict) -> None:
         if kind in ("speaker.added", "speaker.updated") and "connection" in data:
@@ -163,12 +167,23 @@ class Proxy:
                     )
         old = self.scans.adapters
         self.scans.adapters = adapters
+        if self.ble_audio_allowed:
+            for a, v in list(adapters.items()):
+                if not a.startswith("pw-") and not self.ble_audio_allowed(a):
+                    role = self.ble_role(a) if self.ble_role else "disabled"
+                    adapters[a] = dict(
+                        v, available=False, error_code=role or "disabled"
+                    )
         self.ready = True
         for a in old.keys() | adapters.keys():
             if old.get(a) != adapters.get(a):
                 self.emit(
                     "adapter.updated", adapters.get(a) or dict(old[a], available=False)
                 )
+        if self.on_adapters:
+            result = self.on_adapters(adapters)
+            if asyncio.iscoroutine(result):
+                await result
         try:
             self.notice_links()
         except Exception as err:  # Reporting must not end the adapter checks.
@@ -220,6 +235,7 @@ class Proxy:
             and a not in self.scans.tasks  # It would end a search early.
             and self.linked(a, address)
             and self.runtime.quiet(a, address)
+            and not (self.ble_shared and self.ble_shared(a, address))
         )
 
     async def parted(self, adapter: object) -> None:
@@ -792,9 +808,12 @@ class Proxy:
         address, owned = self.db.execute(
             "SELECT address,owned FROM routes WHERE sid=?", (sid,)
         ).fetchone()
+        shared = bool(self.ble_shared and self.ble_shared(a, address))
         result = {
             "unpair_status": "not_requested"
             if not unpair
+            else "shared_preserved"
+            if shared
             else "unknown"
             if owned
             else "not_owned"
@@ -806,7 +825,7 @@ class Proxy:
             self.db.execute("DELETE FROM routes WHERE sid=?", (sid,))
         self.speakers.pop(sid, None)
         self.emit("speaker.removed", {"speaker_id": sid, "route_id": match})
-        if unpair and owned:
+        if unpair and owned and not shared:
             self.removing.add(a)
             try:
                 await self.radio.remove(a, address)

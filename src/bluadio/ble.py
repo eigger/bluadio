@@ -1,0 +1,1569 @@
+"""Optional BLE proxy coordinator with approval checks, atomic slots, and bounded queues.
+
+All ownership, approval, and slot transitions occur synchronously on the
+service event loop before awaiting the BLE backend. Never log raw BLE
+addresses, raw advertisement bytes, GATT values, or credentials.
+"""
+
+import asyncio
+import hashlib
+import re
+from collections.abc import Callable
+from contextlib import suppress
+from uuid import uuid4
+
+from aiohttp import web
+
+from .ledger import Fault, require, uuid
+from .runtime import BleBackend, Database
+
+ROLES = ("audio_only", "ble_only", "dual", "disabled")
+GATT_OPERATIONS = (
+    "discover",
+    "read",
+    "write",
+    "write_without_response",
+    "notify",
+    "indicate",
+    "pair",
+    "unpair",
+    "clear_cache",
+)
+DISCONNECT_GRACE_S = 15
+DEFAULT_SLOTS = 1
+VERIFIED_MAX_SLOTS = 1
+MAX_WRITE_BYTES = 512
+CONTROL_QUEUE_SIZE = 256
+ADV_QUEUE_SIZE = 256
+ADDRESS_RE = re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
+
+
+def _norm_address(value: object) -> str:
+    require(isinstance(value, str) and bool(ADDRESS_RE.fullmatch(value)))
+    assert isinstance(value, str)
+    return value.upper()
+
+
+def _norm_address_type(value: object) -> str:
+    if value is None:
+        return "public"
+    require(value in ("public", "random"))
+    assert isinstance(value, str)
+    return value
+
+
+def _suffix(address: str) -> str:
+    return address.upper()[-5:]
+
+
+def _parse_hex(value: object) -> bytes:
+    require(isinstance(value, str))
+    assert isinstance(value, str)
+    try:
+        return bytes.fromhex(value)
+    except ValueError as err:
+        raise Fault("invalid_argument", 422) from err
+
+
+def _check_uuid(value: object) -> str:
+    require(isinstance(value, str))
+    assert isinstance(value, str)
+    return uuid(value)
+
+
+def _positive_int(value: object) -> int:
+    require(type(value) is int and value >= 0)
+    assert isinstance(value, int)
+    return value
+
+
+class BleProxy:
+    """Manages BLE config, remote scanners, bounded WS queues, and GATT handles."""
+
+    def __init__(
+        self,
+        bridge_id: str,
+        store: Database,
+        backend: BleBackend,
+        clock: Callable[[], float],
+        *,
+        is_route_device: Callable[[str, str], bool] | None = None,
+        is_maintenance: Callable[[], bool] | None = None,
+        disconnect_grace_s: float = DISCONNECT_GRACE_S,
+        verified_max_slots: int = VERIFIED_MAX_SLOTS,
+        epoch: str | None = None,
+    ) -> None:
+        self.bridge_id = bridge_id
+        self.store = store
+        self.backend = backend
+        self.clock = clock
+        self.epoch: str = epoch or str(uuid4())
+        self.is_route_device = is_route_device or (lambda _a, _addr: False)
+        self.is_maintenance = is_maintenance or (lambda: False)
+        self.disconnect_grace_s = disconnect_grace_s
+        self.verified_max_slots = max(1, verified_max_slots)
+
+        enabled, config = store.ble_config()
+        self.enabled: bool = enabled
+        self.config: dict[str, dict] = config if isinstance(config, dict) else {}
+        self.generation: int = 1
+        self.seq: int = 0
+        self.adapter_info: dict[str, dict] = {}
+        self.scanning: set[str] = set()
+        self.scan_locks: dict[str, asyncio.Lock] = {}
+        self.scan_seq: int = 0
+        self.scan_tokens: dict[str, int] = {}
+        self.scan_generations: dict[str, int] = {}
+        self.scan_backend_sessions: dict[str, int] = {}
+        self.backend_session: int = backend.scan_session()
+        self.starting_scans: dict[str, int] = {}
+        self.scan_uncertain: set[str] = set()
+        self.dropped: dict[str, int] = {}
+        self.last_ad_at: dict[str, float] = {}
+        self.adapter_errors: dict[str, str | None] = {}
+
+        # Active and in-flight connection handles keyed by connection_handle.
+        self.connections: dict[str, dict] = {}
+        # Atomic slot accounting: adapter_id -> set of connection handles.
+        self.slots: dict[str, set[str]] = {}
+        # Idempotency records for connect/write/pair requests (never auto-retry!).
+        self.requests: dict[str, dict] = {}
+        self.inflight: dict[str, tuple[dict, asyncio.Future]] = {}
+        self.quarantined: dict[str, dict] = {}
+        # Dedicated BLE WebSocket clients and separate control/adv queues.
+        self.clients: dict[
+            web.WebSocketResponse, tuple[asyncio.Queue, asyncio.Queue, asyncio.Task]
+        ] = {}
+        self.closing: dict[str, asyncio.Task[bool]] = {}
+        self.closing_adapters: dict[str, str] = {}
+        self.grace_task: asyncio.Task | None = None
+        self.cleanup_task: asyncio.Task | None = None
+        self.grace_expired = False
+        self.closed = False
+
+    def _adapter_cfg(self, adapter_id: str) -> dict:
+        raw = self.config.get(adapter_id)
+        if not isinstance(raw, dict):
+            return {
+                "role": "audio_only",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": DEFAULT_SLOTS,
+                "approved_devices": [],
+            }
+        return {
+            "role": raw.get("role", "audio_only")
+            if raw.get("role") in ROLES
+            else "audio_only",
+            "scan_mode": raw.get("scan_mode", "active"),
+            "connect_enabled": bool(raw.get("connect_enabled", False)),
+            "max_slots": min(
+                max(1, int(raw.get("max_slots", DEFAULT_SLOTS))),
+                self.verified_max_slots,
+            ),
+            "approved_devices": list(raw.get("approved_devices", [])),
+        }
+
+    def adapter_role(self, adapter_id: str) -> str:
+        if not self.enabled:
+            return "audio_only"
+        return self._adapter_cfg(adapter_id)["role"]
+
+    def audio_allowed(self, adapter_id: str) -> bool:
+        return self.adapter_role(adapter_id) in ("audio_only", "dual")
+
+    def is_shared(self, adapter_id: str, address: str) -> bool:
+        target = address.upper()
+        return any(
+            c["adapter_id"] == adapter_id and c["address"] == target
+            for c in self.connections.values()
+        )
+
+    def _slots_total(self, adapter_id: str) -> int:
+        return self._adapter_cfg(adapter_id)["max_slots"]
+
+    def _approved_set(self, adapter_id: str) -> set[tuple[str, str]]:
+        return {
+            (entry["address"].upper(), entry.get("address_type", "public"))
+            for entry in self._adapter_cfg(adapter_id)["approved_devices"]
+            if isinstance(entry, dict) and isinstance(entry.get("address"), str)
+        }
+
+    def _source(self, adapter_id: str | None = None) -> str:
+        if adapter_id:
+            return f"bluadio:{self.bridge_id}:{adapter_id}"
+        return f"bluadio:{self.bridge_id}"
+
+    def _make_event(self, kind: str, data: dict, adapter_id: str | None = None) -> dict:
+        self.seq += 1
+        return {
+            "source": self._source(adapter_id),
+            "generation": self.generation,
+            "seq": self.seq,
+            "type": kind,
+            "data": data,
+        }
+
+    def _emit_control(
+        self, kind: str, data: dict, adapter_id: str | None = None
+    ) -> None:
+        msg = self._make_event(kind, data, adapter_id)
+        for ws, (ctrl_q, _adv_q, _task) in list(self.clients.items()):
+            if ctrl_q.full():
+                self._drop_client(ws, 1013)
+            else:
+                ctrl_q.put_nowait(msg)
+
+    def _emit_ad(self, adapter_id: str, payload: dict) -> None:
+        if not self.enabled or adapter_id not in self.scanning:
+            return
+        self.last_ad_at[adapter_id] = payload.get("observed_at", self.clock())
+        msg = self._make_event(
+            "ble.advertisement",
+            {
+                "adapter_id": adapter_id,
+                "observed_age_ms": max(
+                    0,
+                    int(
+                        (self.clock() - payload.get("observed_at", self.clock())) * 1000
+                    ),
+                ),
+                "address": payload["address"],
+                "address_type": payload.get("address_type", "public"),
+                "rssi": payload.get("rssi", -127),
+                "name": payload.get("name"),
+                "tx_power": payload.get("tx_power"),
+                "service_uuids": list(payload.get("service_uuids", [])),
+                "service_data": dict(payload.get("service_data", {})),
+                "manufacturer_data": dict(payload.get("manufacturer_data", {})),
+                "raw": payload.get("raw"),
+                "connectable": bool(
+                    self._adapter_cfg(adapter_id)["connect_enabled"]
+                    and self._adapter_cfg(adapter_id)["role"] in ("ble_only", "dual")
+                ),
+            },
+            adapter_id,
+        )
+        for _ws, (ctrl_q, adv_q, _task) in list(self.clients.items()):
+            if adv_q.full():
+                self.dropped[adapter_id] = self.dropped.get(adapter_id, 0) + 1
+                dropped_msg = self._make_event(
+                    "ble.dropped",
+                    {
+                        "adapter_id": adapter_id,
+                        "dropped_advertisements": self.dropped[adapter_id],
+                    },
+                    adapter_id,
+                )
+                if not ctrl_q.full():
+                    ctrl_q.put_nowait(dropped_msg)
+            else:
+                adv_q.put_nowait(msg)
+
+    def _drop_client(self, ws: web.WebSocketResponse, code: int) -> None:
+        entry = self.clients.pop(ws, None)
+        if entry:
+            entry[2].cancel()
+        asyncio.create_task(ws.close(code=code))
+
+    def public_config(self) -> dict:
+        adapters: dict[str, dict] = {}
+        all_ids = set(self.config) | set(self.adapter_info)
+        for aid in sorted(all_ids):
+            cfg = self._adapter_cfg(aid)
+            devices = cfg["approved_devices"]
+            adapters[aid] = {
+                "role": cfg["role"],
+                "scan_mode": cfg["scan_mode"],
+                "connect_enabled": cfg["connect_enabled"],
+                "max_slots": cfg["max_slots"],
+                "approved_count": len(devices),
+                "approved_suffixes": [
+                    _suffix(d["address"])
+                    for d in devices
+                    if isinstance(d, dict) and d.get("address")
+                ],
+            }
+        return {
+            "version": 1,
+            "enabled": self.enabled,
+            "adapters": adapters,
+        }
+
+    def state(self) -> dict:
+        now = self.clock()
+        adapters = []
+        for aid in sorted(self.adapter_info):
+            info = self.adapter_info[aid]
+            cfg = self._adapter_cfg(aid)
+            role = cfg["role"]
+            ble_active = (
+                self.enabled
+                and role in ("ble_only", "dual")
+                and bool(info.get("available"))
+                and bool(info.get("le_supported"))
+                and not self.is_maintenance()
+            )
+            slots_total = cfg["max_slots"]
+            active = len(self.slots.get(aid, set()))
+            last_ad = self.last_ad_at.get(aid)
+            adapters.append(
+                {
+                    "adapter_id": aid,
+                    "name": info.get("name", "Bluetooth"),
+                    "transport": info.get("transport", "unknown"),
+                    "available": bool(info.get("available")),
+                    "le_supported": bool(info.get("le_supported")),
+                    "role": role,
+                    "ble_enabled": ble_active,
+                    "scan_mode": cfg["scan_mode"]
+                    if (
+                        aid in self.scanning
+                        and self.scan_backend_sessions.get(aid)
+                        == self.backend.scan_session()
+                    )
+                    else "none",
+                    "supported_scan_modes": list(
+                        info.get("supported_scan_modes")
+                        or self.backend.supported_scan_modes(aid)
+                    ),
+                    "connect_enabled": bool(cfg["connect_enabled"]),
+                    "connectable": bool(ble_active and cfg["connect_enabled"]),
+                    "slots_total": slots_total,
+                    "slots_free": max(0, slots_total - active),
+                    "active_connections": active,
+                    "approved_count": len(cfg["approved_devices"]),
+                    "gatt_operations": list(GATT_OPERATIONS),
+                    "compatibility": "experimental",
+                    "compatibility_note": "unverified",
+                    "error_code": self.adapter_errors.get(aid)
+                    or info.get("error_code"),
+                    "dropped_advertisements": self.dropped.get(aid, 0),
+                    "last_advertisement_age_s": round(max(0.0, now - last_ad), 3)
+                    if last_ad is not None
+                    else None,
+                }
+            )
+        return {
+            "version": 1,
+            "enabled": self.enabled,
+            "disconnect_grace_s": self.disconnect_grace_s,
+            "generation": self.generation,
+            "adapters": adapters,
+        }
+
+    def list_connections(self) -> dict:
+        return {
+            "generation": self.generation,
+            "connections": [
+                {
+                    "connection_handle": h,
+                    "session_generation": c["generation"],
+                    "adapter_id": c["adapter_id"],
+                    "address_suffix": _suffix(c["address"]),
+                    "connected": bool(c["connected"]),
+                    "mtu": c["mtu"],
+                    "paired": bool(c["paired"]),
+                    "services_resolved": bool(c["services_resolved"]),
+                    "services_changed": bool(c["services_changed"]),
+                }
+                for h, c in self.connections.items()
+            ],
+        }
+
+    async def refresh_adapters(
+        self, classic_adapters: dict[str, dict] | None = None
+    ) -> None:
+        # When BLE is disabled, do NOT open the BLE D-Bus connection.
+        if not self.enabled:
+            if classic_adapters is not None:
+                new_info = {}
+                for aid, v in classic_adapters.items():
+                    if aid.startswith("pw-"):
+                        continue
+                    new_info[aid] = {
+                        "adapter_id": aid,
+                        "name": v.get("name", "Bluetooth"),
+                        "transport": v.get("transport", "unknown"),
+                        "available": bool(v.get("available")),
+                        "le_supported": True,
+                        "supported_scan_modes": list(
+                            self.backend.supported_scan_modes(aid)
+                        ),
+                        "error_code": v.get("error_code"),
+                    }
+                self.adapter_info = new_info
+            return
+        try:
+            listed = await self.backend.adapters()
+        except Exception:
+            for aid in list(self.adapter_info):
+                self.adapter_errors[aid] = "adapter_unavailable"
+                await self._cleanup_adapter(aid, emit_error=True)
+            return
+        await self._sync_backend_session()
+        new_map = {a["adapter_id"]: a for a in listed}
+        removed = set(self.adapter_info) - set(new_map)
+        self.adapter_info = new_map
+        for aid in removed:
+            self.adapter_errors[aid] = "adapter_unavailable"
+            await self._cleanup_adapter(aid, emit_error=True)
+            self.scan_uncertain.discard(aid)
+            for h, q in list(self.quarantined.items()):
+                if q["adapter_id"] == aid:
+                    self.quarantined.pop(h, None)
+                    self._release_slot(aid, h)
+        for aid, info in new_map.items():
+            if not info.get("available"):
+                await self._cleanup_adapter(aid, emit_error=False)
+            elif aid not in self.scan_uncertain:
+                self.adapter_errors.pop(aid, None)
+        for aid in list(self.scan_uncertain):
+            if aid in new_map and new_map[aid].get("available"):
+                await self._check_uncertain_scan(aid)
+        for h, q in list(self.quarantined.items()):
+            aid = q["adapter_id"]
+            if aid in new_map and new_map[aid].get("available"):
+                await self._check_quarantined_handle(h, aid, q["address"])
+        await self._reconcile_scans()
+
+    async def _sync_backend_session(self) -> None:
+        current_session = self.backend.scan_session()
+        if current_session == self.backend_session:
+            return
+        self.backend_session = current_session
+        for aid in list(self.scanning | self.scan_uncertain):
+            async with self._scan_lock(aid):
+                if self.scan_backend_sessions.get(aid) != current_session:
+                    self.scanning.discard(aid)
+                    self.scan_generations.pop(aid, None)
+                    self.scan_tokens.pop(aid, None)
+                    self.scan_backend_sessions.pop(aid, None)
+                    self.scan_uncertain.discard(aid)
+                    if self.adapter_errors.get(aid) == "outcome_unknown":
+                        self.adapter_errors.pop(aid, None)
+
+    def _scan_lock(self, adapter_id: str) -> asyncio.Lock:
+        lock = self.scan_locks.get(adapter_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.scan_locks[adapter_id] = lock
+        return lock
+
+    async def _backend_stop_scan(self, adapter_id: str) -> bool:
+        try:
+            res = await self.backend.stop_scan(adapter_id)
+        except Exception:
+            return False
+        return res is not False
+
+    async def _check_uncertain_scan(self, adapter_id: str) -> bool:
+        state: bool | None = None
+        with suppress(Exception):
+            state = await asyncio.wait_for(
+                self.backend.is_discovering(adapter_id), timeout=5.0
+            )
+        if state is False:
+            self.scan_uncertain.discard(adapter_id)
+            if self.adapter_errors.get(adapter_id) == "outcome_unknown":
+                self.adapter_errors.pop(adapter_id, None)
+            return True
+        return False
+
+    def _scan_wanted(self, adapter_id: str, mode: str, *, expected_gen: int) -> bool:
+        if (
+            not self.enabled
+            or self.grace_expired
+            or self.is_maintenance()
+            or self.closed
+            or self.generation != expected_gen
+            or adapter_id in self.scan_uncertain
+        ):
+            return False
+        info = self.adapter_info.get(adapter_id)
+        if not info or not info.get("available") or not info.get("le_supported"):
+            return False
+        cfg = self._adapter_cfg(adapter_id)
+        return cfg["role"] in ("ble_only", "dual") and cfg["scan_mode"] == mode
+
+    async def _stop_adapter_scan(
+        self, adapter_id: str, *, max_gen: int | None = None
+    ) -> None:
+        async with self._scan_lock(adapter_id):
+            active = adapter_id in self.scanning
+            uncertain = adapter_id in self.scan_uncertain
+            if not active and not uncertain:
+                return
+            if (
+                active
+                and max_gen is not None
+                and self.scan_generations.get(adapter_id, 0) > max_gen
+            ):
+                return
+            prev_sess = self.scan_backend_sessions.get(adapter_id)
+            self.scanning.discard(adapter_id)
+            self.scan_generations.pop(adapter_id, None)
+            self.scan_tokens.pop(adapter_id, None)
+            self.scan_backend_sessions.pop(adapter_id, None)
+            if prev_sess is not None and prev_sess != self.backend.scan_session():
+                self.scan_uncertain.discard(adapter_id)
+                if self.adapter_errors.get(adapter_id) == "outcome_unknown":
+                    self.adapter_errors.pop(adapter_id, None)
+                return
+            if await self._backend_stop_scan(adapter_id):
+                self.scan_uncertain.discard(adapter_id)
+                if self.adapter_errors.get(adapter_id) == "outcome_unknown":
+                    self.adapter_errors.pop(adapter_id, None)
+            else:
+                self.scan_uncertain.add(adapter_id)
+                self.adapter_errors[adapter_id] = "outcome_unknown"
+
+    async def _start_adapter_scan(self, adapter_id: str, mode: str) -> None:
+        self.starting_scans[adapter_id] = self.starting_scans.get(adapter_id, 0) + 1
+        try:
+            async with self._scan_lock(adapter_id):
+                gen = self.generation
+                sess = self.backend.scan_session()
+                if adapter_id in self.scanning or adapter_id in self.scan_uncertain:
+                    return
+                if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                    return
+                self.scan_seq += 1
+                token = self.scan_seq
+
+                def _observer(
+                    payload: dict, adapter: str = adapter_id, tok: int = token
+                ) -> None:
+                    if self.scan_tokens.get(adapter) == tok:
+                        self._emit_ad(adapter, payload)
+
+                try:
+                    await self.backend.start_scan(adapter_id, mode, _observer)
+                except asyncio.CancelledError:
+                    self.scan_uncertain.add(adapter_id)
+                    self.adapter_errors[adapter_id] = "outcome_unknown"
+                    self._emit_control(
+                        "ble.error",
+                        {
+                            "adapter_id": adapter_id,
+                            "error_code": "outcome_unknown",
+                            "recoverable": True,
+                        },
+                        adapter_id,
+                    )
+                    raise
+                except TimeoutError:
+                    self.scan_uncertain.add(adapter_id)
+                    self.adapter_errors[adapter_id] = "outcome_unknown"
+                    self._emit_control(
+                        "ble.error",
+                        {
+                            "adapter_id": adapter_id,
+                            "error_code": "outcome_unknown",
+                            "recoverable": True,
+                        },
+                        adapter_id,
+                    )
+                    return
+                except Fault as err:
+                    if err.code == "outcome_unknown":
+                        self.scan_uncertain.add(adapter_id)
+                        self.adapter_errors[adapter_id] = "outcome_unknown"
+                        self._emit_control(
+                            "ble.error",
+                            {
+                                "adapter_id": adapter_id,
+                                "error_code": "outcome_unknown",
+                                "recoverable": True,
+                            },
+                            adapter_id,
+                        )
+                        return
+                    if self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                        self.adapter_errors[adapter_id] = "adapter_unavailable"
+                        self._emit_control(
+                            "ble.error",
+                            {
+                                "adapter_id": adapter_id,
+                                "error_code": "adapter_unavailable",
+                                "recoverable": True,
+                            },
+                            adapter_id,
+                        )
+                    return
+                except Exception:
+                    if self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                        self.adapter_errors[adapter_id] = "adapter_unavailable"
+                        self._emit_control(
+                            "ble.error",
+                            {
+                                "adapter_id": adapter_id,
+                                "error_code": "adapter_unavailable",
+                                "recoverable": True,
+                            },
+                            adapter_id,
+                        )
+                    return
+                # If the backend session reset while awaiting start_scan, do not stop
+                # the new session or claim the stale start is active.
+                if self.backend.scan_session() != sess:
+                    return
+                # Re-validate after awaiting start_scan while holding the per-adapter lock
+                # so no newer session can have started on this adapter yet.
+                if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                    if not await self._backend_stop_scan(adapter_id):
+                        self.scan_uncertain.add(adapter_id)
+                        self.adapter_errors[adapter_id] = "outcome_unknown"
+                    return
+                self.scanning.add(adapter_id)
+                self.scan_generations[adapter_id] = gen
+                self.scan_tokens[adapter_id] = token
+                self.scan_backend_sessions[adapter_id] = sess
+                self.adapter_errors.pop(adapter_id, None)
+        finally:
+            remaining = self.starting_scans.get(adapter_id, 1) - 1
+            if remaining <= 0:
+                self.starting_scans.pop(adapter_id, None)
+            else:
+                self.starting_scans[adapter_id] = remaining
+
+    async def _reconcile_scans(self) -> None:
+        await self._sync_backend_session()
+        want: dict[str, str] = {}
+        if (
+            self.enabled
+            and not self.grace_expired
+            and not self.is_maintenance()
+            and not self.closed
+        ):
+            for aid, info in self.adapter_info.items():
+                cfg = self._adapter_cfg(aid)
+                if (
+                    cfg["role"] in ("ble_only", "dual")
+                    and info.get("available")
+                    and info.get("le_supported")
+                ):
+                    want[aid] = cfg["scan_mode"]
+        for aid in list(self.scanning):
+            if aid not in want:
+                await self._stop_adapter_scan(aid, max_gen=self.generation)
+        for aid, mode in want.items():
+            if aid not in self.scanning:
+                await self._start_adapter_scan(aid, mode)
+        if self.scanning and not self.clients and not self.grace_expired:
+            self._schedule_grace()
+
+    async def apply_config(self, body: dict) -> dict:
+        enabled = body.get("enabled")
+        require(type(enabled) is bool)
+        adapters_in = body.get("adapters", self.config)
+        require(isinstance(adapters_in, dict))
+        normalized: dict[str, dict] = {}
+        for aid, raw in adapters_in.items():
+            require(isinstance(aid, str) and bool(aid))
+            require(isinstance(raw, dict))
+            role = raw.get("role", "audio_only")
+            require(role in ROLES)
+            scan_mode = raw.get("scan_mode", "active")
+            supported = self.backend.supported_scan_modes(aid)
+            if scan_mode not in supported:
+                raise Fault("unsupported_scan_mode", 422)
+            connect_enabled = raw.get("connect_enabled", False)
+            require(type(connect_enabled) is bool)
+            max_slots = raw.get("max_slots", DEFAULT_SLOTS)
+            require(
+                type(max_slots) is int and 1 <= max_slots <= self.verified_max_slots
+            )
+            approved_raw = raw.get("approved_devices", [])
+            require(isinstance(approved_raw, list) and len(approved_raw) <= 64)
+            approved: list[dict] = []
+            seen: set[tuple[str, str]] = set()
+            for item in approved_raw:
+                require(isinstance(item, dict))
+                addr = _norm_address(item.get("address"))
+                atype = _norm_address_type(item.get("address_type"))
+                if (addr, atype) not in seen:
+                    seen.add((addr, atype))
+                    approved.append({"address": addr, "address_type": atype})
+            normalized[aid] = {
+                "role": role,
+                "scan_mode": scan_mode,
+                "connect_enabled": connect_enabled,
+                "max_slots": max_slots,
+                "approved_devices": approved,
+            }
+
+        await self._wait_cleanup()
+        was_enabled = self.enabled
+        self.enabled = bool(enabled)
+        self.config = normalized
+        self.store.save_ble_config(self.enabled, self.config)
+
+        if not self.enabled:
+            self.grace_expired = False
+            self.generation += 1
+            await self.cleanup_all(close_sockets=False)
+        else:
+            self.grace_expired = False
+            if not was_enabled:
+                self.generation += 1
+            config_gen = self.generation
+            await self.refresh_adapters()
+            if not self.enabled or self.generation != config_gen:
+                return self.public_config()
+            # Clean up any adapter disabled, switched to audio_only, or unapproved devices.
+            for aid in (
+                set(self.scanning)
+                | set(self.starting_scans)
+                | set(self.scan_uncertain)
+                | set(self.slots)
+            ):
+                cfg = self._adapter_cfg(aid)
+                if cfg["role"] not in ("ble_only", "dual"):
+                    await self._cleanup_adapter(aid, emit_error=False)
+                    continue
+                if not cfg["connect_enabled"]:
+                    for h, c in list(self.connections.items()):
+                        if c["adapter_id"] == aid:
+                            await self._close_handle(h)
+                    continue
+                approved_now = self._approved_set(aid)
+                for h, c in list(self.connections.items()):
+                    if (
+                        c["adapter_id"] == aid
+                        and (c["address"], c["address_type"]) not in approved_now
+                    ):
+                        await self._close_handle(h)
+            await self._reconcile_scans()
+            if self.enabled and self.scanning and not self.clients:
+                self._schedule_grace()
+        return self.public_config()
+
+    async def pause_for_maintenance(self) -> None:
+        self.generation += 1
+        await self.cleanup_all(close_sockets=False)
+
+    async def _cleanup_adapter(self, adapter_id: str, *, emit_error: bool) -> None:
+        if (
+            adapter_id in self.scanning
+            or adapter_id in self.starting_scans
+            or adapter_id in self.scan_uncertain
+        ):
+            await self._stop_adapter_scan(adapter_id, max_gen=self.generation)
+        for h, c in list(self.connections.items()):
+            if c["adapter_id"] == adapter_id:
+                await self._close_handle(h)
+        for h, aid in list(self.closing_adapters.items()):
+            if aid == adapter_id and (task := self.closing.get(h)) is not None:
+                with suppress(Exception):
+                    await asyncio.shield(task)
+        if emit_error:
+            self._emit_control(
+                "ble.error",
+                {
+                    "adapter_id": adapter_id,
+                    "error_code": "adapter_unavailable",
+                    "recoverable": True,
+                },
+                adapter_id,
+            )
+
+    async def cleanup_all(self, *, close_sockets: bool) -> None:
+        cleanup_gen = self.generation
+        current = asyncio.current_task()
+        if self.grace_task and self.grace_task is not current:
+            self.grace_task.cancel()
+            self.grace_task = None
+        for aid in list(self.scanning | set(self.starting_scans) | self.scan_uncertain):
+            await self._stop_adapter_scan(aid, max_gen=cleanup_gen)
+        for h in list(self.connections):
+            await self._close_handle(h)
+        # Wait for any already-running close tasks so quarantine/slot state settles.
+        seen_closing: set[asyncio.Task[bool]] = set()
+        while True:
+            pending = [
+                task for task in list(self.closing.values()) if task not in seen_closing
+            ]
+            if not pending:
+                break
+            seen_closing.update(pending)
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in pending), return_exceptions=True
+            )
+        # Preserve closing and quarantined handles whose disconnect outcome is unknown.
+        for aid in list(self.slots):
+            kept = {
+                h for h in self.slots[aid] if h in self.quarantined or h in self.closing
+            }
+            if kept:
+                self.slots[aid] = kept
+            else:
+                self.slots.pop(aid, None)
+        for h, q in self.quarantined.items():
+            self.slots.setdefault(q["adapter_id"], set()).add(h)
+        if close_sockets:
+            for ws in list(self.clients):
+                self._drop_client(ws, 1008)
+
+    async def revoke(self) -> None:
+        """Immediate cleanup on token revocation (no disconnect grace)."""
+        self.generation += 1
+        await self.cleanup_all(close_sockets=True)
+
+    async def stop(self) -> None:
+        self.closed = True
+        await self._wait_cleanup()
+        await self.cleanup_all(close_sockets=True)
+        with suppress(Exception):
+            await self.backend.close()
+
+    def _schedule_grace(self) -> None:
+        if self.clients or not self.enabled or self.closed:
+            return
+        if self.grace_task and not self.grace_task.done():
+            return
+        if self.cleanup_task and not self.cleanup_task.done():
+            return
+
+        async def _wait_grace() -> None:
+            try:
+                await asyncio.sleep(self.disconnect_grace_s)
+                if not self.clients and not self.closed:
+                    self.grace_expired = True
+                    self.generation += 1
+                    self._start_grace_cleanup()
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self.grace_task is asyncio.current_task():
+                    self.grace_task = None
+
+        self.grace_task = asyncio.create_task(_wait_grace())
+
+    def _start_grace_cleanup(self) -> None:
+        if self.cleanup_task and not self.cleanup_task.done():
+            return
+
+        async def _run_cleanup() -> None:
+            try:
+                await self.cleanup_all(close_sockets=False)
+            finally:
+                if self.cleanup_task is asyncio.current_task():
+                    self.cleanup_task = None
+
+        self.cleanup_task = asyncio.create_task(_run_cleanup())
+
+    async def _wait_cleanup(self) -> None:
+        task = self.cleanup_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            await asyncio.shield(task)
+
+    def _cancel_grace(self) -> None:
+        current = asyncio.current_task()
+        if self.grace_task and self.grace_task is not current:
+            self.grace_task.cancel()
+            self.grace_task = None
+
+    async def handle_ws(self, r: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=30, timeout=2)
+        await ws.prepare(r)
+        self._cancel_grace()
+        await self._wait_cleanup()
+        if self.grace_expired and self.enabled and not self.closed:
+            self.grace_expired = False
+            await self._reconcile_scans()
+        ctrl_q: asyncio.Queue = asyncio.Queue(CONTROL_QUEUE_SIZE)
+        adv_q: asyncio.Queue = asyncio.Queue(ADV_QUEUE_SIZE)
+        snapshot = self._make_event(
+            "ble.snapshot",
+            {
+                **self.state(),
+                "connections": self.list_connections()["connections"],
+            },
+        )
+        ctrl_q.put_nowait(snapshot)
+
+        async def _sender() -> None:
+            try:
+                while True:
+                    # Prioritize control/connection/notification events over ads.
+                    if not ctrl_q.empty():
+                        msg = ctrl_q.get_nowait()
+                    elif not adv_q.empty():
+                        msg = adv_q.get_nowait()
+                    else:
+                        ctrl_wait = asyncio.create_task(ctrl_q.get())
+                        adv_wait = asyncio.create_task(adv_q.get())
+                        done, pending = await asyncio.wait(
+                            (ctrl_wait, adv_wait),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        tasks = list(done)
+                        msg = tasks[0].result()
+                        if len(tasks) > 1:
+                            extra = tasks[1].result()
+                            target_q = (
+                                adv_q
+                                if extra.get("type") == "ble.advertisement"
+                                else ctrl_q
+                            )
+                            if not target_q.full():
+                                target_q.put_nowait(extra)
+                    await ws.send_json(msg)
+            except (ConnectionError, RuntimeError):
+                await ws.close()
+
+        sender = asyncio.create_task(_sender())
+        self.clients[ws] = (ctrl_q, adv_q, sender)
+        self._cancel_grace()
+        try:
+            async for _ in ws:
+                await ws.close(code=1008)
+        finally:
+            self.clients.pop(ws, None)
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+            self._schedule_grace()
+        return ws
+
+    def _begin_idempotent(
+        self, rid: str, fingerprint: dict
+    ) -> tuple[bool, dict | asyncio.Future | None]:
+        existing = self.requests.get(rid)
+        if existing:
+            if existing["fingerprint"] != fingerprint:
+                raise Fault("request_conflict", 409)
+            if existing["error"]:
+                raise Fault(existing["error"], existing["status"])
+            return True, existing["response"]
+        inflight = self.inflight.get(rid)
+        if inflight is not None:
+            inflight_fp, fut = inflight
+            if inflight_fp != fingerprint:
+                raise Fault("request_conflict", 409)
+            return False, fut
+        fut = asyncio.get_running_loop().create_future()
+        self.inflight[rid] = (fingerprint, fut)
+        return False, None
+
+    def _finish_idempotent(
+        self,
+        rid: str,
+        fingerprint: dict,
+        *,
+        response: dict | None = None,
+        error: str | None = None,
+        status: int = 200,
+    ) -> None:
+        self._record_result(
+            rid, fingerprint, response=response, error=error, status=status
+        )
+        entry = self.inflight.pop(rid, None)
+        if entry is None:
+            return
+        _fp, fut = entry
+        if fut.done():
+            return
+        if error is not None:
+            fut.set_exception(Fault(error, status))
+            # Avoid "Future exception was never retrieved" when there are no waiters.
+            fut.exception()
+        else:
+            fut.set_result(response)
+
+    def _check_idempotency(self, rid: str, fingerprint: dict) -> dict | None:
+        existing = self.requests.get(rid)
+        if not existing:
+            return None
+        if existing["fingerprint"] != fingerprint:
+            raise Fault("request_conflict", 409)
+        if existing["error"]:
+            raise Fault(existing["error"], existing["status"])
+        return existing["response"]
+
+    def _record_result(
+        self,
+        rid: str,
+        fingerprint: dict,
+        response: dict | None = None,
+        error: str | None = None,
+        status: int = 200,
+    ) -> None:
+        if len(self.requests) > 1024:
+            oldest = next(iter(self.requests))
+            self.requests.pop(oldest, None)
+        self.requests[rid] = {
+            "fingerprint": fingerprint,
+            "response": response,
+            "error": error,
+            "status": status,
+        }
+
+    def _get_handle(self, handle: str, generation: int) -> dict:
+        c = self.connections.get(handle)
+        if not c or c["generation"] != generation or generation != self.generation:
+            raise Fault("stale_handle", 409)
+        return c
+
+    def _reserve_slot(self, adapter_id: str, handle: str) -> None:
+        used = self.slots.setdefault(adapter_id, set())
+        if len(used) >= self._slots_total(adapter_id):
+            raise Fault("slots_exhausted", 409)
+        used.add(handle)
+
+    def _release_slot(self, adapter_id: str, handle: str) -> None:
+        used = self.slots.get(adapter_id)
+        if used:
+            used.discard(handle)
+            if not used:
+                self.slots.pop(adapter_id, None)
+
+    async def connect(self, body: dict) -> dict:
+        rid = _check_uuid(body.get("request_id"))
+        adapter_id = body.get("adapter_id")
+        require(isinstance(adapter_id, str) and bool(adapter_id))
+        assert isinstance(adapter_id, str)
+        address = _norm_address(body.get("address"))
+        addr_type = _norm_address_type(body.get("address_type"))
+        timeout_s = body.get("timeout_s", 10)
+        require(type(timeout_s) in (int, float) and 1 <= timeout_s <= 60)
+        pair = body.get("pair", False)
+        require(type(pair) is bool)
+
+        fp = {
+            "op": "connect",
+            "adapter_id": adapter_id,
+            "address": address,
+            "address_type": addr_type,
+            "pair": pair,
+        }
+        done, state_or_fut = self._begin_idempotent(rid, fp)
+        if done:
+            assert isinstance(state_or_fut, dict)
+            return state_or_fut
+        if isinstance(state_or_fut, asyncio.Future):
+            return await asyncio.shield(state_or_fut)
+
+        # All guards checked synchronously on the event loop before any await.
+        if not self.enabled or self.is_maintenance() or self.grace_expired:
+            self._finish_idempotent(rid, fp, error="ble_disabled", status=409)
+            raise Fault("ble_disabled", 409)
+        info = self.adapter_info.get(adapter_id)
+        if not info or not info.get("available"):
+            self._finish_idempotent(rid, fp, error="adapter_unavailable", status=409)
+            raise Fault("adapter_unavailable", 409)
+        cfg = self._adapter_cfg(adapter_id)
+        if cfg["role"] not in ("ble_only", "dual") or not cfg["connect_enabled"]:
+            self._finish_idempotent(rid, fp, error="ble_disabled", status=409)
+            raise Fault("ble_disabled", 409)
+        if (address, addr_type) not in self._approved_set(adapter_id):
+            self._finish_idempotent(rid, fp, error="not_approved", status=403)
+            raise Fault("not_approved", 403)
+        if self.is_route_device(adapter_id, address):
+            self._finish_idempotent(rid, fp, error="dual_mode_unsupported", status=409)
+            raise Fault("dual_mode_unsupported", 409)
+
+        handle = str(uuid4())
+        gen = self.generation
+        try:
+            self._reserve_slot(adapter_id, handle)
+        except Fault as err:
+            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            raise
+        conn = {
+            "handle": handle,
+            "generation": gen,
+            "adapter_id": adapter_id,
+            "address": address,
+            "address_type": addr_type,
+            "connected": False,
+            "connect_started": False,
+            "mtu": 23,
+            "paired": False,
+            "services_resolved": False,
+            "services_changed": False,
+            "notifying": set(),
+            "known_paired_before": None,
+        }
+        self.connections[handle] = conn
+        try:
+            if await self.backend.is_dual_mode(adapter_id, address):
+                raise Fault("dual_mode_unsupported", 409)
+            conn["known_paired_before"] = await self.backend.is_paired(
+                adapter_id, address
+            )
+
+            def _on_disc() -> None:
+                cur = self.connections.pop(handle, None)
+                if cur:
+                    self._release_slot(adapter_id, handle)
+                    self._emit_control(
+                        "ble.connection",
+                        {
+                            "connection_handle": handle,
+                            "session_generation": cur["generation"],
+                            "adapter_id": adapter_id,
+                            "connected": False,
+                            "mtu": cur["mtu"],
+                            "services_changed": False,
+                        },
+                        adapter_id,
+                    )
+
+            def _on_sc() -> None:
+                cur = self.connections.get(handle)
+                if cur:
+                    cur["services_changed"] = True
+                    self._emit_control(
+                        "ble.connection",
+                        {
+                            "connection_handle": handle,
+                            "session_generation": cur["generation"],
+                            "adapter_id": adapter_id,
+                            "connected": cur["connected"],
+                            "mtu": cur["mtu"],
+                            "services_changed": True,
+                        },
+                        adapter_id,
+                    )
+
+            def _connect_valid() -> bool:
+                cur = self.connections.get(handle)
+                cfg_now = self._adapter_cfg(adapter_id)
+                return bool(
+                    cur
+                    and cur["generation"] == gen
+                    and self.generation == gen
+                    and self.enabled
+                    and not self.closed
+                    and not self.is_maintenance()
+                    and not self.grace_expired
+                    and cfg_now["role"] in ("ble_only", "dual")
+                    and cfg_now["connect_enabled"]
+                    and (address, addr_type) in self._approved_set(adapter_id)
+                )
+
+            if not _connect_valid():
+                raise Fault("stale_handle", 409)
+            conn["connect_started"] = True
+            result = await self.backend.connect(
+                adapter_id,
+                address,
+                addr_type,
+                float(timeout_s),
+                pair,
+                _on_disc,
+                _on_sc,
+                valid=_connect_valid,
+            )
+            if not _connect_valid():
+                if closing_task := self.closing.get(handle):
+                    await asyncio.shield(closing_task)
+                if handle in self.quarantined:
+                    await self._check_quarantined_handle(handle, adapter_id, address)
+                    raise Fault("stale_handle", 409)
+                if handle in self.connections:
+                    raise Fault("stale_handle", 409)
+                await self._check_quarantined_handle(handle, adapter_id, address)
+                raise Fault("stale_handle", 409)
+            if pair and not conn["known_paired_before"] and result.get("paired"):
+                self.store.add_ble_bond(adapter_id, address)
+            conn["connected"] = True
+            conn["mtu"] = int(result.get("mtu", 23))
+            conn["paired"] = bool(result.get("paired", False))
+            conn["services_resolved"] = bool(result.get("services_resolved", False))
+            resp = {
+                "connection_handle": handle,
+                "session_generation": gen,
+                "epoch": self.epoch,
+                "adapter_id": adapter_id,
+                "mtu": conn["mtu"],
+                "paired": conn["paired"],
+                "services_resolved": conn["services_resolved"],
+            }
+            self._finish_idempotent(rid, fp, response=resp)
+            self._emit_control(
+                "ble.connection",
+                {
+                    "connection_handle": handle,
+                    "session_generation": gen,
+                    "adapter_id": adapter_id,
+                    "connected": True,
+                    "mtu": conn["mtu"],
+                    "services_changed": False,
+                },
+                adapter_id,
+            )
+            return resp
+        except asyncio.CancelledError:
+            await self._close_handle(handle)
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise
+        except Fault as err:
+            if err.code in ("busy", "not_approved", "dual_mode_unsupported"):
+                # Do not disconnect an external or rejected device.
+                conn["connect_started"] = False
+            await self._close_handle(handle)
+            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            raise
+        except TimeoutError:
+            await self._close_handle(handle)
+            self._finish_idempotent(rid, fp, error="timeout", status=409)
+            raise Fault("timeout", 409) from None
+        except Exception:
+            await self._close_handle(handle)
+            self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+            raise Fault("gatt_failed", 409) from None
+
+    async def _check_quarantined_handle(
+        self, handle: str, adapter_id: str, address: str
+    ) -> bool:
+        connected_state: bool | None = None
+        with suppress(Exception):
+            connected_state = await asyncio.wait_for(
+                self.backend.is_connected(adapter_id, address), timeout=5.0
+            )
+        if connected_state is False:
+            self.quarantined.pop(handle, None)
+            self._release_slot(adapter_id, handle)
+            return True
+        self.quarantined[handle] = {"adapter_id": adapter_id, "address": address}
+        self.slots.setdefault(adapter_id, set()).add(handle)
+        return False
+
+    async def _close_handle(self, handle: str) -> bool:
+        existing = self.closing.get(handle)
+        if existing is not None:
+            return await asyncio.shield(existing)
+        c = self.connections.pop(handle, None)
+        if not c:
+            return False
+        adapter_id = c["adapter_id"]
+        address = c["address"]
+        was_started = bool(c["connected"] or c.get("connect_started"))
+
+        async def _run_close() -> bool:
+            try:
+                disconnected = not was_started
+                for char_handle in list(c["notifying"]):
+                    with suppress(Exception):
+                        await asyncio.shield(
+                            asyncio.wait_for(
+                                self.backend.stop_notify(
+                                    adapter_id, address, char_handle
+                                ),
+                                timeout=2.0,
+                            )
+                        )
+                c["notifying"].clear()
+                if was_started:
+                    with suppress(Exception):
+                        disconnected = bool(
+                            await asyncio.shield(
+                                asyncio.wait_for(
+                                    self.backend.disconnect(adapter_id, address),
+                                    timeout=5.0,
+                                )
+                            )
+                        )
+                if disconnected:
+                    self.quarantined.pop(handle, None)
+                    self._release_slot(adapter_id, handle)
+                else:
+                    # Keep the slot isolated until disconnect is confirmed or adapter removed.
+                    self.quarantined[handle] = {
+                        "adapter_id": adapter_id,
+                        "address": address,
+                    }
+                    self.slots.setdefault(adapter_id, set()).add(handle)
+                if was_started:
+                    self._emit_control(
+                        "ble.connection",
+                        {
+                            "connection_handle": handle,
+                            "session_generation": c["generation"],
+                            "adapter_id": adapter_id,
+                            "connected": False,
+                            "mtu": c["mtu"],
+                            "services_changed": False,
+                        },
+                        adapter_id,
+                    )
+                return disconnected
+            finally:
+                self.closing.pop(handle, None)
+                self.closing_adapters.pop(handle, None)
+
+        task = asyncio.create_task(_run_close())
+        self.closing[handle] = task
+        self.closing_adapters[handle] = adapter_id
+        return await asyncio.shield(task)
+
+    async def disconnect(self, handle: str, generation: int) -> dict:
+        self._get_handle(handle, generation)
+        disconnected = await self._close_handle(handle)
+        return {"connection_handle": handle, "disconnected": disconnected}
+
+    async def services(
+        self, handle: str, generation: int, refresh: bool = False
+    ) -> dict:
+        c = self._get_handle(handle, generation)
+        tree = await self.backend.services(c["adapter_id"], c["address"], refresh)
+        c["services_changed"] = False
+        return {"connection_handle": handle, "services": tree}
+
+    async def read(self, handle: str, body: dict) -> dict:
+        rid = _check_uuid(body.get("request_id"))
+        gen = _positive_int(body.get("generation"))
+        c = self._get_handle(handle, gen)
+        ch = body.get("characteristic_handle")
+        dh = body.get("descriptor_handle")
+        require((ch is not None) ^ (dh is not None))
+        if ch is not None:
+            ch = _positive_int(ch)
+        if dh is not None:
+            dh = _positive_int(dh)
+        fp = {"op": "read", "handle": handle, "gen": gen, "ch": ch, "dh": dh}
+        done, state_or_fut = self._begin_idempotent(rid, fp)
+        if done:
+            assert isinstance(state_or_fut, dict)
+            return state_or_fut
+        if isinstance(state_or_fut, asyncio.Future):
+            return await asyncio.shield(state_or_fut)
+        if c.get("services_changed"):
+            self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+            raise Fault("gatt_failed", 409)
+        try:
+            data = await self.backend.read(
+                c["adapter_id"],
+                c["address"],
+                characteristic_handle=ch,
+                descriptor_handle=dh,
+            )
+            resp = {"value": data.hex()}
+            self._finish_idempotent(rid, fp, response=resp)
+            return resp
+        except asyncio.CancelledError:
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise
+        except TimeoutError:
+            self._finish_idempotent(rid, fp, error="timeout", status=409)
+            raise Fault("timeout", 409) from None
+        except Fault as err:
+            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            raise
+
+    async def write(self, handle: str, body: dict) -> dict:
+        rid = _check_uuid(body.get("request_id"))
+        gen = _positive_int(body.get("generation"))
+        c = self._get_handle(handle, gen)
+        ch = body.get("characteristic_handle")
+        dh = body.get("descriptor_handle")
+        require((ch is not None) ^ (dh is not None))
+        if ch is not None:
+            ch = _positive_int(ch)
+        if dh is not None:
+            dh = _positive_int(dh)
+        payload = _parse_hex(body.get("value"))
+        response = body.get("response", True)
+        require(type(response) is bool)
+        if len(payload) > MAX_WRITE_BYTES:
+            raise Fault("payload_too_large", 422)
+        if ch is not None and not response:
+            max_no_resp = max(20, int(c["mtu"]) - 3)
+            if len(payload) > max_no_resp:
+                raise Fault("payload_too_large", 422)
+        fp = {
+            "op": "write",
+            "handle": handle,
+            "gen": gen,
+            "ch": ch,
+            "dh": dh,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "response": response,
+        }
+        # Never execute duplicate concurrent or replayed writes for the same request_id.
+        done, state_or_fut = self._begin_idempotent(rid, fp)
+        if done:
+            assert isinstance(state_or_fut, dict)
+            return state_or_fut
+        if isinstance(state_or_fut, asyncio.Future):
+            return await asyncio.shield(state_or_fut)
+        if c.get("services_changed"):
+            self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+            raise Fault("gatt_failed", 409)
+        try:
+            await self.backend.write(
+                c["adapter_id"],
+                c["address"],
+                payload,
+                response,
+                characteristic_handle=ch,
+                descriptor_handle=dh,
+            )
+            resp = {"written": True}
+            self._finish_idempotent(rid, fp, response=resp)
+            return resp
+        except asyncio.CancelledError:
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise
+        except TimeoutError:
+            # Uncertain outcome: record and never auto-retry.
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise Fault("outcome_unknown", 409) from None
+        except Fault as err:
+            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            raise
+        except Exception:
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise Fault("outcome_unknown", 409) from None
+
+    async def notify(self, handle: str, body: dict) -> dict:
+        rid = _check_uuid(body.get("request_id"))
+        gen = _positive_int(body.get("generation"))
+        c = self._get_handle(handle, gen)
+        ch = _positive_int(body.get("characteristic_handle"))
+        enabled = body.get("enabled")
+        require(type(enabled) is bool)
+        fp = {"op": "notify", "handle": handle, "gen": gen, "ch": ch, "en": enabled}
+        done, state_or_fut = self._begin_idempotent(rid, fp)
+        if done:
+            assert isinstance(state_or_fut, dict)
+            return state_or_fut
+        if isinstance(state_or_fut, asyncio.Future):
+            return await asyncio.shield(state_or_fut)
+        if c.get("services_changed"):
+            self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+            raise Fault("gatt_failed", 409)
+        adapter_id = c["adapter_id"]
+        try:
+            if enabled:
+
+                def _cb(char_uuid: str, data: bytes) -> None:
+                    cur = self.connections.get(handle)
+                    if not cur or cur["generation"] != gen or self.generation != gen:
+                        return
+                    self._emit_control(
+                        "ble.notification",
+                        {
+                            "connection_handle": handle,
+                            "session_generation": gen,
+                            "characteristic_handle": ch,
+                            "uuid": char_uuid,
+                            "value": data.hex(),
+                        },
+                        adapter_id,
+                    )
+
+                await self.backend.start_notify(adapter_id, c["address"], ch, _cb)
+                c["notifying"].add(ch)
+            else:
+                await self.backend.stop_notify(adapter_id, c["address"], ch)
+                c["notifying"].discard(ch)
+            resp = {"notifying": enabled}
+            self._finish_idempotent(rid, fp, response=resp)
+            return resp
+        except asyncio.CancelledError:
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise
+        except Fault as err:
+            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            raise
+        except Exception:
+            self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
+            raise Fault("gatt_failed", 409) from None
+
+    async def pair(self, handle: str, body: dict) -> dict:
+        rid = _check_uuid(body.get("request_id"))
+        gen = _positive_int(body.get("generation"))
+        c = self._get_handle(handle, gen)
+        action = body.get("action")
+        require(action in ("pair", "unpair"))
+        fp = {"op": "pair", "handle": handle, "gen": gen, "action": action}
+        done, state_or_fut = self._begin_idempotent(rid, fp)
+        if done:
+            assert isinstance(state_or_fut, dict)
+            return state_or_fut
+        if isinstance(state_or_fut, asyncio.Future):
+            return await asyncio.shield(state_or_fut)
+        adapter_id = c["adapter_id"]
+        address = c["address"]
+        if action == "unpair":
+            if self.is_route_device(adapter_id, address) or not self.store.has_ble_bond(
+                adapter_id, address
+            ):
+                self._finish_idempotent(rid, fp, error="bond_not_owned", status=409)
+                raise Fault("bond_not_owned", 409)
+            try:
+                await self.backend.unpair(adapter_id, address)
+                self.store.remove_ble_bond(adapter_id, address)
+                c["paired"] = False
+                resp = {"paired": False}
+                self._finish_idempotent(rid, fp, response=resp)
+                return resp
+            except asyncio.CancelledError:
+                self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+                raise
+            except TimeoutError:
+                self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+                raise Fault("outcome_unknown", 409) from None
+            except Fault as err:
+                self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+                raise
+
+        def _valid() -> bool:
+            cur = self.connections.get(handle)
+            return bool(
+                cur
+                and cur["generation"] == gen
+                and self.generation == gen
+                and self.enabled
+                and (address, c["address_type"]) in self._approved_set(adapter_id)
+            )
+
+        try:
+            already = await self.backend.is_paired(adapter_id, address)
+            if not already:
+                created = await self.backend.pair(adapter_id, address, _valid)
+                if created:
+                    self.store.add_ble_bond(adapter_id, address)
+            c["paired"] = True
+            resp = {"paired": True}
+            self._finish_idempotent(rid, fp, response=resp)
+            return resp
+        except asyncio.CancelledError:
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise
+        except TimeoutError:
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise Fault("outcome_unknown", 409) from None
+        except Fault as err:
+            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            raise
+
+    async def clear_cache(self, handle: str, body: dict) -> dict:
+        rid = _check_uuid(body.get("request_id"))
+        gen = _positive_int(body.get("generation"))
+        c = self._get_handle(handle, gen)
+        fp = {"op": "clear_cache", "handle": handle, "gen": gen}
+        done, state_or_fut = self._begin_idempotent(rid, fp)
+        if done:
+            assert isinstance(state_or_fut, dict)
+            return state_or_fut
+        if isinstance(state_or_fut, asyncio.Future):
+            return await asyncio.shield(state_or_fut)
+        try:
+            await self.backend.clear_cache(c["adapter_id"], c["address"])
+            c["services_changed"] = False
+            resp = {"cleared": True}
+            self._finish_idempotent(rid, fp, response=resp)
+            return resp
+        except asyncio.CancelledError:
+            self._finish_idempotent(rid, fp, error="outcome_unknown", status=409)
+            raise
+        except Fault as err:
+            self._finish_idempotent(rid, fp, error=err.code, status=err.status)
+            raise

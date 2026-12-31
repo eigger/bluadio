@@ -71,6 +71,16 @@ Linux에서 uv, binutils와 Python 빌드 환경을 준비하고 저장소 루�
 
 스피커로 재생하는 동안 `bluadio doctor`의 `a2dp_delay`를 확인하세요. `available`은 BlueZ에서 Delay 값을 관측했다는 뜻입니다. `unknown`은 지원 여부 미확인, 빈 목록은 관측된 출력 연결이 없다는 뜻입니다. `initial_ms`와 `current_ms`는 최초 관측값과 현재 보고값입니다. `null`은 값 없음이며 0과 다릅니다. `changes`에는 최근 16회 변경 시각(Unix 초), 지연(ms), 전송 상태가 남습니다. 종료된 연결은 최근 4개까지 보관하며 서비스 재시작 시 이력이 사라집니다. `bluadio monitor`에서는 새 `bluetooth.delay` 이벤트를 볼 수 있습니다. 실제 음향 지연을 측정하거나 출력을 보정하지 않습니다.
 
+## 선택 기능: BLE 프록시
+
+선택 기능 `ble_proxy`(API v1)는 신규·기존 설치 모두 기본 꺼짐입니다. Home Assistant의 **설정 → 기기 및 서비스 → Bluadio → 구성**에서 설정합니다.
+
+- 어댑터별 역할: `audio_only`(기본), `ble_only`, `dual`(실험적), `disabled`.
+- BLE 검색은 별도 D-Bus 연결(`Transport=le`, `DuplicateData=true`)을 사용합니다. 표준 BlueZ D-Bus는 `active` 스캔 모드만 보고합니다.
+- GATT 연결은 별도 옵트인이며 승인 주소 목록(`AA:BB:CC:DD:EE:FF` 또는 `/random`)이 필수입니다. 어댑터당 기본 슬롯은 원자적으로 1개로 제한되며, 이중 모드 장치와 다른 앱이 소유한 기존 OS 페어링은 보호합니다.
+- 옵션을 끄거나 토큰을 폐기(`bluadio revoke`)하거나 동글이 분리되거나 BLE 이벤트 연결이 15초 이상 끊기면 서비스가 시작한 BLE 검색·구독·슬롯만 정리하며 A2DP 재생과 OS 페어링은 유지합니다.
+- BLE 주소 원문, 광고 페이로드, GATT 값, 인증 토큰은 상태 응답, 진단, 로그에서 제외합니다.
+
 ## 업데이트와 되돌리기
 
 재생을 정지한 뒤 실행한다. 직전 버전으로 되돌릴 때만 `~/.local/bin/bluadio rollback`을 실행한다.

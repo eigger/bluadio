@@ -416,3 +416,50 @@ M1–M5 검증 기록
 - [x] 구현에 참여하지 않은 별도 에이전트가 cab4ce1를 독립 리뷰했다. 병합을 막을 결함은 없었다. 두 아키텍처의 파일이 뒤바뀌어도 서명하는 문제를 실제 빌드로 재현하고, 서명 전에 프로그램의 CPU 종류를 확인하도록 고쳐 회귀 시험을 추가했다. 수정 후 시험 빌드의 두 파일은 통과하고 뒤바꾼 파일은 거절된다. 이 수정은 자체 검토만 했다.
 - [ ] 서명 키를 쓰는 전체 흐름과 0.9.0에서의 실제 업데이트를 다음 릴리스에서 확인한다.
 - [ ] x86_64 실기기 또는 USB 동글을 연결한 가상 머신에서 설치, 페어링, 재생, 업데이트, 제거를 확인한다.
+
+## BLE 프록시 선택 기능 구현과 병행 검증
+
+- [x] 현행 코드 확인. Classic 검색은 단일 관찰자와 `bredr` 필터를 사용하며 기존 HA 통합에는 원격 BLE 스캐너 등록이 없다.
+- [x] Linux Docker에서 `python -m pytest -q tests/test_bluez.py tests/test_audio.py` 69건 통과. macOS 최초 실행은 Linux boot_id 부재로 19건 실패했다. 현행 오디오 회귀 검사만 해당한다.
+- [x] HA 2026.8.0 / habluetooth 6.26.5 및 HA 2026.10.4 / 7.1.2에서 임시 pytest 각 1건 통과. 테스트용 HA Bluetooth 관리자에 비연결 원격 스캐너를 등록하고 `test_play_and_lost_response`의 모의 `play_url` 응답을 보류한 동안 제조사 값 0~999의 광고를 순차 주입했다. 마지막 값 999, 연결 가능 목록 제외, 기존 재생 제어 단언 및 해제를 확인했다. Bluetooth 저장소와 매처는 모의 객체다. 실제 음향·무선·GATT·네트워크는 포함하지 않는다.
+- [x] Raspberry Pi 3 Model B Rev 1.2, Linux 6.18.34+rpt-rpi-v8, BlueZ 5.82에서 내장 UART 컨트롤러 하나의 BR/EDR·LE 활성화와 동시 지원 비트를 확인했다.
+- [x] 동일 어댑터 단기 실측. BLE 검색 후 이중 모드 스피커 표시 이름이 바뀌어 사용자가 동일 기기임을 확인했다. 승인한 A2DP 프로필에 연결하고 해당 PipeWire 노드 일련번호에만 pw-play로 저음량 440Hz 시험음을 보냈다. 2초 후 BlueZ D-Bus에서 Transport=le, DuplicateData=true로 검색했다. 10.79초간 출력 노드 running 10/10회, 장치 경로 24개에서 RSSI 변경 62건을 관측했다. 광고 원문·누락률, 청감, 장시간 안정성, 실제 Bluadio 경유 재생은 미검증이다.
+- [ ] - [x] 동일 컨트롤러에서 세 기능의 단기 병행 확인. HA 관측값의 connectable=false만으로 기기 연결 가능 여부를 판단하지 않고 실제 주소·제조사 코드와 btmon의 ADV_IND를 확인했다. 위 시험과 같은 재생·검색 중 별도 승인 BLE 기기에 연결했다. 검색 시작 후 12.22초 구간에서 연결 시점과 반복 관측 5회 모두 출력 running, 표준 GATT 특성 읽기 5/5회 성공(각 2바이트), 반복 구간에 RSSI 변경 39건을 관측했다. 종료 후 검색 꺼짐, 연결 0개, 기존 페어링 2개 유지 확인. 쓰기·알림·페어링은 시험하지 않았다.
+- [x] 별도 BlueZ 세션(`src/bluadio/ble_bluez.py`)과 광고 전송(`/v1/ble/events`, 분리 큐 256/256) → 승인·원자적 슬롯(1)·GATT 및 범위 제한 Agent(`src/bluadio/ble.py`) → 재시작·유지보수·동글 분리·토큰 폐기·15초 연결 단절 유예·과부하 복구까지 구현했다. `tests/fixtures/v1.json` 계약을 `hass-bluadio`와 바이트 단위로 일치시켰다. DB 스키마를 v5→v6(`ble_config`, `ble_bonds`)로 확장했고 신규·기존 설치 모두 기본 꺼짐이다.
+- [x] Linux Docker(`bluadio-check-tmp:latest`, Python 3.14.11, non-root `tester` 사용자)에서 `ruff format --check .`, `ruff check .`, `mypy src`, `python -m pytest -q`를 실행해 425건 전체 통과했다(`tests/test_ble_bluez.py` 실제 사설 `dbus-daemon` 동시 Classic/BLE 필터 병합·Agent·GATT·공유 해제 보호, `tests/test_ble_proxy.py` 승인·슬롯·멱등 쓰기·MTU·타임아웃·bond 보존·과부하·프라이버시·재생 중 켜기/끄기·유예 만료·동글 제거·유지보수 포함).
+- [x] ‘Bluetooth 프록시 사용’ 기본 꺼짐, 재생 중 켜기·끄기, 유지보수/동글 분리/토큰 폐기/15초 유예 만료, 기존 출력과 임대 보존을 모의/사설 D-Bus 환경에서 확인했다.
+- [x] 설치·옵트인·어댑터 역할·승인·비활성화·복구·업데이트·제거 안내를 `README.md`, `README.ko.md`, `INSTALL.md`, `INSTALL.ko.md`에 반영했다.
+- [ ] **조합별 안정성 시험 (미검증)**: 승인된 실기기 환경(SSH 키 없음, 본 작업 범위 외)에서 A2DP 단독 기준선, BLE 단독 기준선, 별도 광고 송신기와 GATT 대상, 허용치, 60분 이상 병행 시험, 2.4GHz Wi-Fi 부하, 실제 음향 및 누락률·최대 공백·GATT 지연 실측이 남아 있다.
+- [ ] **독립 리뷰 대기**: 구현에 참여하지 않은 별도 Codex 세션에서 변경분 및 검증 근거를 독립 검토해야 한다.
+- [x] **독립 리뷰 결함 수정(PR #40 / #41, R01–R08)**:
+  - R01: 동일 `request_id` 동시 GATT 쓰기(`read`/`write`/`notify`/`pair`/`clear_cache`/`connect` 포함)를 `inflight` Future로 합쳐 단일 실행·충돌 시 `409 request_conflict`로 차단했다(`test_r01_concurrent_identical_write_single_execution`).
+  - R02: `BleBlueZ`가 `owned_connections`로 직접 연 연결만 해제하며, 사전 연결/동시 `AlreadyConnected`를 `409 busy`로 거절하고 `BleProxy.connect`에서도 외부 연결에 `disconnect`를 호출하지 않도록 고쳤다(`test_r02_and_r03_ownership_and_address_type_validation`, `test_r02_external_connection_busy_does_not_disconnect`).
+  - R03: `BleBlueZ.connect`에서 실제 BlueZ `AddressType`을 승인된 `address_type`과 대조해 누락/불일치 시 `403 not_approved`로 `Pair`/`Connect` 전에 차단했다.
+  - R05: `enabled=True`로 서비스가 시작되거나 HA 미접속 상태로 설정을 켰을 때도 15초 유예 타이머를 시작해 만료 시 스캔을 중지하고 `refresh_adapters`가 재시작하지 않게 했다(`test_r05_startup_without_ha_expires_scan_grace`).
+  - R06: 연결 해제 결과가 `False`이거나 타임아웃/예외로 불명확하면 `quarantined`로 슬롯을 격리해 재사용을 막고, `refresh_adapters`에서 해제 확인 또는 어댑터 제거 시에만 반환하도록 했다(`test_r06_uncertain_disconnect_quarantines_slot`).
+  - R07: `services_changed=True` 상태에서 `read`/`write`/`notify`를 `409 gatt_failed`로 차단하고 서비스 재조회/`clear_cache` 이후에만 허용했다(`test_r07_services_changed_blocks_stale_gatt_ops`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **431 passed, 0 failed**.
+- [x] **2차 독립 리뷰 결함 수정(PR #40, R09–R11)**:
+  - R09: `cleanup_all()`/`_cancel_grace()`가 현재 실행 중인 `grace_task` 자신을 취소하지 않도록 수정하고 `_expire()`의 `finally`에서도 현재 태스크 일치 여부를 확인하도록 해 비동기 `stop_scan`과 GATT 연결 정리가 완료되게 했다(`test_r09_grace_expiry_completes_async_stop_scan_and_disconnect`).
+  - R10: `BleProxy._connect_valid()`가 승인·역할·`connect_enabled`·유지보수·유예 만료·세대 변경을 모두 검사하고 `BleBackend.connect(..., valid=...)` 호출 전후로 재확인한다. `BleBlueZ.connect()`에서도 `Device1.Connect` 직전(일반 연결 및 페어링 직후)에 `valid()`를 재검사해 무효 상태에서 `Connect` 호출 0회를 보장한다(`test_r10_connect_rechecks_valid_before_device_connect`, `test_r10_bluez_connect_skips_dbus_connect_when_valid_becomes_false`).
+  - R11: `BleBlueZ._lookup_device()`와 읽기 전용 `is_connected()`를 추가해 `disconnect()` 중 조회 `Fault`/`TimeoutError` 발생 시 소유권과 격리를 유지하고 `False`를 반환하도록 수정했다. `BleProxy.refresh_adapters()`는 불명확한 `Disconnect`를 반복하지 않고 읽기 전용 `is_connected()`로 해제 확정(`False`) 또는 어댑터 제거 시에만 슬롯을 반환한다(`test_r11_quarantine_uses_readonly_status_without_repeating_disconnect`, `test_r11_bluez_disconnect_lookup_fault_keeps_ownership_and_readonly_check`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **436 passed in 25.46s**.
+- [x] **3차 독립 리뷰 결함 수정(PR #40, R13–R14)**:
+  - R13: 유예 대기 타이머(`grace_task`)와 실제 정리 작업(`cleanup_task`)의 수명주기를 분리했다. `_cancel_grace()`는 대기 타이머만 취소하며, 재접속(`handle_ws`)·설정 변경(`apply_config`)·종료(`stop`)는 `_wait_cleanup()`으로 진행 중인 정리가 끝난 뒤에만 새 세션/스캔을 활성화한다(`test_r13_ws_reconnect_during_grace_cleanup_waits_for_cleanup`).
+  - R14: `_close_handle()`이 진행 중인 정리 태스크를 `self.closing`으로 공유하도록 하고, 늦은 `Connect` 응답이 이미 격리되었거나 닫힌 연결에서 도착하면 `Disconnect`를 반복하지 않고 `_check_quarantined_handle()`의 읽기 전용 `is_connected()`로 상태 확인 및 격리 유지/해제만 수행하도록 수정했다(`test_r14_late_connect_after_quarantined_disconnect_does_not_repeat_disconnect`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **438 passed in 26.09s**.
+- [x] **4차 독립 리뷰 결함 수정(PR #40, R16–R17)**:
+  - R16: `closing_adapters`를 추가하고 `_cleanup_adapter()`·`cleanup_all()`이 진행 중인 `closing` 태스크 완료를 기다리도록 수정했다. 슬롯 정리 시 `closing` 및 `quarantined` 핸들을 모두 보존하고, 격리 등록 시 `slots`에도 함께 보장해 결과 불명 후 재활성화해도 신규 슬롯 예약이 `409 slots_exhausted`로 거절되도록 했다(`test_r16_cleanup_all_waits_for_closing_and_preserves_quarantined_slot`).
+  - R17: `BleProxy`에 프로세스 `epoch`(기본값 `Control.epoch` 전달)를 추가해 `POST /v1/ble/connections` 응답에 선택 필드 `"epoch"`를 포함시키고 `tests/fixtures/v1.json` 계약을 `hass-bluadio`와 바이트 단위로 동기화했다(`test_r17_connect_response_includes_service_epoch`).
+  - Linux Docker 비-root 검증: `cmp -s` fixture 일치, `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **440 passed in 25.80s**.
+- [x] **5차 독립 리뷰 결함 수정(PR #40, R18)**:
+  - R18: 어댑터별 `scan_locks`, `starting_scans`, `scan_tokens`, `scan_generations`를 추가해 검색 시작/종료 수명주기와 소유권을 직렬화했다. `_start_adapter_scan()`은 `start_scan()` 응답 직후 활성화·유예·유지보수·세대·어댑터 가용성·역할·스캔 모드를 재검증하고, 무효화 시 락 안에서 즉시 `stop_scan()`을 호출하고 `scanning`에 추가하지 않는다. `_stop_adapter_scan()`은 `max_gen`으로 새 세션의 검색을 잘못 종료하지 않게 보호한다. `apply_config()`도 `config_gen`이 바뀌었으면 이전 활성화 작업을 조기 종료한다(`test_r18_start_scan_in_flight_off_stops_and_clears_scanning`, `test_r18_start_scan_in_flight_off_then_on_preserves_new_session_scan`, `test_r18_start_scan_in_flight_adapter_removed_clears_scanning`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **443 passed in 25.69s**.
+- [x] **6차 독립 리뷰 개선(PR #40, R19)**:
+  - R19: `BleBlueZ`와 `BleProxy`에 검색 결과 불명 상태(`scan_uncertain`)와 읽기 전용 `is_discovering()`을 추가했다. `StartDiscovery` 응답 유실(`TimeoutError`/`CancelledError`) 또는 `StopDiscovery` 시간 초과·실패 시 불명 상태로 기록해 `StartDiscovery` 반복을 차단하고(`outcome_unknown`), 서비스가 소유하거나 불명 상태인 BLE 세션에 한해 옵션 OFF 시 `StopDiscovery`로 정리한다(외부 앱·Classic 오디오 검색은 0회 호출). `"No discovery started"` 응답 및 읽기 전용 `Discovering=False` 관측 시 복구되며 BlueZ 재시작·버스 재연결 시 상태를 초기화한다(`test_r19_bluez_scan_uncertain_start_stop_and_external_protection`, `test_r19_proxy_scan_start_timeout_off_and_recovery`, `test_r19_proxy_scan_stop_timeout_blocks_restart_until_recovered`).
+  - `hass-bluadio` PR #41은 사용자 승인에 따라 squash 병합(`09e1c73835d7507320592f1b6e25e4fc85206d3c`)했다.
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **446 passed in 25.62s**.
+- [x] **7차 독립 리뷰 개선(PR #40, R20)**:
+  - R20: `BleBackend.scan_session() -> int`를 추가하고 `BleBlueZ`가 `NameOwnerChanged`(BlueZ 재시작) 및 D-Bus 버스 재연결 시 `_session_id`를 증가시키도록 수정했다. BlueZ owner 변경 시 기존 GATT 연결·슬롯을 정리하고, 같은 owner의 D-Bus 재연결 시에는 `adapters()`에서 `Connected=True`인 연결만 유지하고 끊어진 연결만 정리한다. `BleProxy`는 `_sync_backend_session()`·`scan_backend_sessions`로 양쪽 상태를 동기화해 활성 어댑터 검색을 정확히 한 번 복구하고 OFF 상태에서는 시작하지 않으며, 세션 불일치 시 `state()`가 `scan_mode="none"`을 반환한다(`test_r20_bluez_restart_and_dbus_reconnect_recover_scan_and_connections`, `test_r20_proxy_resyncs_scan_on_backend_session_change_and_respects_off`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **448 passed in 25.45s**.
+- [ ] **8차 독립 리뷰 대기**: R20 수정분에 대한 별도 세션 재검토가 남아 있다.
