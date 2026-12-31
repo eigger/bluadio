@@ -190,6 +190,7 @@ class FakeDeviceRadio:
         valid: Callable[[], bool],
         *,
         can_remove: Callable[[], bool] | None = None,
+        on_pin: Callable[[str, int | None], None] | None = None,
     ) -> bool:
         addr = address.upper()
         self.calls.append(("pair_device", adapter_id, addr))
@@ -796,7 +797,7 @@ async def test_device_scan_register_lifecycle_and_privacy(tmp_path):
                         cfg_body,
                         request_id=str(uuid4()),
                         config_revision=3,
-                        enabled_features=["hid_input"],
+                        enabled_features=["audio_input"],
                     ),
                     headers=headers,
                     ssl=pin,

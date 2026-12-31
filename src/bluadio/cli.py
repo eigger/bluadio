@@ -19,6 +19,7 @@ from .ble_bluez import BleBlueZ
 from .bluez import BlueZ
 from .discovery import addresses, advertise
 from .graph import Graph, snapshot, wired_outputs
+from .hid_evdev import LinuxHidEvdevBackend
 from .host import Host, diagnostics
 from .install import Installer
 from .ledger import Fault
@@ -192,6 +193,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
         try:
             radio = BlueZ()
             ble_radio = BleBlueZ()
+            hid_backend = LinuxHidEvdevBackend()
 
             def origins() -> list[str]:
                 session = store.session()
@@ -240,6 +242,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                     quiet=quiet,
                     ble=ble_radio,
                     devices=radio,
+                    hid=hid_backend,
                 ),
                 stop,
                 path,

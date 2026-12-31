@@ -31,7 +31,11 @@ AVRCP_UUIDS = (
     "0000110e-0000-1000-8000-00805f9b34fb",
     "0000110f-0000-1000-8000-00805f9b34fb",
 )
+HID_CLASSIC = "00001124-0000-1000-8000-00805f9b34fb"
+HID_HOGP = "00001812-0000-1000-8000-00805f9b34fb"
+HID_UUIDS = (HID_CLASSIC, HID_HOGP)
 AGENT = "/org/bluadio/agent"
+PIN_AGENT = "/org/bluadio/agent/pin"
 SEARCH = 12
 LIMIT = 32  # For the search and Pair. Ending them must fit in the 55 s job.
 
@@ -89,6 +93,7 @@ class BlueZ:
         self.allowed: dict[str, Callable[[], bool]] = {}
         self.device_allowed: dict[str, Callable[[], bool]] = {}
         self.paths: dict[str, str] = {}
+        self.adapter_addresses: dict[str, str] = {}
         self.devices: dict[str, dict] = {}
         self._device_seqs: dict[str, int] = {}
         self.batteries: dict[str, dict] = {}
@@ -895,6 +900,7 @@ class BlueZ:
                 merged_devices[p] = info
         self.devices = merged_devices
         self.paths = {}
+        self.adapter_addresses = {}
         self.listed = True
         result = []
         for path, o in objects.items():
@@ -905,6 +911,7 @@ class BlueZ:
                 continue
             aid = "bt-" + hashlib.sha256(d["Address"].upper().encode()).hexdigest()[:24]
             self.paths[aid] = path
+            self.adapter_addresses[aid] = d["Address"].upper()
             classic = (
                 "Roles" not in d
                 or bool(d.get("Class"))
@@ -1090,6 +1097,10 @@ class BlueZ:
                     "signal_seq": bat["seq"] if bat else snap_seq,
                 }
         return None
+
+    def adapter_address(self, adapter_id: str) -> str | None:
+        """Return cached local adapter MAC for internal sysfs phys verification."""
+        return self.adapter_addresses.get(adapter_id)
 
     async def bonded(self) -> list[tuple[str, str, str, bool]]:
         """Paired speakers: adapter, address, name and whether one is connected."""
@@ -1422,6 +1433,206 @@ class BlueZ:
             raise Fault("shared_device", 409)
         await self.call(adapter_path, ADAPTER, "RemoveDevice", "o", [path])
 
+    async def _pair_with_pin_agent(
+        self,
+        adapter_id: str,
+        address: str,
+        path: str,
+        end: float,
+        valid: Callable[[], bool],
+        can_remove: Callable[[], bool] | None,
+        on_pin: Callable[[str, int | None], None],
+    ) -> bool:
+        """Run a scoped DisplayOnly Agent1 on a temporary D-Bus connection.
+
+        Returns True if this call created a new bond, False if AlreadyExists.
+        """
+        owner_before = self.owner
+        if not owner_before:
+            raise Fault("adapter_unavailable", 409)
+        pin_bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        registered = False
+
+        def handle_pin(message: Message) -> Message | None:
+            if (
+                not self.owner
+                or message.sender != owner_before
+                or self.owner != owner_before
+            ):
+                return None
+            if (
+                message.message_type != MessageType.METHOD_CALL
+                or message.path != PIN_AGENT
+                or message.interface != BLUEZ + ".Agent1"
+            ):
+                return None
+            if message.member in ("Cancel", "Release"):
+                return Message.new_method_return(message)
+            if message.body and message.body[0] == path and valid():
+                if message.member == "DisplayPasskey" and len(message.body) >= 3:
+                    raw_pk, raw_ent = message.body[1], message.body[2]
+                    if (
+                        type(raw_pk) is int
+                        and 0 <= raw_pk <= 999999
+                        and type(raw_ent) is int
+                        and 0 <= raw_ent <= 6
+                    ):
+                        on_pin(f"{raw_pk:06d}", raw_ent)
+                        return Message.new_method_return(message)
+                    return Message.new_error(
+                        message,
+                        "org.bluez.Error.Rejected",
+                        "Invalid passkey payload.",
+                    )
+                if message.member == "DisplayPinCode" and len(message.body) >= 2:
+                    raw_pin = message.body[1]
+                    if (
+                        isinstance(raw_pin, str)
+                        and 0 < len(raw_pin) <= 16
+                        and raw_pin.isascii()
+                    ):
+                        on_pin(raw_pin, None)
+                        return Message.new_method_return(message)
+                    return Message.new_error(
+                        message,
+                        "org.bluez.Error.Rejected",
+                        "Invalid PIN code payload.",
+                    )
+                if message.member in ("RequestAuthorization", "AuthorizeService"):
+                    return Message.new_method_return(message)
+            return Message.new_error(
+                message,
+                "org.bluez.Error.Rejected",
+                "Only the approved device pairing is permitted.",
+            )
+
+        pin_bus.add_message_handler(handle_pin)
+        pair_task: asyncio.Task[bool] | None = None
+        try:
+            reg_reply = await asyncio.wait_for(
+                pin_bus.call(
+                    Message(
+                        destination=owner_before,
+                        path="/org/bluez",
+                        interface=BLUEZ + ".AgentManager1",
+                        member="RegisterAgent",
+                        signature="os",
+                        body=[PIN_AGENT, "DisplayOnly"],
+                    )
+                ),
+                timeout=5,
+            )
+            if (
+                reg_reply is None
+                or reg_reply.message_type != MessageType.METHOD_RETURN
+                or self.owner != owner_before
+            ):
+                raise Fault("pairing_rejected", 409)
+            registered = True
+            require(valid(), "cancelled", 409)
+            rem = end - asyncio.get_running_loop().time()
+            require(rem > 0, "timeout", 409)
+
+            async def call_pair() -> bool:
+                reply = await pin_bus.call(
+                    Message(
+                        destination=owner_before,
+                        path=path,
+                        interface=DEVICE,
+                        member="Pair",
+                    )
+                )
+                if reply is None or self.owner != owner_before:
+                    raise Fault("adapter_unavailable", 409)
+                if reply.message_type != MessageType.METHOD_RETURN:
+                    err = (reply.error_name or "").rsplit(".", 1)[-1]
+                    if err == "AlreadyExists":
+                        return False
+                    raise Fault("pairing_rejected", 409)
+                return True
+
+            async def stop_pair_cleanly() -> None:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        pin_bus.call(
+                            Message(
+                                destination=owner_before,
+                                path=path,
+                                interface=DEVICE,
+                                member="CancelPairing",
+                            )
+                        ),
+                        timeout=1,
+                    )
+
+            pair_task = asyncio.create_task(call_pair())
+            try:
+                done, _ = await asyncio.wait((pair_task,), timeout=rem)
+            except asyncio.CancelledError:
+                await stop_pair_cleanly()
+                await asyncio.wait((pair_task,), timeout=1)
+                if pair_task.done():
+                    try:
+                        created = await pair_task
+                    except Fault:
+                        raise asyncio.CancelledError from None
+                    if created:
+                        with suppress(Fault):
+                            await self.remove(
+                                adapter_id, address, can_remove=can_remove
+                            )
+                    raise
+                # BlueZ did not settle within 1s after CancelPairing.
+                try:
+                    _, info = await self.device(adapter_id, address)
+                except Fault as exc:
+                    if exc.code == "bond_missing":
+                        raise asyncio.CancelledError from None
+                    raise TimeoutError from None
+                if not info.get("Paired"):
+                    raise asyncio.CancelledError from None
+                raise TimeoutError from None
+            if pair_task in done:
+                return await pair_task
+            # Deadline reached: ask BlueZ to cancel and verify cleanly before escalating.
+            await stop_pair_cleanly()
+            await asyncio.wait((pair_task,), timeout=1)
+            if pair_task.done():
+                try:
+                    return await pair_task
+                except Fault:
+                    raise Fault("timeout", 409) from None
+            try:
+                _, info = await self.device(adapter_id, address)
+            except Fault as exc:
+                if exc.code == "bond_missing":
+                    raise Fault("timeout", 409) from None
+                raise TimeoutError from None
+            if not info.get("Paired"):
+                raise Fault("timeout", 409)
+            raise TimeoutError
+        finally:
+            if pair_task is not None and not pair_task.done():
+                pair_task.cancel()
+                await asyncio.gather(pair_task, return_exceptions=True)
+            if registered and self.owner == owner_before:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        pin_bus.call(
+                            Message(
+                                destination=owner_before,
+                                path="/org/bluez",
+                                interface=BLUEZ + ".AgentManager1",
+                                member="UnregisterAgent",
+                                signature="o",
+                                body=[PIN_AGENT],
+                            )
+                        ),
+                        timeout=3,
+                    )
+            with suppress(Exception):
+                pin_bus.disconnect()
+
     async def pair_device(
         self,
         adapter_id: str,
@@ -1429,8 +1640,9 @@ class BlueZ:
         valid: Callable[[], bool],
         *,
         can_remove: Callable[[], bool] | None = None,
+        on_pin: Callable[[str, int | None], None] | None = None,
     ) -> bool:
-        """Pair a general Bluetooth device using scoped Just Works authorization."""
+        """Pair a general Bluetooth device using scoped Just Works or DisplayOnly PIN agent."""
         target = address.upper()
         clock = asyncio.get_running_loop().time
         end = clock() + LIMIT
@@ -1443,6 +1655,20 @@ class BlueZ:
             path, d = await self.device(adapter_id, target)
         if d.get("Paired"):
             return False
+        if on_pin is not None:
+            require(valid(), "cancelled", 409)
+            created = await self._pair_with_pin_agent(
+                adapter_id, target, path, end, valid, can_remove, on_pin
+            )
+            try:
+                _, d = await self.device(adapter_id, target)
+                require(bool(d.get("Paired")), "pairing_rejected", 409)
+                return created
+            except BaseException:
+                if created:
+                    with suppress(Fault):
+                        await self.remove(adapter_id, target, can_remove=can_remove)
+                raise
         async with self.lock:
             if not self.agent:
                 await self.call(
