@@ -115,6 +115,7 @@ class BleProxy:
         self.scan_tokens: dict[str, int] = {}
         self.scan_generations: dict[str, int] = {}
         self.starting_scans: dict[str, int] = {}
+        self.scan_uncertain: set[str] = set()
         self.dropped: dict[str, int] = {}
         self.last_ad_at: dict[str, float] = {}
         self.adapter_errors: dict[str, str | None] = {}
@@ -398,6 +399,7 @@ class BleProxy:
         for aid in removed:
             self.adapter_errors[aid] = "adapter_unavailable"
             await self._cleanup_adapter(aid, emit_error=True)
+            self.scan_uncertain.discard(aid)
             for h, q in list(self.quarantined.items()):
                 if q["adapter_id"] == aid:
                     self.quarantined.pop(h, None)
@@ -405,8 +407,11 @@ class BleProxy:
         for aid, info in new_map.items():
             if not info.get("available"):
                 await self._cleanup_adapter(aid, emit_error=False)
-            else:
+            elif aid not in self.scan_uncertain:
                 self.adapter_errors.pop(aid, None)
+        for aid in list(self.scan_uncertain):
+            if aid in new_map and new_map[aid].get("available"):
+                await self._check_uncertain_scan(aid)
         for h, q in list(self.quarantined.items()):
             aid = q["adapter_id"]
             if aid in new_map and new_map[aid].get("available"):
@@ -420,6 +425,26 @@ class BleProxy:
             self.scan_locks[adapter_id] = lock
         return lock
 
+    async def _backend_stop_scan(self, adapter_id: str) -> bool:
+        try:
+            res = await self.backend.stop_scan(adapter_id)
+        except Exception:
+            return False
+        return res is not False
+
+    async def _check_uncertain_scan(self, adapter_id: str) -> bool:
+        state: bool | None = None
+        with suppress(Exception):
+            state = await asyncio.wait_for(
+                self.backend.is_discovering(adapter_id), timeout=5.0
+            )
+        if state is False:
+            self.scan_uncertain.discard(adapter_id)
+            if self.adapter_errors.get(adapter_id) == "outcome_unknown":
+                self.adapter_errors.pop(adapter_id, None)
+            return True
+        return False
+
     def _scan_wanted(self, adapter_id: str, mode: str, *, expected_gen: int) -> bool:
         if (
             not self.enabled
@@ -427,6 +452,7 @@ class BleProxy:
             or self.is_maintenance()
             or self.closed
             or self.generation != expected_gen
+            or adapter_id in self.scan_uncertain
         ):
             return False
         info = self.adapter_info.get(adapter_id)
@@ -439,25 +465,33 @@ class BleProxy:
         self, adapter_id: str, *, max_gen: int | None = None
     ) -> None:
         async with self._scan_lock(adapter_id):
-            if adapter_id not in self.scanning:
+            active = adapter_id in self.scanning
+            uncertain = adapter_id in self.scan_uncertain
+            if not active and not uncertain:
                 return
             if (
-                max_gen is not None
+                active
+                and max_gen is not None
                 and self.scan_generations.get(adapter_id, 0) > max_gen
             ):
                 return
             self.scanning.discard(adapter_id)
             self.scan_generations.pop(adapter_id, None)
             self.scan_tokens.pop(adapter_id, None)
-            with suppress(Exception):
-                await self.backend.stop_scan(adapter_id)
+            if await self._backend_stop_scan(adapter_id):
+                self.scan_uncertain.discard(adapter_id)
+                if self.adapter_errors.get(adapter_id) == "outcome_unknown":
+                    self.adapter_errors.pop(adapter_id, None)
+            else:
+                self.scan_uncertain.add(adapter_id)
+                self.adapter_errors[adapter_id] = "outcome_unknown"
 
     async def _start_adapter_scan(self, adapter_id: str, mode: str) -> None:
         self.starting_scans[adapter_id] = self.starting_scans.get(adapter_id, 0) + 1
         try:
             async with self._scan_lock(adapter_id):
                 gen = self.generation
-                if adapter_id in self.scanning:
+                if adapter_id in self.scanning or adapter_id in self.scan_uncertain:
                     return
                 if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
                     return
@@ -472,6 +506,58 @@ class BleProxy:
 
                 try:
                     await self.backend.start_scan(adapter_id, mode, _observer)
+                except asyncio.CancelledError:
+                    self.scan_uncertain.add(adapter_id)
+                    self.adapter_errors[adapter_id] = "outcome_unknown"
+                    self._emit_control(
+                        "ble.error",
+                        {
+                            "adapter_id": adapter_id,
+                            "error_code": "outcome_unknown",
+                            "recoverable": True,
+                        },
+                        adapter_id,
+                    )
+                    raise
+                except TimeoutError:
+                    self.scan_uncertain.add(adapter_id)
+                    self.adapter_errors[adapter_id] = "outcome_unknown"
+                    self._emit_control(
+                        "ble.error",
+                        {
+                            "adapter_id": adapter_id,
+                            "error_code": "outcome_unknown",
+                            "recoverable": True,
+                        },
+                        adapter_id,
+                    )
+                    return
+                except Fault as err:
+                    if err.code == "outcome_unknown":
+                        self.scan_uncertain.add(adapter_id)
+                        self.adapter_errors[adapter_id] = "outcome_unknown"
+                        self._emit_control(
+                            "ble.error",
+                            {
+                                "adapter_id": adapter_id,
+                                "error_code": "outcome_unknown",
+                                "recoverable": True,
+                            },
+                            adapter_id,
+                        )
+                        return
+                    if self._scan_wanted(adapter_id, mode, expected_gen=gen):
+                        self.adapter_errors[adapter_id] = "adapter_unavailable"
+                        self._emit_control(
+                            "ble.error",
+                            {
+                                "adapter_id": adapter_id,
+                                "error_code": "adapter_unavailable",
+                                "recoverable": True,
+                            },
+                            adapter_id,
+                        )
+                    return
                 except Exception:
                     if self._scan_wanted(adapter_id, mode, expected_gen=gen):
                         self.adapter_errors[adapter_id] = "adapter_unavailable"
@@ -488,8 +574,9 @@ class BleProxy:
                 # Re-validate after awaiting start_scan while holding the per-adapter lock
                 # so no newer session can have started on this adapter yet.
                 if not self._scan_wanted(adapter_id, mode, expected_gen=gen):
-                    with suppress(Exception):
-                        await self.backend.stop_scan(adapter_id)
+                    if not await self._backend_stop_scan(adapter_id):
+                        self.scan_uncertain.add(adapter_id)
+                        self.adapter_errors[adapter_id] = "outcome_unknown"
                     return
                 self.scanning.add(adapter_id)
                 self.scan_generations[adapter_id] = gen
@@ -586,7 +673,12 @@ class BleProxy:
             if not self.enabled or self.generation != config_gen:
                 return self.public_config()
             # Clean up any adapter disabled, switched to audio_only, or unapproved devices.
-            for aid in set(self.scanning) | set(self.starting_scans) | set(self.slots):
+            for aid in (
+                set(self.scanning)
+                | set(self.starting_scans)
+                | set(self.scan_uncertain)
+                | set(self.slots)
+            ):
                 cfg = self._adapter_cfg(aid)
                 if cfg["role"] not in ("ble_only", "dual"):
                     await self._cleanup_adapter(aid, emit_error=False)
@@ -613,7 +705,11 @@ class BleProxy:
         await self.cleanup_all(close_sockets=False)
 
     async def _cleanup_adapter(self, adapter_id: str, *, emit_error: bool) -> None:
-        if adapter_id in self.scanning or adapter_id in self.starting_scans:
+        if (
+            adapter_id in self.scanning
+            or adapter_id in self.starting_scans
+            or adapter_id in self.scan_uncertain
+        ):
             await self._stop_adapter_scan(adapter_id, max_gen=self.generation)
         for h, c in list(self.connections.items()):
             if c["adapter_id"] == adapter_id:
@@ -639,7 +735,7 @@ class BleProxy:
         if self.grace_task and self.grace_task is not current:
             self.grace_task.cancel()
             self.grace_task = None
-        for aid in list(self.scanning | set(self.starting_scans)):
+        for aid in list(self.scanning | set(self.starting_scans) | self.scan_uncertain):
             await self._stop_adapter_scan(aid, max_gen=cleanup_gen)
         for h in list(self.connections):
             await self._close_handle(h)

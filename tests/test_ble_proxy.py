@@ -40,6 +40,8 @@ class FakeBleBackend:
         self.disconnect_calls = []
         self.is_connected_calls = []
         self.connected_state = False
+        self.is_discovering_calls = []
+        self.discovering_state = False
         self.writes = []
         self.reads = []
         self.notify_starts = []
@@ -70,6 +72,11 @@ class FakeBleBackend:
     async def stop_scan(self, adapter_id):
         self.scan_stops.append(adapter_id)
         self.observers.pop(adapter_id, None)
+        return True
+
+    async def is_discovering(self, adapter_id):
+        self.is_discovering_calls.append(adapter_id)
+        return self.discovering_state
 
     async def is_dual_mode(self, adapter_id, address):
         return address.upper() in self.dual_mode_devices
@@ -2318,6 +2325,185 @@ async def test_r18_start_scan_in_flight_adapter_removed_clears_scanning(tmp_path
         assert stop_scan_calls == ["bt-adapter1"]
         assert "bt-adapter1" not in service.ble.adapter_info
         assert service.ble.adapter_errors.get("bt-adapter1") == "adapter_unavailable"
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r19_proxy_scan_start_timeout_off_and_recovery(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": 1,
+                "approved_devices": [],
+            }
+        },
+    }
+    try:
+        start_calls: list[str] = []
+        stop_calls: list[str] = []
+        discovering = [False]
+        fail_first_start = [True]
+
+        async def flaky_start_scan(aid, mode, observe):
+            start_calls.append(aid)
+            discovering[0] = True
+            if fail_first_start[0]:
+                fail_first_start[0] = False
+                raise TimeoutError
+            ble_backend.observers[aid] = observe
+
+        async def tracked_stop_scan(aid):
+            stop_calls.append(aid)
+            discovering[0] = False
+            ble_backend.observers.pop(aid, None)
+            return True
+
+        async def readonly_is_discovering(aid):
+            return discovering[0]
+
+        ble_backend.start_scan = flaky_start_scan
+        ble_backend.stop_scan = tracked_stop_scan
+        ble_backend.is_discovering = readonly_is_discovering
+
+        r_on = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_on.status == 200
+        assert start_calls == ["bt-adapter1"]
+        assert "bt-adapter1" not in service.ble.scanning
+        assert "bt-adapter1" in service.ble.scan_uncertain
+        assert service.ble.state()["adapters"][0]["error_code"] == "outcome_unknown"
+
+        # Repeated refreshes must NOT repeat uncertain StartDiscovery or spam StopDiscovery.
+        for _ in range(3):
+            await service.ble.refresh_adapters()
+        assert start_calls == ["bt-adapter1"]
+        assert stop_calls == []
+        assert "bt-adapter1" in service.ble.scan_uncertain
+
+        # Option OFF must send StopDiscovery to clean up the owned uncertain scan.
+        r_off = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": False, "adapters": {}},
+        )
+        assert r_off.status == 200
+        assert stop_calls == ["bt-adapter1"]
+        assert "bt-adapter1" not in service.ble.scan_uncertain
+        assert service.ble.scanning == set()
+
+        # Recovery: enabling again starts scanning cleanly.
+        r_on2 = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_on2.status == 200
+        assert len(start_calls) == 2
+        assert "bt-adapter1" in service.ble.scanning
+        assert service.ble.state()["adapters"][0]["error_code"] is None
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r19_proxy_scan_stop_timeout_blocks_restart_until_recovered(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": False,
+                "max_slots": 1,
+                "approved_devices": [],
+            }
+        },
+    }
+    try:
+        start_calls: list[str] = []
+        stop_calls: list[str] = []
+        discovering = [False]
+        stop_ok = [False]
+
+        async def tracked_start_scan(aid, mode, observe):
+            start_calls.append(aid)
+            discovering[0] = True
+            ble_backend.observers[aid] = observe
+
+        async def flaky_stop_scan(aid):
+            stop_calls.append(aid)
+            if stop_ok[0]:
+                discovering[0] = False
+                ble_backend.observers.pop(aid, None)
+                return True
+            return False
+
+        async def readonly_is_discovering(aid):
+            return discovering[0]
+
+        ble_backend.start_scan = tracked_start_scan
+        ble_backend.stop_scan = flaky_stop_scan
+        ble_backend.is_discovering = readonly_is_discovering
+
+        r_on = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_on.status == 200
+        assert len(start_calls) == 1
+        assert "bt-adapter1" in service.ble.scanning
+
+        # StopDiscovery timeout marks scan_uncertain instead of dropping ownership.
+        r_off = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": False, "adapters": {}},
+        )
+        assert r_off.status == 200
+        assert len(stop_calls) == 1
+        assert "bt-adapter1" not in service.ble.scanning
+        assert "bt-adapter1" in service.ble.scan_uncertain
+
+        # Re-enabling while still discovering must NOT repeat StartDiscovery or StopDiscovery.
+        r_on2 = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_on2.status == 200
+        assert len(start_calls) == 1
+        assert len(stop_calls) == 1
+        assert "bt-adapter1" in service.ble.scan_uncertain
+
+        # Once read-only status confirms Discovering=False, refresh clears uncertainty and resumes.
+        discovering[0] = False
+        await service.ble.refresh_adapters()
+        assert "bt-adapter1" not in service.ble.scan_uncertain
+        assert len(start_calls) == 2
+        assert "bt-adapter1" in service.ble.scanning
     finally:
         await client.close()
         await server.close()

@@ -455,4 +455,8 @@ M1–M5 검증 기록
 - [x] **5차 독립 리뷰 결함 수정(PR #40, R18)**:
   - R18: 어댑터별 `scan_locks`, `starting_scans`, `scan_tokens`, `scan_generations`를 추가해 검색 시작/종료 수명주기와 소유권을 직렬화했다. `_start_adapter_scan()`은 `start_scan()` 응답 직후 활성화·유예·유지보수·세대·어댑터 가용성·역할·스캔 모드를 재검증하고, 무효화 시 락 안에서 즉시 `stop_scan()`을 호출하고 `scanning`에 추가하지 않는다. `_stop_adapter_scan()`은 `max_gen`으로 새 세션의 검색을 잘못 종료하지 않게 보호한다. `apply_config()`도 `config_gen`이 바뀌었으면 이전 활성화 작업을 조기 종료한다(`test_r18_start_scan_in_flight_off_stops_and_clears_scanning`, `test_r18_start_scan_in_flight_off_then_on_preserves_new_session_scan`, `test_r18_start_scan_in_flight_adapter_removed_clears_scanning`).
   - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **443 passed in 25.69s**.
-- [ ] **6차 독립 리뷰 대기**: R18 수정분에 대한 별도 세션 재검토가 남아 있다 (`hass-bluadio` PR #41은 5차 리뷰 통과).
+- [x] **6차 독립 리뷰 개선(PR #40, R19)**:
+  - R19: `BleBlueZ`와 `BleProxy`에 검색 결과 불명 상태(`scan_uncertain`)와 읽기 전용 `is_discovering()`을 추가했다. `StartDiscovery` 응답 유실(`TimeoutError`/`CancelledError`) 또는 `StopDiscovery` 시간 초과·실패 시 불명 상태로 기록해 `StartDiscovery` 반복을 차단하고(`outcome_unknown`), 서비스가 소유하거나 불명 상태인 BLE 세션에 한해 옵션 OFF 시 `StopDiscovery`로 정리한다(외부 앱·Classic 오디오 검색은 0회 호출). `"No discovery started"` 응답 및 읽기 전용 `Discovering=False` 관측 시 복구되며 BlueZ 재시작·버스 재연결 시 상태를 초기화한다(`test_r19_bluez_scan_uncertain_start_stop_and_external_protection`, `test_r19_proxy_scan_start_timeout_off_and_recovery`, `test_r19_proxy_scan_stop_timeout_blocks_restart_until_recovered`).
+  - `hass-bluadio` PR #41은 사용자 승인에 따라 squash 병합(`09e1c73835d7507320592f1b6e25e4fc85206d3c`)했다.
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **446 passed in 25.62s**.
+- [ ] **7차 독립 리뷰 대기**: R19 수정분에 대한 별도 세션 재검토가 남아 있다.

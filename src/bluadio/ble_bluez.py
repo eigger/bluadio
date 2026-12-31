@@ -138,6 +138,7 @@ class BleBlueZ:
         self.devices: dict[str, dict] = {}
         self.observers: dict[str, Callable[[dict], None]] = {}
         self.scanning: set[str] = set()
+        self.scan_uncertain: set[str] = set()
         self.allowed_agent: dict[str, Callable[[], bool]] = {}
         self.disconnect_cbs: dict[tuple[str, str], Callable[[], None]] = {}
         self.services_changed_cbs: dict[tuple[str, str], Callable[[], None]] = {}
@@ -157,6 +158,9 @@ class BleBlueZ:
                 self.bus.add_message_handler(self.handle)
                 self.owner = ""
                 self.agent = False
+                self.scanning.clear()
+                self.scan_uncertain.clear()
+                self.observers.clear()
                 await self.call(
                     "/org/freedesktop/DBus",
                     DBUS,
@@ -173,6 +177,9 @@ class BleBlueZ:
             if owner != self.owner:
                 self.agent = False
                 self.allowed_agent.clear()
+                self.scanning.clear()
+                self.scan_uncertain.clear()
+                self.observers.clear()
                 self.owner = owner
 
     async def call(
@@ -213,6 +220,14 @@ class BleBlueZ:
                 "org.bluez.Error.DoesNotExist",
             ):
                 return []
+            if member == "StopDiscovery" and (
+                err_name == "org.bluez.Error.DoesNotExist"
+                or (
+                    err_name == "org.bluez.Error.Failed"
+                    and "no discovery started" in str(reply.body).lower()
+                )
+            ):
+                raise Fault("not_discovering", 409)
             if err_name in (
                 "org.freedesktop.DBus.Error.NoReply",
                 "org.bluez.Error.InProgress",
@@ -446,6 +461,11 @@ class BleBlueZ:
         require(
             mode in self.supported_scan_modes(adapter_id), "unsupported_scan_mode", 422
         )
+        if adapter_id in self.scan_uncertain:
+            raise Fault("outcome_unknown", 409)
+        if adapter_id in self.scanning:
+            self.observers[adapter_id] = observe
+            return
         await self.open()
         path = self._adapter_path(adapter_id)
         await self.call(
@@ -461,19 +481,63 @@ class BleBlueZ:
             ],
         )
         self.observers[adapter_id] = observe
-        if adapter_id not in self.scanning:
+        try:
             await self.call(path, ADAPTER, "StartDiscovery")
-            self.scanning.add(adapter_id)
+        except (TimeoutError, asyncio.CancelledError):
+            self.observers.pop(adapter_id, None)
+            self.scan_uncertain.add(adapter_id)
+            raise
+        except BaseException:
+            self.observers.pop(adapter_id, None)
+            raise
+        self.scan_uncertain.discard(adapter_id)
+        self.scanning.add(adapter_id)
 
-    async def stop_scan(self, adapter_id: str) -> None:
+    async def stop_scan(self, adapter_id: str) -> bool:
         self.observers.pop(adapter_id, None)
-        if adapter_id not in self.scanning:
-            return
-        self.scanning.discard(adapter_id)
+        if adapter_id not in self.scanning and adapter_id not in self.scan_uncertain:
+            return True
+        if not self.bus or not self.bus.connected:
+            self.scanning.discard(adapter_id)
+            self.scan_uncertain.discard(adapter_id)
+            return True
         path = self.paths.get(adapter_id)
-        if path and self.bus and self.bus.connected:
-            with suppress(Fault, TimeoutError):
-                await self.call(path, ADAPTER, "StopDiscovery")
+        if not path:
+            return False
+        try:
+            await self.call(path, ADAPTER, "StopDiscovery")
+        except Fault as err:
+            if err.code == "not_discovering":
+                self.scanning.discard(adapter_id)
+                self.scan_uncertain.discard(adapter_id)
+                return True
+            self.scanning.discard(adapter_id)
+            self.scan_uncertain.add(adapter_id)
+            return False
+        except TimeoutError:
+            self.scanning.discard(adapter_id)
+            self.scan_uncertain.add(adapter_id)
+            return False
+        self.scanning.discard(adapter_id)
+        self.scan_uncertain.discard(adapter_id)
+        return True
+
+    async def is_discovering(self, adapter_id: str) -> bool | None:
+        path = self.paths.get(adapter_id)
+        try:
+            objects = await self.objects()
+        except (Fault, TimeoutError):
+            return None
+        if not path or path not in objects or ADAPTER not in objects[path]:
+            self.scanning.discard(adapter_id)
+            self.scan_uncertain.discard(adapter_id)
+            return False
+        a = objects[path][ADAPTER]
+        active = bool(a.get("Powered")) and bool(a.get("Discovering"))
+        if not active:
+            self.scanning.discard(adapter_id)
+            self.scan_uncertain.discard(adapter_id)
+        return active
 
     async def _lookup_device(
         self, adapter_id: str, address: str
@@ -834,7 +898,7 @@ class BleBlueZ:
         return await self.services(adapter_id, address, refresh=True)
 
     async def close(self) -> None:
-        for aid in list(self.scanning):
+        for aid in list(self.scanning | self.scan_uncertain):
             await self.stop_scan(aid)
         self.allowed_agent.clear()
         self.disconnect_cbs.clear()

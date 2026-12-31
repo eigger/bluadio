@@ -800,3 +800,142 @@ async def test_r11_bluez_disconnect_lookup_fault_keeps_ownership_and_readonly_ch
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+async def test_r19_bluez_scan_uncertain_start_stop_and_external_protection(
+    monkeypatch,
+):
+    daemon = await asyncio.create_subprocess_exec(
+        "dbus-daemon",
+        "--session",
+        "--nofork",
+        "--print-address=1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    server = None
+    ble = BleBlueZ()
+    try:
+        address = (await asyncio.wait_for(daemon.stdout.readline(), 2)).decode().strip()
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+        adapter_mac = "AA:BB:CC:DD:EE:09"
+        adapter_path = "/org/bluez/hci0"
+        aid = _adapter_id(adapter_mac)
+        adapter_props = {
+            "Address": Variant("s", adapter_mac),
+            "Name": Variant("s", "hci0"),
+            "Powered": Variant("b", True),
+            "Discovering": Variant("b", False),
+            "Roles": Variant("as", ["central"]),
+        }
+        objects = {adapter_path: {ADAPTER: adapter_props}}
+        start_calls: list[str] = []
+        stop_calls: list[str] = []
+        fail_start_noreply = [False]
+        fail_stop_mode = ["none"]  # "none" | "noreply" | "not_discovering"
+
+        def handle(msg):
+            if msg.message_type != MessageType.METHOD_CALL:
+                return None
+            if msg.member == "GetManagedObjects":
+                return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "SetDiscoveryFilter":
+                return Message.new_method_return(msg)
+            if msg.member == "StartDiscovery":
+                start_calls.append(msg.sender or "")
+                adapter_props["Discovering"] = Variant("b", True)
+                if fail_start_noreply[0]:
+                    return Message.new_error(
+                        msg, "org.freedesktop.DBus.Error.NoReply", "Reply lost"
+                    )
+                return Message.new_method_return(msg)
+            if msg.member == "StopDiscovery":
+                stop_calls.append(msg.sender or "")
+                if fail_stop_mode[0] == "noreply":
+                    return Message.new_error(
+                        msg, "org.freedesktop.DBus.Error.NoReply", "Reply lost"
+                    )
+                if fail_stop_mode[0] == "not_discovering":
+                    adapter_props["Discovering"] = Variant("b", False)
+                    return Message.new_error(
+                        msg, "org.bluez.Error.Failed", "No discovery started"
+                    )
+                adapter_props["Discovering"] = Variant("b", False)
+                return Message.new_method_return(msg)
+            return Message.new_method_return(msg)
+
+        server.add_message_handler(handle)
+        await ble.adapters()
+        obs: list[dict] = []
+
+        # Case A: StartDiscovery executes on BlueZ, reply lost -> uncertain; no repeat start.
+        fail_start_noreply[0] = True
+        with pytest.raises(TimeoutError):
+            await ble.start_scan(aid, "active", obs.append)
+        assert aid in ble.scan_uncertain
+        assert aid not in ble.scanning
+        assert aid not in ble.observers
+        assert len(start_calls) == 1
+
+        # Repeating start_scan while uncertain must NOT send StartDiscovery again.
+        with pytest.raises(Fault) as exc:
+            await ble.start_scan(aid, "active", obs.append)
+        assert exc.value.code == "outcome_unknown"
+        assert len(start_calls) == 1
+
+        # Read-only status reports Discovering=True and keeps uncertain state.
+        assert await ble.is_discovering(aid) is True
+        assert aid in ble.scan_uncertain
+
+        # stop_scan sends StopDiscovery for the owned session and clears uncertainty.
+        assert await ble.stop_scan(aid) is True
+        assert len(stop_calls) == 1
+        assert aid not in ble.scan_uncertain
+        assert adapter_props["Discovering"].value is False
+
+        # Recovery: subsequent start_scan succeeds.
+        fail_start_noreply[0] = False
+        await ble.start_scan(aid, "active", obs.append)
+        assert aid in ble.scanning
+        assert len(start_calls) == 2
+
+        # Case B: StopDiscovery times out -> uncertain; blocks start until recovered.
+        fail_stop_mode[0] = "noreply"
+        assert await ble.stop_scan(aid) is False
+        assert aid in ble.scan_uncertain
+        assert aid not in ble.scanning
+        with pytest.raises(Fault) as exc:
+            await ble.start_scan(aid, "active", obs.append)
+        assert exc.value.code == "outcome_unknown"
+        assert len(start_calls) == 2
+        assert await ble.is_discovering(aid) is True
+        assert aid in ble.scan_uncertain
+
+        # Once BlueZ reports Discovering=False, read-only check clears uncertainty.
+        adapter_props["Discovering"] = Variant("b", False)
+        assert await ble.is_discovering(aid) is False
+        assert aid not in ble.scan_uncertain
+        await ble.start_scan(aid, "active", obs.append)
+        assert aid in ble.scanning
+        assert len(start_calls) == 3
+
+        # StopDiscovery returning "No discovery started" while uncertain clears cleanly.
+        fail_stop_mode[0] = "noreply"
+        assert await ble.stop_scan(aid) is False
+        assert aid in ble.scan_uncertain
+        fail_stop_mode[0] = "not_discovering"
+        assert await ble.stop_scan(aid) is True
+        assert aid not in ble.scan_uncertain
+
+        # Case C: External / Classic discovery active while BLE owns no scan -> 0 StopDiscovery.
+        stop_before = len(stop_calls)
+        adapter_props["Discovering"] = Variant("b", True)
+        assert await ble.stop_scan(aid) is True
+        assert len(stop_calls) == stop_before
+    finally:
+        await ble.close()
+        if server:
+            server.disconnect()
+        daemon.terminate()
+        await daemon.wait()
