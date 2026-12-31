@@ -4041,3 +4041,153 @@ async def test_r27_config_put_blocked_when_token_rotated_or_revoked_during_clean
         await client.close()
         await server.close()
         db.db.close()
+
+
+async def test_r29_intersect_config_all_role_transitions_and_disabled_save_failure(
+    tmp_path,
+):
+    from bluadio.ble import _intersect_role
+
+    caps = {
+        "disabled": (False, False),
+        "audio_only": (True, False),
+        "ble_only": (False, True),
+        "dual": (True, True),
+    }
+    by_caps = {v: k for k, v in caps.items()}
+    # Exhaustive 16-combination role intersection check.
+    for prev_role, (pa, pb) in caps.items():
+        for new_role, (na, nb) in caps.items():
+            expected = by_caps[(pa and na, pb and nb)]
+            assert _intersect_role(prev_role, new_role) == expected, (
+                f"{prev_role} -> {new_role}"
+            )
+
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    approved = "11:22:33:44:55:66"
+    try:
+        # Check omitted adapter and newly narrowed absent adapter behavior.
+        def _entry(role: str, *, connect: bool = True) -> dict:
+            return {
+                "role": role,
+                "scan_mode": "active",
+                "connect_enabled": connect,
+                "max_slots": 1,
+                "approved_devices": [{"address": approved, "address_type": "public"}],
+            }
+
+        for prev_role, expected_omitted in (
+            ("disabled", "disabled"),
+            ("audio_only", "audio_only"),
+            ("ble_only", "disabled"),
+            ("dual", "audio_only"),
+        ):
+            service.ble.config = {"bt-adapter1": _entry(prev_role)}
+            narrowed = service.ble._intersect_config(service.ble.config, {})
+            assert narrowed["bt-adapter1"]["role"] == expected_omitted
+            assert narrowed["bt-adapter1"]["connect_enabled"] is False
+            assert narrowed["bt-adapter1"]["approved_devices"] == []
+
+        service.ble.config = {}
+        assert (
+            service.ble._intersect_config({}, {"bt-adapter1": _entry("disabled")})[
+                "bt-adapter1"
+            ]["role"]
+            == "disabled"
+        )
+        assert (
+            service.ble._intersect_config({}, {"bt-adapter1": _entry("ble_only")})[
+                "bt-adapter1"
+            ]["role"]
+            == "disabled"
+        )
+        assert service.ble._intersect_config({}, {"bt-adapter1": _entry("dual")}) == {}
+
+        # End-to-end: dual active + live connection -> role=disabled fails to persist.
+        r_on = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": True, "adapters": {"bt-adapter1": _entry("dual")}},
+        )
+        assert r_on.status == 200
+        assert "bt-adapter1" in service.ble.scanning
+        conn = await (
+            await client.post(
+                server.make_url("/v1/ble/connections"),
+                headers=headers,
+                ssl=pin,
+                json={
+                    "request_id": str(uuid4()),
+                    "adapter_id": "bt-adapter1",
+                    "address": approved,
+                    "address_type": "public",
+                },
+            )
+        ).json()
+        handle, gen = conn["connection_handle"], conn["session_generation"]
+
+        db.db.execute("PRAGMA query_only=ON")
+        r_dis_fail = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": True, "adapters": {"bt-adapter1": _entry("disabled")}},
+        )
+        assert r_dis_fail.status == 503
+        assert (await r_dis_fail.json())["error_code"] == "storage_error"
+        assert service.ble.adapter_role("bt-adapter1") == "disabled"
+        assert service.ble.audio_allowed("bt-adapter1") is False
+        assert service.ble.scanning == set()
+        assert not service.ble.connections
+
+        r_write = await client.post(
+            server.make_url(f"/v1/ble/connections/{handle}/write"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "generation": gen,
+                "characteristic_handle": 18,
+                "value": "01",
+                "response": True,
+            },
+        )
+        assert r_write.status == 409
+        assert (await r_write.json())["error_code"] == "stale_handle"
+
+        r_conn_blocked = await client.post(
+            server.make_url("/v1/ble/connections"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "adapter_id": "bt-adapter1",
+                "address": approved,
+                "address_type": "public",
+            },
+        )
+        assert r_conn_blocked.status == 409
+        assert (await r_conn_blocked.json())["error_code"] == "ble_disabled"
+
+        # Restore writes: refresh keeps scan stopped, retry persists disabled.
+        db.db.execute("PRAGMA query_only=OFF")
+        await service.ble.refresh_adapters()
+        await service.ble._reconcile_scans()
+        assert service.ble.scanning == set()
+
+        r_retry = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": True, "adapters": {"bt-adapter1": _entry("disabled")}},
+        )
+        assert r_retry.status == 200
+        assert db.ble_config()[1]["bt-adapter1"]["role"] == "disabled"
+    finally:
+        db.db.execute("PRAGMA query_only=OFF")
+        await client.close()
+        await server.close()
+        db.db.close()

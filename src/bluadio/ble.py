@@ -21,6 +21,22 @@ from .ledger import Fault, require, uuid
 from .runtime import BleBackend, Database
 
 ROLES = ("audio_only", "ble_only", "dual", "disabled")
+_ROLE_CAPS: dict[str, tuple[bool, bool]] = {
+    "disabled": (False, False),
+    "audio_only": (True, False),
+    "ble_only": (False, True),
+    "dual": (True, True),
+}
+_CAPS_ROLE: dict[tuple[bool, bool], str] = {v: k for k, v in _ROLE_CAPS.items()}
+
+
+def _intersect_role(prev_role: str, new_role: str) -> str:
+    """Return the permission intersection of two adapter roles (audio, ble)."""
+    pa, pb = _ROLE_CAPS.get(prev_role, (False, False))
+    na, nb = _ROLE_CAPS.get(new_role, (False, False))
+    return _CAPS_ROLE[(pa and na, pb and nb)]
+
+
 GATT_OPERATIONS = (
     "discover",
     "read",
@@ -727,25 +743,26 @@ class BleProxy:
     ) -> dict[str, dict]:
         """Return strictly-narrowed permissions; never enable or expand grants."""
         narrowed: dict[str, dict] = {}
-        for aid in prev_config:
+        for aid in set(prev_config) | set(new_config):
             prev = self._adapter_cfg(aid)
             new_raw = new_config.get(aid)
             if not isinstance(new_raw, dict):
-                narrowed[aid] = {
-                    "role": "audio_only",
-                    "scan_mode": prev["scan_mode"],
-                    "connect_enabled": False,
-                    "max_slots": prev["max_slots"],
-                    "approved_devices": [],
-                }
+                role = _intersect_role(prev["role"], "audio_only")
+                if aid in prev_config or role != "audio_only":
+                    narrowed[aid] = {
+                        "role": role,
+                        "scan_mode": prev["scan_mode"],
+                        "connect_enabled": False,
+                        "max_slots": prev["max_slots"],
+                        "approved_devices": [],
+                    }
                 continue
-            role = (
-                "audio_only"
-                if prev["role"] == "audio_only" or new_raw["role"] == "audio_only"
-                else prev["role"]
-            )
+            role = _intersect_role(prev["role"], new_raw["role"])
+            if aid not in prev_config and role == "audio_only":
+                continue
+            ble_allowed = role in ("ble_only", "dual")
             connect_enabled = bool(
-                prev["connect_enabled"] and new_raw["connect_enabled"]
+                ble_allowed and prev["connect_enabled"] and new_raw["connect_enabled"]
             )
             max_slots = min(prev["max_slots"], new_raw["max_slots"])
             new_approved = {
@@ -753,14 +770,18 @@ class BleProxy:
                 for d in new_raw["approved_devices"]
                 if isinstance(d, dict) and isinstance(d.get("address"), str)
             }
-            approved_devices = [
-                d
-                for d in prev["approved_devices"]
-                if isinstance(d, dict)
-                and isinstance(d.get("address"), str)
-                and (d["address"].upper(), d.get("address_type", "public"))
-                in new_approved
-            ]
+            approved_devices = (
+                [
+                    d
+                    for d in prev["approved_devices"]
+                    if isinstance(d, dict)
+                    and isinstance(d.get("address"), str)
+                    and (d["address"].upper(), d.get("address_type", "public"))
+                    in new_approved
+                ]
+                if ble_allowed
+                else []
+            )
             narrowed[aid] = {
                 "role": role,
                 "scan_mode": prev["scan_mode"],
