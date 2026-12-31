@@ -448,4 +448,8 @@ M1–M5 검증 기록
   - R13: 유예 대기 타이머(`grace_task`)와 실제 정리 작업(`cleanup_task`)의 수명주기를 분리했다. `_cancel_grace()`는 대기 타이머만 취소하며, 재접속(`handle_ws`)·설정 변경(`apply_config`)·종료(`stop`)는 `_wait_cleanup()`으로 진행 중인 정리가 끝난 뒤에만 새 세션/스캔을 활성화한다(`test_r13_ws_reconnect_during_grace_cleanup_waits_for_cleanup`).
   - R14: `_close_handle()`이 진행 중인 정리 태스크를 `self.closing`으로 공유하도록 하고, 늦은 `Connect` 응답이 이미 격리되었거나 닫힌 연결에서 도착하면 `Disconnect`를 반복하지 않고 `_check_quarantined_handle()`의 읽기 전용 `is_connected()`로 상태 확인 및 격리 유지/해제만 수행하도록 수정했다(`test_r14_late_connect_after_quarantined_disconnect_does_not_repeat_disconnect`).
   - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **438 passed in 26.09s**.
-- [ ] **4차 독립 리뷰 대기**: R13–R15 수정분에 대한 별도 세션 재검토가 남아 있다.
+- [x] **4차 독립 리뷰 결함 수정(PR #40, R16–R17)**:
+  - R16: `closing_adapters`를 추가하고 `_cleanup_adapter()`·`cleanup_all()`이 진행 중인 `closing` 태스크 완료를 기다리도록 수정했다. 슬롯 정리 시 `closing` 및 `quarantined` 핸들을 모두 보존하고, 격리 등록 시 `slots`에도 함께 보장해 결과 불명 후 재활성화해도 신규 슬롯 예약이 `409 slots_exhausted`로 거절되도록 했다(`test_r16_cleanup_all_waits_for_closing_and_preserves_quarantined_slot`).
+  - R17: `BleProxy`에 프로세스 `epoch`(기본값 `Control.epoch` 전달)를 추가해 `POST /v1/ble/connections` 응답에 선택 필드 `"epoch"`를 포함시키고 `tests/fixtures/v1.json` 계약을 `hass-bluadio`와 바이트 단위로 동기화했다(`test_r17_connect_response_includes_service_epoch`).
+  - Linux Docker 비-root 검증: `cmp -s` fixture 일치, `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **440 passed in 25.80s**.
+- [ ] **5차 독립 리뷰 대기**: R16–R17 수정분에 대한 별도 세션 재검토가 남아 있다.

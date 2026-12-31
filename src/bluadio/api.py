@@ -82,6 +82,7 @@ class Control:
                 runtime.clock,
                 is_route_device=self._is_route_device,
                 is_maintenance=lambda: bool(self.proxy and self.proxy.maintenance),
+                epoch=self.epoch,
             )
             if self.proxy:
                 self.proxy.ble_shared = self.ble.is_shared

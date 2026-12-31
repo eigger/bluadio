@@ -1900,3 +1900,198 @@ async def test_r14_late_connect_after_quarantined_disconnect_does_not_repeat_dis
         await client.close()
         await server.close()
         db.db.close()
+
+
+async def test_r16_cleanup_all_waits_for_closing_and_preserves_quarantined_slot(
+    tmp_path,
+):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    approved = "11:22:33:44:55:66"
+    cfg_on = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": True,
+                "max_slots": 1,
+                "approved_devices": [{"address": approved, "address_type": "public"}],
+            }
+        },
+    }
+    try:
+        r_cfg = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_cfg.status == 200
+
+        conn = await (
+            await client.post(
+                server.make_url("/v1/ble/connections"),
+                headers=headers,
+                ssl=pin,
+                json={
+                    "request_id": str(uuid4()),
+                    "adapter_id": "bt-adapter1",
+                    "address": approved,
+                    "address_type": "public",
+                },
+            )
+        ).json()
+        handle = conn["connection_handle"]
+        gen = conn["session_generation"]
+        assert len(ble_backend.connect_calls) == 1
+
+        disc_entered = asyncio.Event()
+        release_disc = asyncio.Event()
+        connected_state: list[bool | None] = [None]
+
+        async def gated_uncertain_disconnect(aid, addr):
+            disc_entered.set()
+            await release_disc.wait()
+            return False
+
+        async def readonly_is_connected(aid, addr):
+            return connected_state[0]
+
+        ble_backend.disconnect = gated_uncertain_disconnect
+        ble_backend.is_connected = readonly_is_connected
+
+        del_task = asyncio.create_task(
+            client.delete(
+                server.make_url(f"/v1/ble/connections/{handle}?generation={gen}"),
+                headers=headers,
+                ssl=pin,
+            )
+        )
+        await asyncio.wait_for(disc_entered.wait(), timeout=2.0)
+
+        # Option OFF runs cleanup_all while Disconnect is still awaiting reply.
+        off_task = asyncio.create_task(
+            client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json={"enabled": False, "adapters": {}},
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        assert not off_task.done()
+        assert handle in service.ble.slots.get("bt-adapter1", set())
+
+        release_disc.set()
+        r_del = await asyncio.wait_for(del_task, timeout=2.0)
+        r_off = await asyncio.wait_for(off_task, timeout=2.0)
+        assert r_del.status == 200
+        assert (await r_del.json())["disconnected"] is False
+        assert r_off.status == 200
+
+        # Uncertain outcome: handle must remain in BOTH quarantined AND slots.
+        assert handle in service.ble.quarantined
+        assert handle in service.ble.slots.get("bt-adapter1", set())
+
+        # Re-enabling must NOT allow a new reservation while slot is quarantined.
+        r_on = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json=cfg_on,
+        )
+        assert r_on.status == 200
+        assert service.ble.state()["adapters"][0]["slots_free"] == 0
+
+        r_new = await client.post(
+            server.make_url("/v1/ble/connections"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "adapter_id": "bt-adapter1",
+                "address": approved,
+                "address_type": "public",
+            },
+        )
+        assert r_new.status == 409
+        assert (await r_new.json())["error_code"] == "slots_exhausted"
+        assert len(ble_backend.connect_calls) == 1
+
+        # Once read-only status confirms disconnected, slot is freed.
+        connected_state[0] = False
+        await service.ble.refresh_adapters()
+        assert service.ble.state()["adapters"][0]["slots_free"] == 1
+        r_ok = await client.post(
+            server.make_url("/v1/ble/connections"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "adapter_id": "bt-adapter1",
+                "address": approved,
+                "address_type": "public",
+            },
+        )
+        assert r_ok.status == 201
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r17_connect_response_includes_service_epoch(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    approved = "11:22:33:44:55:66"
+    try:
+        r_state = await client.get(
+            server.make_url("/v1/state"), headers=headers, ssl=pin
+        )
+        assert r_state.status == 200
+        state = await r_state.json()
+
+        r_cfg = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "enabled": True,
+                "adapters": {
+                    "bt-adapter1": {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [
+                            {"address": approved, "address_type": "public"}
+                        ],
+                    }
+                },
+            },
+        )
+        assert r_cfg.status == 200
+
+        r_conn = await client.post(
+            server.make_url("/v1/ble/connections"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "adapter_id": "bt-adapter1",
+                "address": approved,
+                "address_type": "public",
+            },
+        )
+        assert r_conn.status == 201
+        conn = await r_conn.json()
+        assert conn["epoch"] == service.epoch
+        assert conn["epoch"] == state["epoch"]
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()

@@ -91,11 +91,13 @@ class BleProxy:
         is_maintenance: Callable[[], bool] | None = None,
         disconnect_grace_s: float = DISCONNECT_GRACE_S,
         verified_max_slots: int = VERIFIED_MAX_SLOTS,
+        epoch: str | None = None,
     ) -> None:
         self.bridge_id = bridge_id
         self.store = store
         self.backend = backend
         self.clock = clock
+        self.epoch: str = epoch or str(uuid4())
         self.is_route_device = is_route_device or (lambda _a, _addr: False)
         self.is_maintenance = is_maintenance or (lambda: False)
         self.disconnect_grace_s = disconnect_grace_s
@@ -125,6 +127,7 @@ class BleProxy:
             web.WebSocketResponse, tuple[asyncio.Queue, asyncio.Queue, asyncio.Task]
         ] = {}
         self.closing: dict[str, asyncio.Task[bool]] = {}
+        self.closing_adapters: dict[str, str] = {}
         self.grace_task: asyncio.Task | None = None
         self.cleanup_task: asyncio.Task | None = None
         self.grace_expired = False
@@ -540,6 +543,10 @@ class BleProxy:
         for h, c in list(self.connections.items()):
             if c["adapter_id"] == adapter_id:
                 await self._close_handle(h)
+        for h, aid in list(self.closing_adapters.items()):
+            if aid == adapter_id and (task := self.closing.get(h)) is not None:
+                with suppress(Exception):
+                    await asyncio.shield(task)
         if emit_error:
             self._emit_control(
                 "ble.error",
@@ -562,13 +569,29 @@ class BleProxy:
                 await self.backend.stop_scan(aid)
         for h in list(self.connections):
             await self._close_handle(h)
-        # Preserve quarantined handles whose disconnect outcome is still unknown.
+        # Wait for any already-running close tasks so quarantine/slot state settles.
+        seen_closing: set[asyncio.Task[bool]] = set()
+        while True:
+            pending = [
+                task for task in list(self.closing.values()) if task not in seen_closing
+            ]
+            if not pending:
+                break
+            seen_closing.update(pending)
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in pending), return_exceptions=True
+            )
+        # Preserve closing and quarantined handles whose disconnect outcome is unknown.
         for aid in list(self.slots):
-            kept = {h for h in self.slots[aid] if h in self.quarantined}
+            kept = {
+                h for h in self.slots[aid] if h in self.quarantined or h in self.closing
+            }
             if kept:
                 self.slots[aid] = kept
             else:
                 self.slots.pop(aid, None)
+        for h, q in self.quarantined.items():
+            self.slots.setdefault(q["adapter_id"], set()).add(h)
         if close_sockets:
             for ws in list(self.clients):
                 self._drop_client(ws, 1008)
@@ -946,6 +969,7 @@ class BleProxy:
             resp = {
                 "connection_handle": handle,
                 "session_generation": gen,
+                "epoch": self.epoch,
                 "adapter_id": adapter_id,
                 "mtu": conn["mtu"],
                 "paired": conn["paired"],
@@ -1045,6 +1069,7 @@ class BleProxy:
                         "adapter_id": adapter_id,
                         "address": address,
                     }
+                    self.slots.setdefault(adapter_id, set()).add(handle)
                 if was_started:
                     self._emit_control(
                         "ble.connection",
@@ -1061,9 +1086,11 @@ class BleProxy:
                 return disconnected
             finally:
                 self.closing.pop(handle, None)
+                self.closing_adapters.pop(handle, None)
 
         task = asyncio.create_task(_run_close())
         self.closing[handle] = task
+        self.closing_adapters[handle] = adapter_id
         return await asyncio.shield(task)
 
     async def disconnect(self, handle: str, generation: int) -> dict:
