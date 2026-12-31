@@ -393,18 +393,18 @@ HA의 프록시 설정에 ‘Bluetooth 프록시 사용’ 옵션을 둔다. 같
 - 등록은 프록시의 안정적인 `device_id`로 참조하고 기존 `device_key`, `adapter_id`, 해당하는 경우 `speaker_id`와 연결한다. 같은 헤드셋의 출력·입력·버튼·배터리는 한 장치에 속한다. 기존 스피커 ID와 bond를 유지하며 이름이나 임시 주소로 병합하지 않는다.
 - 장치 상태는 `paired`, `connected`, 프로필별 상태, 확인된 `capabilities`와 승인한 `enabled_features`를 구분한다. 장치 기능은 `audio_output`, `battery`, `avrcp`, `hid_input`(하위 유형 포함), `audio_input`이다. 어댑터별 허용 역할과 장치별 승인을 모두 확인한다. 기존 설정은 유지하며 배터리 관측만 기본 활성화한다. 새 자동 연결, 버튼 전달, 볼륨 동기화와 캡처는 기본 꺼짐이다.
 
-| 신규 경로 | 계약 |
+| 계획 경로 (공통 접두어 `/v1` 생략) | 계약 |
 |---|---|
-| GET /v1/devices, GET /v1/devices/{id} | 승인된 목록과 장치별 최신 상태, 기능 및 설정 |
-| POST /v1/devices | 기존 스캔의 유효 후보와 승인 기능으로 등록 작업 시작. 202와 job_id를 반환하고 기존 작업 조회 방식을 공유 |
-| DELETE /v1/devices/{id} | 등록 제거. 공유 기능과 기존 스피커에 영향이 있으면 범위 확인 전 거절. OS 페어링 해제는 별도 승인 |
-| POST /v1/devices/{id}/connect, POST /v1/devices/{id}/disconnect | 명시한 기능의 연결과 해제. 기존 출력은 스피커 임대 계약 유지 |
-| PUT /v1/devices/{id}/config | 설정 버전과 승인 기능, 재연결 정책, 입력 허용 목록 갱신 |
-| POST /v1/devices/{id}/learn | 선택 장치에서 다음 입력 하나만 학습. 취소 또는 제한 시간 만료 시 폐기 |
-| GET /v1/devices/events | 인증된 WSS로 초기 상태와 장치 변경 및 실시간 입력 전송 |
-| POST /v1/audio-input/sessions | 장치와 캡처 소유권 확인 후 한시적 session_id 발급 |
-| GET /v1/audio-input/sessions/{id}/stream | 세션 소유자 한 명에게만 WSS 음성 전송 |
-| DELETE /v1/audio-input/sessions/{id} | 캡처 종료와 자원 회수. 이미 종료된 세션도 안전하게 처리 |
+| GET /devices, GET /devices/{id} | 승인된 목록과 장치별 최신 상태, 기능 및 설정 |
+| POST /devices | 기존 스캔의 유효 후보와 승인 기능으로 등록 작업 시작. 202와 job_id를 반환하고 기존 작업 조회 방식을 공유 |
+| DELETE /devices/{id} | 등록 제거. 공유 기능과 기존 스피커에 영향이 있으면 범위 확인 전 거절. OS 페어링 해제는 별도 승인 |
+| POST /devices/{id}/connect, POST /devices/{id}/disconnect | 명시한 기능의 연결과 해제. 기존 출력은 스피커 임대 계약 유지 |
+| PUT /devices/{id}/config | 설정 버전과 승인 기능, 재연결 정책, 입력 허용 목록 갱신 |
+| POST /devices/{id}/learn | 선택 장치에서 다음 입력 하나만 학습. 취소 또는 제한 시간 만료 시 폐기 |
+| GET /devices/events | 인증된 WSS로 초기 상태와 장치 변경 및 실시간 입력 전송 |
+| POST /audio-input/sessions | 장치와 캡처 소유권 확인 후 한시적 session_id 발급 |
+| GET /audio-input/sessions/{id}/stream | 세션 소유자 한 명에게만 WSS 음성 전송 |
+| DELETE /audio-input/sessions/{id} | 캡처 종료와 자원 회수. 이미 종료된 세션도 안전하게 처리 |
 
 기존 HTTPS 인증·인증서 고정·관리자 권한을 적용한다. 변경 요청은 `request_id`와 소유자, 대상, 인자를 대조한다. 같은 요청의 결과를 재사용하고 결과 미확인 시 상태부터 조회한다. 페어링·재생은 기존 임대와 세대를 유지한다. 입력과 캡처는 승인된 프록시·어댑터에 고정하고 자동 장애 전환하지 않는다.
 
@@ -451,7 +451,7 @@ MediaTransport1.Volume은 먼저 관측만 한다. 절대 볼륨을 검증한 �
 | `profile_transition` | 평상시 `idle`, 전환 준비 `preparing`, 입력 사용 `capturing`, 출력 복구 `restoring`, 복구 실패 `restore_failed`를 구분한다. 전환 상태만으로 실제 수음을 표시하지 않는다. |
 | `output_ready` | 선택한 출력 프로필과 대상 노드가 일치해야 참이다. 재생 직전 실제 스트림 링크 검증은 별도로 유지한다. |
 
-D9를 지원하는 양쪽에서만 `POST /v1/devices/{id}/restore-output`을 제공한다. 가용성은 `capabilities`의 `output_recovery`로 알린다. 소유자와 현재 연결을 확인하고 `restore_failed`에서 캡처가 끝난 경우에만 명시적 복구 요청을 받는다. `request_id`별 한 번만 처리하며 응답이 불명확하면 장치 상태를 재조회한다. 이 작업은 원래 출력 경로만 복구하고 음악·음성 명령을 다시 실행하지 않는다.
+D9를 지원하는 양쪽에서만 `/v1/devices/{id}/restore-output` 경로에 POST 요청을 제공한다. 가용성은 `capabilities`의 `output_recovery`로 알린다. 소유자와 현재 연결을 확인하고 `restore_failed`에서 캡처가 끝난 경우에만 명시적 복구 요청을 받는다. `request_id`별 한 번만 처리하며 응답이 불명확하면 장치 상태를 재조회한다. 이 작업은 원래 출력 경로만 복구하고 음악·음성 명령을 다시 실행하지 않는다.
 
 #### 서비스의 경합 방지와 판정 순서
 
