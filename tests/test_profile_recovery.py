@@ -785,3 +785,14 @@ async def test_output_requires_active_a2dp_profile_and_matching_card(monkeypatch
     sink["device.id"] = 3
     assert graph.sink(root, DEV_ADDR) is not None
     assert not (await backend.current_profile(ADAPTER_ID, DEV_ADDR))["output_ready"]
+
+
+def test_recovery_remains_available_without_capture_tool(monkeypatch):
+    from bluadio import cli
+
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda tool: None if tool == "pw-cat" else tool
+    )
+    capture, recovery = cli._headset_backends(FakeDeviceRadio())
+    assert capture is None
+    assert recovery is not None

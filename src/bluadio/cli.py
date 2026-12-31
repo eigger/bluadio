@@ -60,6 +60,24 @@ async def local_request(socket: Path, action: str) -> None:
             await writer.wait_closed()
 
 
+def _headset_backends(
+    radio: BlueZ,
+) -> tuple[PipeWireCaptureBackend | None, PipeWireProfileBackend | None]:
+    if not shutil.which("pw-dump"):
+        return None, None
+    capture = (
+        PipeWireCaptureBackend(lambda a: radio.paths.get(a), radio.has_audio_gateway)
+        if shutil.which("pw-cat")
+        else None
+    )
+    recovery = (
+        PipeWireProfileBackend(lambda a: radio.paths.get(a))
+        if shutil.which("wpctl")
+        else None
+    )
+    return capture, recovery
+
+
 async def serve(
     runtime: Runtime,
     stop: asyncio.Event,
@@ -197,15 +215,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
             radio = BlueZ()
             ble_radio = BleBlueZ()
             hid_backend = LinuxHidEvdevBackend()
-            audio_input_backend = PipeWireCaptureBackend(
-                lambda a: radio.paths.get(a),
-                radio.has_audio_gateway,
-            )
-            profile_backend = (
-                PipeWireProfileBackend(lambda a: radio.paths.get(a))
-                if all(shutil.which(tool) for tool in ("wpctl", "pw-cat", "pw-dump"))
-                else None
-            )
+            audio_input_backend, profile_backend = _headset_backends(radio)
 
             def origins() -> list[str]:
                 session = store.session()
