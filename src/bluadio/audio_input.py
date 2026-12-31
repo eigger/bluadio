@@ -207,6 +207,14 @@ class AudioInputManager:
             # Unclaimed sessions have no running stream task; finalize immediately.
             self._finalize(sess, reason)
 
+    @staticmethod
+    def validate_duration(max_duration_s: float) -> None:
+        require(
+            MIN_DURATION_S <= max_duration_s <= MAX_DURATION_CAP_S,
+            "invalid_argument",
+            422,
+        )
+
     async def create_session(
         self,
         *,
@@ -223,11 +231,7 @@ class AudioInputManager:
                 409,
                 recovery="Audio input capture backend is unavailable on this host.",
             )
-        require(
-            MIN_DURATION_S <= max_duration_s <= MAX_DURATION_CAP_S,
-            "invalid_argument",
-            422,
-        )
+        self.validate_duration(max_duration_s)
         require(
             device_id not in self._by_device and adapter_id not in self._by_adapter,
             "busy",

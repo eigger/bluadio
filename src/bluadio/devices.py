@@ -29,7 +29,12 @@ from .hid import (
 )
 from .hid_evdev import KEY_CONTROL_NAMES
 from .ledger import Fault, integer, key, require, signature, uuid
-from .profile_switch import A2DP_PROFILE, HFP_PROFILE, ProfileTransitionManager
+from .profile_switch import (
+    A2DP_PROFILE,
+    HFP_PROFILE,
+    ProfileTransitionManager,
+    is_a2dp_profile,
+)
 from .runtime import (
     AudioCaptureBackend,
     Database,
@@ -2319,6 +2324,8 @@ class DeviceManager:
         )
         st = self.profiles.get(did)
         require(st.state == "restore_failed", "invalid_state", 409)
+        require(rec.adapter_id not in self.busy_adapters(), "busy", 409)
+        require(not self.is_adapter_busy(rec.adapter_id), "busy", 409)
 
         task = asyncio.current_task()
         if task is not None:
@@ -2459,6 +2466,7 @@ class DeviceManager:
         did = uuid(body["device_id"])
         max_raw = body.get("max_duration_s", DEFAULT_MAX_DURATION_S)
         require(isinstance(max_raw, (int, float)) and not isinstance(max_raw, bool))
+        self.audio_input.validate_duration(max_raw)
         max_duration_s = float(max_raw)
         same_headset = body.get("same_headset", False)
         pause_confirmed = body.get("pause_confirmed", False)
@@ -2498,6 +2506,7 @@ class DeviceManager:
         if self.profiles.is_transitioning(did):
             raise Fault("busy", 409)
 
+        require(rec.adapter_id not in self.busy_adapters(), "busy", 409)
         assert rec.connection_epoch is not None
         require(rid not in self._pending_ai_requests, "request_conflict", 409)
         self._pending_ai_requests.add(rid)
@@ -2532,7 +2541,6 @@ class DeviceManager:
                 # Claim preparing synchronously before any async profile switch.
                 self.profiles.begin_prepare(did)
                 prepared = True
-                self._persist_transition(rec)
                 self._emit(did, "device.capabilities_changed", self._public(rec))
                 cur = await self.profile_backend.current_profile(
                     rec.adapter_id, rec.address
@@ -2540,15 +2548,28 @@ class DeviceManager:
                 if not self._is_audio_input_valid(did, epoch):
                     raise Fault("disconnected", 409)
                 if not cur.get("input_ready"):
-                    orig = (
-                        cur.get("profile")
-                        if isinstance(cur.get("profile"), str)
-                        else A2DP_PROFILE
-                    )
+                    if (
+                        not is_a2dp_profile(cur.get("profile"))
+                        or cur.get("output_ready") is not True
+                    ):
+                        raise Fault(
+                            "source_unavailable",
+                            409,
+                            recovery="Confirm the headset output is ready on A2DP, then retry.",
+                        )
                     self.profiles.mark_profile_switched(
-                        did, changed=True, original_profile=orig
+                        did, changed=True, original_profile=cur["profile"]
                     )
-                    self._persist_transition(rec)
+                    try:
+                        with self.db:
+                            self._save_record(rec)
+                    except (sqlite3.Error, OSError) as exc:
+                        self.profiles.reset_idle(did, output_ready=True)
+                        prepared = False
+                        self._emit(
+                            did, "device.capabilities_changed", self._public(rec)
+                        )
+                        raise _storage_fault(exc) from exc
                     await self.profile_backend.switch_profile(
                         rec.adapter_id,
                         rec.address,

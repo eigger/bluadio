@@ -596,7 +596,7 @@ M1–M5 검증 기록
 
 ### S-D9 진행 기록 (PR 5, 독립 리뷰 `APPROVE` · 실기기/H-D9 미완료)
 
-- 브랜치 `feat/bluetooth-profile-recovery-d9` (기준 `feat/bluetooth-audio-input-d7-d8` `12249a7`, 스택 PR 5). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 3건, P2 6건, P3 3건) → 2차 최종 확인 **`APPROVE`** 판정.
+- 브랜치 `feat/bluetooth-profile-recovery-d9` (PR #50 병합 후 `main` `0cb6812`에 리베이스). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 3건, P2 6건, P3 3건) → 2차 최종 확인 **`APPROVE`** 판정.
 - 변경 범위: 동일 헤드셋 A2DP ↔ HFP 전환 상태 머신·`PipeWireProfileBackend`([profile_switch.py](src/bluadio/profile_switch.py)), `ProfileBackend` 프로토콜([runtime.py](src/bluadio/runtime.py)), 스트림 시작/종료 훅([audio_input.py](src/bluadio/audio_input.py)), 기본 비활성 가드(`allow_same_headset_switching=False`, `same_headset_switching=False`)·`preparing` 선확보·유휴 해제 억제·`POST /v1/devices/{id}/restore-output`·재시작 조정·PR #50 `_active_link_users` 통합([devices.py](src/bluadio/devices.py), [api.py](src/bluadio/api.py), [cli.py](src/bluadio/cli.py)), `tests/fixtures/v1.json` 동기화, `tests/test_profile_recovery.py` 추가(`lag_exceeded` 큐 초과 직접 회귀 시험 포함). DB 스키마는 `user_version=7` 유지.
 - 독립 리뷰 주요 수정:
   - **P1 #1**: `sync()`가 진행 중인 전환(`preparing`/`capturing`/`restoring`, `_op_tasks`, `_restore_tasks`, `audio_input`)을 건너뛰고 `await current_profile()` 이후 `rec` 동일성 및 `state == before_ts`를 재검사하며, `reconcile_after_restart()`를 `was_needs_rec=True`일 때만 실행하도록 수정(P2 #9: 인프로세스 폴링의 `restore_failed` 자동 해제 차단 포함).
@@ -604,11 +604,12 @@ M1–M5 검증 기록
   - **P1 #3**: `PipeWireProfileBackend.switch_profile()`의 `TimeoutError` 및 `BaseException`(`CancelledError`) 시 `wpctl` 프로세스 종료·수거.
   - **P2/P3**: `v1.json` `POST /v1/devices/{device_id}/restore-output` 전체 장치 payload 동기화 및 키 일치 단언, `wpctl` 타임아웃 시 `outcome_unknown` 및 `unknown` 요청 상태·`recovery` 보존, `_restore_after_transition()`의 불필요한 복구 전환 생략, `_find_profile_index()`의 `available=="no"` 제외 및 `lc3-swb`>`msbc`>`headset-head-unit`>`cvsd` 우선순위(`test_find_profile_index_skips_unavailable_and_prefers_msbc`), 멱등성 선검사 순서, `_active_link_users()` `"unknown"` 보존, `current_profile()` 2초 타임아웃.
 - 보수적 정책 메모: `is_speaker_playing`은 명시적 일시정지 상태 계약이 `H-D9`에서 확정되기 전까지 활성/draining 임대를 보수적으로 차단한다(P2 #7).
+- PR #51 후속 검토에서 캡처 시간과 어댑터 점유를 전환 전에 검사하도록 수정했다. 동일 어댑터에서는 전환 준비부터 복구가 끝날 때까지 다른 캡처를 차단한다. HFP로 변경하기 전에 원래 A2DP 프로필과 출력 경로를 확인하고 전환 기록을 저장한다. 저장에 실패하면 프로필을 변경하지 않고 `storage_error`를 반환한다.
 - 최종 검증 결과 (`bluadio-check-tmp:latest`, Python 3.14.11, non-root `nobody`, `bluadio` shim):
   - `ruff format --check .`: **85 files already formatted**
   - `ruff check .`: **All checks passed**
   - `mypy --platform linux src`: **Success: no issues found in 31 source files**
-  - `pytest -p no:cacheprovider -q`: **516 passed in 35.14s** (0 failed)
+  - `pytest -p no:cacheprovider -q`: **525 passed in 36.37s** (0 failed)
 - 미검증 범위 및 비차단 메모: 실제 PipeWire/WirePlumber 헤드셋 전환·`wpctl` 동작, `switch_profile()` 타임아웃/`CancelledError` 직접 단위 시험, `except TimeoutError` 내 `ProcessLookupError` 억제, `hass-bluadio` `H-D9` 연동 및 `v1.json` 동기화.
 
 ### D1–D9 추가 회귀 시험

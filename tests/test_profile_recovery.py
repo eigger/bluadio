@@ -214,6 +214,7 @@ async def test_d9_default_disabled_and_fixture_parity(tmp_path):
 
 async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restart(
     tmp_path,
+    monkeypatch,
 ):
     ctx, pin = _make_ssl(tmp_path)
     db_path = tmp_path / "d9_optin.sqlite"
@@ -255,6 +256,65 @@ async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restar
                 client, server, pin, headers, same_headset_switching=True
             )
 
+            request = {"device_id": did, "same_headset": True, "pause_confirmed": True}
+
+            async def capture(**changes):
+                return await client.post(
+                    server.make_url("/v1/audio-input/sessions"),
+                    json={**request, **changes, "request_id": str(uuid4())},
+                    headers=headers,
+                    ssl=pin,
+                )
+
+            other = await svc.devices.audio_input.create_session(
+                device_id="other",
+                adapter_id=ADAPTER_ID,
+                address=DEV_ADDR,
+                connection_epoch="other",
+                is_valid=lambda: True,
+            )
+            blocked = await capture()
+            assert (await blocked.json())["error_code"] == "busy"
+            assert prof.calls == []
+            svc.devices.audio_input.abort_waiting(other["session_id"])
+
+            # Invalid duration and unknown or unready output must not switch profiles.
+            for changes in (
+                {"max_duration_s": 0},
+                {"max_duration_s": 999999},
+                {"max_duration_s": 10**400},
+            ):
+                response = await capture(**changes)
+                assert response.status == 422
+            for profile, ready in (
+                (None, True),
+                (A2DP_PROFILE, False),
+                ("other", True),
+            ):
+                prof.profile, prof.output_ready = profile, ready
+                response = await capture()
+                assert response.status == 409
+                assert (await response.json())["error_code"] == "source_unavailable"
+            assert prof.calls == []
+            prof.profile, prof.output_ready = A2DP_PROFILE, True
+
+            # A failed durable intent leaves idle state and never calls the backend.
+            import sqlite3
+
+            original_save = svc.devices._save_record
+
+            def fail_intent(rec):
+                if svc.devices.profiles.get(did).changed_profile:
+                    raise sqlite3.OperationalError("disk full")
+                return original_save(rec)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(svc.devices, "_save_record", fail_intent)
+                response = await capture()
+                assert (await response.json())["error_code"] == "storage_error"
+            assert prof.calls == []
+            assert svc.devices.profiles.get(did).state == "idle"
+
             # Without pause_confirmed -> 409 pause_not_confirmed
             r_nopause = await client.post(
                 server.make_url("/v1/audio-input/sessions"),
@@ -293,6 +353,10 @@ async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restar
             assert svc.devices.get_device(did)["profile_transition"] == "preparing"
             assert svc.devices.is_link_held(ADAPTER_ID, DEV_ADDR) is True
             assert ADAPTER_ID in svc.devices.busy_adapters()
+            # A separate capture cannot enter while the adapter is reserved.
+            blocked = await capture(same_headset=False)
+            assert blocked.status == 409
+            assert (await blocked.json())["error_code"] == "busy"
             # P1 #1: sync() during live preparing must NOT corrupt state to restore_failed
             await svc.devices.sync()
             assert svc.devices.get_device(did)["profile_transition"] == "preparing"
@@ -644,3 +708,63 @@ async def test_audio_input_lag_exceeded_overflow(tmp_path):
     finally:
         await server.close()
         db.db.close()
+
+
+async def test_output_requires_active_a2dp_profile_and_matching_card(monkeypatch):
+    from bluadio import profile_switch
+    from bluadio.graph import DEVICE, NODE, Graph
+
+    graph = Graph()
+    root = "/org/bluez/hci0"
+    props = {"api.bluez5.path": root + "/dev_1", "api.bluez5.address": DEV_ADDR}
+    params = {}
+    sink = {
+        "device.id": 1,
+        "media.class": "Audio/Sink",
+        "node.name": "bt",
+        "api.bluez5.profile": A2DP_PROFILE,
+        "api.bluez5.address": DEV_ADDR,
+    }
+    graph.apply(
+        [
+            {"id": 1, "type": DEVICE, "info": {"props": props, "params": params}},
+            {"id": 2, "type": NODE, "info": {"props": sink}},
+        ]
+    )
+
+    async def snapshot():
+        return graph
+
+    monkeypatch.setattr(profile_switch, "snapshot", snapshot)
+    backend = profile_switch.PipeWireProfileBackend(lambda _: root)
+    missing = await backend.current_profile(ADAPTER_ID, DEV_ADDR)
+    assert missing["profile"] is None and not missing["output_ready"]
+    for name in (
+        HFP_PROFILE,
+        "off",
+        A2DP_PROFILE,
+        "a2dp-sink-sbc",
+        "a2dp-auto-prefer-quality",
+    ):
+        params["Profile"] = [{"name": name}]
+        current = await backend.current_profile(ADAPTER_ID, DEV_ADDR)
+        assert current["output_ready"] == (name not in (HFP_PROFILE, "off"))
+
+    # A stale sink still names the headset but belongs to another card.
+    graph.apply(
+        [
+            {
+                "id": 3,
+                "type": DEVICE,
+                "info": {
+                    "props": {
+                        "api.bluez5.path": root + "/dev_2",
+                        "api.bluez5.address": "00:00:00:00:00:02",
+                    }
+                },
+            }
+        ]
+    )
+    sink["device.id"] = 3
+    assert graph.sink(root, DEV_ADDR) is not None
+    assert not (await backend.current_profile(ADAPTER_ID, DEV_ADDR))["output_ready"]

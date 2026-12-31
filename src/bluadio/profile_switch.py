@@ -30,6 +30,13 @@ RESTORE_RECOVERY = (
 )
 
 
+def is_a2dp_profile(profile: object) -> bool:
+    return isinstance(profile, str) and (
+        profile in (A2DP_PROFILE, "a2dp-auto-prefer-quality")
+        or profile.startswith(A2DP_PROFILE + "-")
+    )
+
+
 def _find_card(graph: Graph, root: str, address: str) -> tuple[int, dict] | None:
     target = address.upper()
     matches: list[tuple[int, dict]] = []
@@ -114,14 +121,14 @@ class PipeWireProfileBackend:
         source = graph.source(root, address)
         card = _find_card(graph, root, address)
         prof = _active_profile_name(card[1]) if card is not None else None
-        if prof is None:
-            if source is not None:
-                prof = source.profile
-            elif sink is not None:
-                prof = A2DP_PROFILE
+        if prof is None and source is not None:
+            prof = source.profile
         return {
             "profile": prof,
-            "output_ready": sink is not None,
+            "output_ready": is_a2dp_profile(prof)
+            and sink is not None
+            and card is not None
+            and sink.device == card[0],
             "input_ready": source is not None,
         }
 
