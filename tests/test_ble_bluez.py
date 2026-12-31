@@ -573,3 +573,230 @@ async def test_r02_and_r03_ownership_and_address_type_validation(monkeypatch):
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+async def test_r10_bluez_connect_skips_dbus_connect_when_valid_becomes_false(
+    monkeypatch,
+):
+    daemon = await asyncio.create_subprocess_exec(
+        "dbus-daemon",
+        "--session",
+        "--nofork",
+        "--print-address=1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    server = None
+    ble = BleBlueZ()
+    try:
+        address = (await asyncio.wait_for(daemon.stdout.readline(), 2)).decode().strip()
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+        adapter_mac = "AA:BB:CC:DD:EE:01"
+        adapter_path = "/org/bluez/hci0"
+        aid = _adapter_id(adapter_mac)
+        dev_path = adapter_path + "/dev_11_22_33_44_55_10"
+        pair_dev_path = adapter_path + "/dev_11_22_33_44_55_11"
+
+        objects = {
+            adapter_path: {
+                ADAPTER: {
+                    "Address": Variant("s", adapter_mac),
+                    "Name": Variant("s", "hci0"),
+                    "Powered": Variant("b", True),
+                    "Roles": Variant("as", ["central"]),
+                }
+            },
+            dev_path: {
+                DEVICE: {
+                    "Adapter": Variant("o", adapter_path),
+                    "Address": Variant("s", "11:22:33:44:55:10"),
+                    "AddressType": Variant("s", "public"),
+                    "Paired": Variant("b", False),
+                    "Connected": Variant("b", False),
+                    "ServicesResolved": Variant("b", False),
+                }
+            },
+            pair_dev_path: {
+                DEVICE: {
+                    "Adapter": Variant("o", adapter_path),
+                    "Address": Variant("s", "11:22:33:44:55:11"),
+                    "AddressType": Variant("s", "public"),
+                    "Paired": Variant("b", False),
+                    "Connected": Variant("b", False),
+                    "ServicesResolved": Variant("b", False),
+                }
+            },
+        }
+        connect_calls = []
+        is_valid = [True]
+        flip_on_objects = [False]
+        flip_on_pair = [False]
+
+        def handle(msg):
+            if msg.message_type != MessageType.METHOD_CALL:
+                return None
+            if msg.member == "GetManagedObjects":
+                if flip_on_objects[0]:
+                    is_valid[0] = False
+                return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "RegisterAgent":
+                return Message.new_method_return(msg)
+            if msg.member == "Pair":
+                if flip_on_pair[0]:
+                    is_valid[0] = False
+                return Message.new_method_return(msg)
+            if msg.member == "Connect":
+                connect_calls.append(msg.path)
+                return Message.new_method_return(msg)
+            return Message.new_method_return(msg)
+
+        server.add_message_handler(handle)
+        await ble.adapters()
+
+        # Case 1: pair=False, valid becomes False during _find_device lookup.
+        flip_on_objects[0] = True
+        with pytest.raises(Fault) as exc:
+            await ble.connect(
+                aid,
+                "11:22:33:44:55:10",
+                "public",
+                5.0,
+                False,
+                lambda: None,
+                lambda: None,
+                valid=lambda: is_valid[0],
+            )
+        assert exc.value.code == "stale_handle"
+        assert not connect_calls
+        assert (aid, "11:22:33:44:55:10") not in ble.owned_connections
+
+        # Case 2: pair=True, valid becomes False during Pair before Device1.Connect.
+        flip_on_objects[0] = False
+        flip_on_pair[0] = True
+        is_valid[0] = True
+        with pytest.raises(Fault) as exc:
+            await ble.connect(
+                aid,
+                "11:22:33:44:55:11",
+                "public",
+                5.0,
+                True,
+                lambda: None,
+                lambda: None,
+                valid=lambda: is_valid[0],
+            )
+        assert exc.value.code == "stale_handle"
+        assert not connect_calls
+        assert (aid, "11:22:33:44:55:11") not in ble.owned_connections
+    finally:
+        await ble.close()
+        if server:
+            server.disconnect()
+        daemon.terminate()
+        await daemon.wait()
+
+
+async def test_r11_bluez_disconnect_lookup_fault_keeps_ownership_and_readonly_check(
+    monkeypatch,
+):
+    daemon = await asyncio.create_subprocess_exec(
+        "dbus-daemon",
+        "--session",
+        "--nofork",
+        "--print-address=1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    server = None
+    ble = BleBlueZ()
+    try:
+        address = (await asyncio.wait_for(daemon.stdout.readline(), 2)).decode().strip()
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server = await MessageBus(bus_address=address).connect()
+        await server.request_name(BLUEZ)
+        adapter_mac = "AA:BB:CC:DD:EE:01"
+        adapter_path = "/org/bluez/hci0"
+        aid = _adapter_id(adapter_mac)
+        dev_path = adapter_path + "/dev_11_22_33_44_55_20"
+        addr = "11:22:33:44:55:20"
+
+        objects = {
+            adapter_path: {
+                ADAPTER: {
+                    "Address": Variant("s", adapter_mac),
+                    "Name": Variant("s", "hci0"),
+                    "Powered": Variant("b", True),
+                    "Roles": Variant("as", ["central"]),
+                }
+            },
+            dev_path: {
+                DEVICE: {
+                    "Adapter": Variant("o", adapter_path),
+                    "Address": Variant("s", addr),
+                    "AddressType": Variant("s", "public"),
+                    "Paired": Variant("b", False),
+                    "Connected": Variant("b", False),
+                    "ServicesResolved": Variant("b", False),
+                }
+            },
+        }
+        fail_objects = [False]
+        disconnect_calls = []
+
+        def handle(msg):
+            if msg.message_type != MessageType.METHOD_CALL:
+                return None
+            if msg.member == "GetManagedObjects":
+                if fail_objects[0]:
+                    return Message.new_error(
+                        msg, "org.bluez.Error.Failed", "Transient D-Bus error"
+                    )
+                return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "Connect":
+                objects[dev_path][DEVICE]["Connected"] = Variant("b", True)
+                objects[dev_path][DEVICE]["ServicesResolved"] = Variant("b", True)
+                return Message.new_method_return(msg)
+            if msg.member == "Disconnect":
+                disconnect_calls.append(msg.path)
+                objects[dev_path][DEVICE]["Connected"] = Variant("b", False)
+                return Message.new_method_return(msg)
+            return Message.new_method_return(msg)
+
+        server.add_message_handler(handle)
+        await ble.adapters()
+        await ble.connect(aid, addr, "public", 5.0, False, lambda: None, lambda: None)
+        assert (aid, addr) in ble.owned_connections
+
+        # Lookup failure during disconnect must keep ownership and return False.
+        fail_objects[0] = True
+        assert await ble.disconnect(aid, addr) is False
+        assert (aid, addr) in ble.owned_connections
+        assert not disconnect_calls
+
+        # Read-only status check returns None when lookup fails.
+        assert await ble.is_connected(aid, addr) is None
+        assert (aid, addr) in ble.owned_connections
+
+        # When BlueZ recovers and reports Connected=True, ownership remains.
+        fail_objects[0] = False
+        assert await ble.is_connected(aid, addr) is True
+        assert (aid, addr) in ble.owned_connections
+
+        # When BlueZ reports Connected=False, read-only check clears ownership.
+        objects[dev_path][DEVICE]["Connected"] = Variant("b", False)
+        assert await ble.is_connected(aid, addr) is False
+        assert (aid, addr) not in ble.owned_connections
+
+        # When device is genuinely absent from a successful lookup, disconnect returns True.
+        ble.owned_connections.add((aid, addr))
+        objects.pop(dev_path)
+        assert await ble.is_connected(aid, addr) is False
+        ble.owned_connections.add((aid, addr))
+        assert await ble.disconnect(aid, addr) is True
+        assert (aid, addr) not in ble.owned_connections
+    finally:
+        await ble.close()
+        if server:
+            server.disconnect()
+        daemon.terminate()
+        await daemon.wait()

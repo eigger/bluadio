@@ -400,12 +400,14 @@ class BleProxy:
         for h, q in list(self.quarantined.items()):
             aid = q["adapter_id"]
             if aid in new_map and new_map[aid].get("available"):
+                connected_state: bool | None = None
                 with suppress(Exception):
-                    if await asyncio.wait_for(
-                        self.backend.disconnect(aid, q["address"]), timeout=5.0
-                    ):
-                        self.quarantined.pop(h, None)
-                        self._release_slot(aid, h)
+                    connected_state = await asyncio.wait_for(
+                        self.backend.is_connected(aid, q["address"]), timeout=5.0
+                    )
+                if connected_state is False:
+                    self.quarantined.pop(h, None)
+                    self._release_slot(aid, h)
         await self._reconcile_scans()
 
     async def _reconcile_scans(self) -> None:
@@ -554,7 +556,8 @@ class BleProxy:
             )
 
     async def cleanup_all(self, *, close_sockets: bool) -> None:
-        if self.grace_task:
+        current = asyncio.current_task()
+        if self.grace_task and self.grace_task is not current:
             self.grace_task.cancel()
             self.grace_task = None
         for aid in list(self.scanning):
@@ -601,12 +604,14 @@ class BleProxy:
             except asyncio.CancelledError:
                 return
             finally:
-                self.grace_task = None
+                if self.grace_task is asyncio.current_task():
+                    self.grace_task = None
 
         self.grace_task = asyncio.create_task(_expire())
 
     def _cancel_grace(self) -> None:
-        if self.grace_task:
+        current = asyncio.current_task()
+        if self.grace_task and self.grace_task is not current:
             self.grace_task.cancel()
             self.grace_task = None
 
@@ -876,21 +881,23 @@ class BleProxy:
 
             def _connect_valid() -> bool:
                 cur = self.connections.get(handle)
+                cfg_now = self._adapter_cfg(adapter_id)
                 return bool(
                     cur
                     and cur["generation"] == gen
                     and self.generation == gen
                     and self.enabled
                     and not self.closed
+                    and not self.is_maintenance()
+                    and not self.grace_expired
+                    and cfg_now["role"] in ("ble_only", "dual")
+                    and cfg_now["connect_enabled"]
                     and (address, addr_type) in self._approved_set(adapter_id)
                 )
 
+            if not _connect_valid():
+                raise Fault("stale_handle", 409)
             conn["connect_started"] = True
-            connect_kwargs = {}
-            import inspect
-
-            if "valid" in inspect.signature(self.backend.connect).parameters:
-                connect_kwargs["valid"] = _connect_valid
             result = await self.backend.connect(
                 adapter_id,
                 address,
@@ -899,11 +906,28 @@ class BleProxy:
                 pair,
                 _on_disc,
                 _on_sc,
-                **connect_kwargs,
+                valid=_connect_valid,
             )
-            if handle not in self.connections or self.generation != gen:
-                with suppress(Exception):
-                    await self.backend.disconnect(adapter_id, address)
+            if not _connect_valid():
+                if handle not in self.connections:
+                    disconnected = False
+                    with suppress(Exception):
+                        disconnected = bool(
+                            await asyncio.shield(
+                                asyncio.wait_for(
+                                    self.backend.disconnect(adapter_id, address),
+                                    timeout=5.0,
+                                )
+                            )
+                        )
+                    if disconnected:
+                        self.quarantined.pop(handle, None)
+                        self._release_slot(adapter_id, handle)
+                    else:
+                        self.quarantined[handle] = {
+                            "adapter_id": adapter_id,
+                            "address": address,
+                        }
                 raise Fault("stale_handle", 409)
             if pair and not conn["known_paired_before"] and result.get("paired"):
                 self.store.add_ble_bond(adapter_id, address)

@@ -475,7 +475,9 @@ class BleBlueZ:
             with suppress(Fault, TimeoutError):
                 await self.call(path, ADAPTER, "StopDiscovery")
 
-    async def _find_device(self, adapter_id: str, address: str) -> tuple[str, dict]:
+    async def _lookup_device(
+        self, adapter_id: str, address: str
+    ) -> tuple[str, dict] | None:
         path = self._adapter_path(adapter_id)
         objects = await self.objects()
         target = address.upper()
@@ -486,7 +488,27 @@ class BleBlueZ:
             if d.get("Adapter") == path and str(d.get("Address", "")).upper() == target:
                 self.devices[dev_path] = dict(d)
                 return dev_path, d
-        raise Fault("gatt_failed", 409)
+        return None
+
+    async def _find_device(self, adapter_id: str, address: str) -> tuple[str, dict]:
+        found = await self._lookup_device(adapter_id, address)
+        if found is None:
+            raise Fault("gatt_failed", 409)
+        return found
+
+    async def is_connected(self, adapter_id: str, address: str) -> bool | None:
+        target = address.upper()
+        try:
+            found = await self._lookup_device(adapter_id, target)
+        except (Fault, TimeoutError):
+            return None
+        if found is None:
+            self.owned_connections.discard((adapter_id, target))
+            return False
+        connected = bool(found[1].get("Connected"))
+        if not connected:
+            self.owned_connections.discard((adapter_id, target))
+        return connected
 
     async def is_dual_mode(self, adapter_id: str, address: str) -> bool:
         try:
@@ -514,6 +536,8 @@ class BleBlueZ:
         valid: Callable[[], bool] | None = None,
     ) -> dict:
         target = address.upper()
+        if valid is not None and not valid():
+            raise Fault("stale_handle", 409)
         dev_path, d = await self._find_device(adapter_id, target)
         # Verify the actual BlueZ AddressType matches the approved entry.
         actual_type = d.get("AddressType")
@@ -524,8 +548,12 @@ class BleBlueZ:
         if d.get("Connected"):
             # Never hijack or later drop an existing external BLE connection.
             raise Fault("busy", 409)
+        if valid is not None and not valid():
+            raise Fault("stale_handle", 409)
         if pair and not d.get("Paired"):
             await self.pair(adapter_id, target, valid or (lambda: True))
+        if valid is not None and not valid():
+            raise Fault("stale_handle", 409)
         self.disconnect_cbs[(adapter_id, target)] = on_disconnect
         self.services_changed_cbs[(adapter_id, target)] = on_services_changed
         self.owned_connections.add((adapter_id, target))
@@ -582,15 +610,25 @@ class BleBlueZ:
             # Never disconnect an external app's BLE connection.
             return True
         try:
-            dev_path, d = await self._find_device(adapter_id, target)
-        except Fault:
+            found = await self._lookup_device(adapter_id, target)
+        except (Fault, TimeoutError):
+            # Device state is unknown; keep ownership so the slot remains quarantined.
+            return False
+        if found is None:
             self.owned_connections.discard((adapter_id, target))
             return True
+        dev_path, d = found
         if _is_dual_mode(d):
             # Refuse whole-device Disconnect on dual-mode devices.
-            return not bool(d.get("Connected"))
+            if not bool(d.get("Connected")):
+                self.owned_connections.discard((adapter_id, target))
+                return True
+            return False
         if d.get("Connected"):
-            await self.call(dev_path, DEVICE, "Disconnect", limit=5.0)
+            try:
+                await self.call(dev_path, DEVICE, "Disconnect", limit=5.0)
+            except (Fault, TimeoutError):
+                return False
         self.owned_connections.discard((adapter_id, target))
         return True
 

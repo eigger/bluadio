@@ -439,4 +439,9 @@ M1–M5 검증 기록
   - R06: 연결 해제 결과가 `False`이거나 타임아웃/예외로 불명확하면 `quarantined`로 슬롯을 격리해 재사용을 막고, `refresh_adapters`에서 해제 확인 또는 어댑터 제거 시에만 반환하도록 했다(`test_r06_uncertain_disconnect_quarantines_slot`).
   - R07: `services_changed=True` 상태에서 `read`/`write`/`notify`를 `409 gatt_failed`로 차단하고 서비스 재조회/`clear_cache` 이후에만 허용했다(`test_r07_services_changed_blocks_stale_gatt_ops`).
   - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **431 passed, 0 failed**.
-- [ ] **독립 재리뷰 대기**: R01–R08 수정분에 대한 별도 세션 재검토가 남아 있다.
+- [x] **2차 독립 리뷰 결함 수정(PR #40, R09–R11)**:
+  - R09: `cleanup_all()`/`_cancel_grace()`가 현재 실행 중인 `grace_task` 자신을 취소하지 않도록 수정하고 `_expire()`의 `finally`에서도 현재 태스크 일치 여부를 확인하도록 해 비동기 `stop_scan`과 GATT 연결 정리가 완료되게 했다(`test_r09_grace_expiry_completes_async_stop_scan_and_disconnect`).
+  - R10: `BleProxy._connect_valid()`가 승인·역할·`connect_enabled`·유지보수·유예 만료·세대 변경을 모두 검사하고 `BleBackend.connect(..., valid=...)` 호출 전후로 재확인한다. `BleBlueZ.connect()`에서도 `Device1.Connect` 직전(일반 연결 및 페어링 직후)에 `valid()`를 재검사해 무효 상태에서 `Connect` 호출 0회를 보장한다(`test_r10_connect_rechecks_valid_before_device_connect`, `test_r10_bluez_connect_skips_dbus_connect_when_valid_becomes_false`).
+  - R11: `BleBlueZ._lookup_device()`와 읽기 전용 `is_connected()`를 추가해 `disconnect()` 중 조회 `Fault`/`TimeoutError` 발생 시 소유권과 격리를 유지하고 `False`를 반환하도록 수정했다. `BleProxy.refresh_adapters()`는 불명확한 `Disconnect`를 반복하지 않고 읽기 전용 `is_connected()`로 해제 확정(`False`) 또는 어댑터 제거 시에만 슬롯을 반환한다(`test_r11_quarantine_uses_readonly_status_without_repeating_disconnect`, `test_r11_bluez_disconnect_lookup_fault_keeps_ownership_and_readonly_check`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **436 passed in 25.46s**.
+- [ ] **3차 독립 리뷰 대기**: R09–R12 수정분에 대한 별도 세션 재검토가 남아 있다.
