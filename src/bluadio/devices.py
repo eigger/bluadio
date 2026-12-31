@@ -29,7 +29,14 @@ from .hid import (
 )
 from .hid_evdev import KEY_CONTROL_NAMES
 from .ledger import Fault, integer, key, require, signature, uuid
-from .runtime import AudioCaptureBackend, Database, DeviceBackend, HidBackend
+from .profile_switch import A2DP_PROFILE, HFP_PROFILE, ProfileTransitionManager
+from .runtime import (
+    AudioCaptureBackend,
+    Database,
+    DeviceBackend,
+    HidBackend,
+    ProfileBackend,
+)
 
 SUPPORTED_FEATURES = ("audio_output", "battery", "avrcp", "hid_input", "audio_input")
 PAIRING_MODES = ("just_works", "display_pin")
@@ -150,6 +157,7 @@ class _DeviceRecord:
     input_allowlist: list[str]
     media_input_source: str = "avrcp"
     gesture_controls: list[str] = field(default_factory=list)
+    same_headset_switching: bool = False
     paired: bool | None = True
     connected: bool = False
     connection_epoch: str | None = None
@@ -200,6 +208,8 @@ class DeviceManager:
         adapter_address: Callable[[str], str | None] | None = None,
         audio_input_backend: AudioCaptureBackend | None = None,
         is_speaker_playing: Callable[[str], bool] | None = None,
+        profile_backend: ProfileBackend | None = None,
+        allow_same_headset_switching: bool = False,
         epoch: str | None = None,
     ) -> None:
         self.bridge_id = bridge_id
@@ -208,6 +218,8 @@ class DeviceManager:
         self.backend = backend
         self.hid_backend = hid
         self.audio_input_backend = audio_input_backend
+        self.profile_backend = profile_backend
+        self.allow_same_headset_switching = allow_same_headset_switching
         self.is_speaker_playing = is_speaker_playing or (lambda _sid: False)
         self.adapter_address = adapter_address
         self.clock = clock
@@ -228,9 +240,15 @@ class DeviceManager:
         self.battery = BatteryMonitor()
         self.avrcp = AvrcpManager()
         self.hid = HidManager(clock, self._emit_hid_input, self._emit_hid_learned)
+        self.profiles = ProfileTransitionManager()
         self.audio_input = AudioInputManager(
-            clock, self._emit, backend=audio_input_backend
+            clock,
+            self._emit,
+            backend=audio_input_backend,
+            on_stream_started=self._on_audio_input_started,
+            on_session_finalized=self._on_audio_input_finalized,
         )
+        self._restore_tasks: dict[str, asyncio.Task] = {}
         self._avrcp_registered: set[str] = set()
         self._avrcp_dirty: set[str] = set()
         self._avrcp_lock = asyncio.Lock()
@@ -283,10 +301,12 @@ class DeviceManager:
                 input_allowlist=list(body.get("input_allowlist", [])),
                 media_input_source=body.get("media_input_source", "avrcp"),
                 gesture_controls=list(body.get("gesture_controls", [])),
+                same_headset_switching=bool(body.get("same_headset_switching", False)),
                 capabilities=list(body.get("capabilities", [])),
                 uuids=list(body.get("uuids", [])),
                 paired=body.get("paired", True),
             )
+            self.profiles.load(did, body)
             self._records[did] = rec
             self._by_key[dkey] = did
 
@@ -299,9 +319,11 @@ class DeviceManager:
             "input_allowlist": rec.input_allowlist,
             "media_input_source": rec.media_input_source,
             "gesture_controls": rec.gesture_controls,
+            "same_headset_switching": rec.same_headset_switching,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
             "paired": rec.paired,
+            **self.profiles.serialize(rec.device_id),
         }
         self.db.execute(
             "INSERT INTO devices VALUES(?,?,?,?,?,?,?,?) "
@@ -334,6 +356,11 @@ class DeviceManager:
         return (
             self.is_adapter_busy(adapter_id)
             or adapter_id in self.audio_input.active_adapter_ids()
+            or any(
+                rec.adapter_id == adapter_id
+                and self.profiles.is_transitioning(rec.device_id)
+                for rec in self._records.values()
+            )
         )
 
     def busy_adapters(self) -> set[str]:
@@ -343,11 +370,14 @@ class DeviceManager:
         """
         busy = set(self._quarantined_adapters)
         busy.update(self.audio_input.active_adapter_ids())
+        for rec in self._records.values():
+            if self.profiles.is_transitioning(rec.device_id):
+                busy.add(rec.adapter_id)
         for aid, _addr, _dkey in self._reg_targets.values():
             busy.add(aid)
         for did in (*self._op_tasks.keys(), *self._reconnect_tasks.keys()):
-            if rec := self._records.get(did):
-                busy.add(rec.adapter_id)
+            if op_rec := self._records.get(did):
+                busy.add(op_rec.adapter_id)
         return busy
 
     def is_link_held(self, adapter_id: str, address: str) -> bool:
@@ -368,6 +398,7 @@ class DeviceManager:
             or rec.uncertain_disconnect
             or (rec.connected and "hid_input" in rec.enabled_features)
             or rec.device_id in self.audio_input.active_device_ids()
+            or self.profiles.is_transitioning(rec.device_id)
             or rec.device_id in self._op_tasks
             or rec.device_id in self._reconnect_tasks
         )
@@ -510,6 +541,7 @@ class DeviceManager:
         avrcp_vol = self.avrcp.get_volume(rec.device_id)
         hid_state = self._hid_status(rec)
         ai_state = self.audio_input.device_status(rec.device_id)
+        ts = self.profiles.get(rec.device_id)
         profiles = {
             "audio_output": (
                 "connected"
@@ -580,6 +612,9 @@ class DeviceManager:
             "hid": hid_state,
             "audio_input": ai_state,
             "battery": battery,
+            "profile_transition": ts.state,
+            "output_ready": ts.output_ready,
+            "same_headset_switching": rec.same_headset_switching,
         }
 
     def list_devices(self) -> dict:
@@ -612,6 +647,8 @@ class DeviceManager:
         require(media_input_source in MEDIA_INPUT_SOURCES)
         pairing_mode = body.get("pairing_mode", "just_works")
         require(pairing_mode in PAIRING_MODES)
+        same_headset_switching = body.get("same_headset_switching", False)
+        require(type(same_headset_switching) is bool)
         req_sid = body.get("speaker_id")
         if req_sid is not None:
             req_sid = uuid(req_sid)
@@ -620,6 +657,15 @@ class DeviceManager:
         existing = self.request(rid, fp)
         if existing is not None:
             return {"job_id": existing["job_id"], "request_id": rid}
+
+        if same_headset_switching and not self.allow_same_headset_switching:
+            raise Fault(
+                "same_headset_unsupported",
+                409,
+                recovery=(
+                    "Same-headset A2DP-to-HFP switching is disabled until verified on hardware."
+                ),
+            )
 
         require(not self.is_maintenance(), "busy", 409)
         require(
@@ -709,6 +755,7 @@ class DeviceManager:
                 gesture_controls=gesture_controls,
                 media_input_source=media_input_source,
                 pairing_mode=pairing_mode,
+                same_headset_switching=same_headset_switching,
             )
         )
         self._reg_tasks[jid] = task
@@ -731,6 +778,7 @@ class DeviceManager:
         gesture_controls: list[str] | None = None,
         media_input_source: str = "avrcp",
         pairing_mode: str = "just_works",
+        same_headset_switching: bool = False,
     ) -> None:
         made = False
         saved = False
@@ -806,6 +854,7 @@ class DeviceManager:
                     input_allowlist=input_allowlist,
                     gesture_controls=list(gesture_controls or []),
                     media_input_source=media_input_source,
+                    same_headset_switching=same_headset_switching,
                     paired=True,
                     connected=connected,
                     connection_epoch=conn_epoch,
@@ -948,7 +997,7 @@ class DeviceManager:
                 rec.speaker_id and self.find_route_by_sid(rec.speaker_id) is not None
             )
             bond_users = self.external_bond_users(rec.adapter_id, rec.address)
-            link_users = self.external_link_users(rec.adapter_id, rec.address)
+            link_users = self._active_link_users(rec)
             affected: set[str] = set()
             if route_active:
                 affected.add("audio_output")
@@ -1003,11 +1052,17 @@ class DeviceManager:
             self.battery.forget(did)
             self.avrcp.forget(did)
             self.hid.forget(did)
+            rtask = self._restore_tasks.pop(did, None)
+            if rtask and not rtask.done():
+                rtask.cancel()
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait([rtask], timeout=5)
             active_ai_sid = self.audio_input.device_status(did).get("session_id")
             if isinstance(active_ai_sid, str):
                 await self.audio_input.stop_session(active_ai_sid, reason="removed")
             else:
                 self.audio_input.on_device_removed(did)
+            self.profiles.forget(did)
             self._sync_hid_backend()
             self._schedule_avrcp_sync(adapter_id)
             if was_connected:
@@ -1060,9 +1115,23 @@ class DeviceManager:
             and self.external_link_users(adapter_id, address) == set()
         )
 
+    def _active_link_users(self, rec: _DeviceRecord) -> set[str] | None:
+        link_users = self.external_link_users(rec.adapter_id, rec.address)
+        extra: set[str] = set()
+        if rec.device_id in self.audio_input.active_device_ids():
+            extra.add("audio_input")
+        if self.profiles.is_transitioning(rec.device_id):
+            extra.add("profile_transition")
+        if link_users is None:
+            return (extra | {"unknown"}) if extra else None
+        return set(link_users) | extra
+
     def _can_disconnect_link(self, adapter_id: str, address: str) -> bool:
         rec = self._find_by_addr(adapter_id, address)
-        if rec is not None and rec.device_id in self.audio_input.active_device_ids():
+        if rec is not None and (
+            rec.device_id in self.audio_input.active_device_ids()
+            or self.profiles.is_transitioning(rec.device_id)
+        ):
             return False
         return self.external_link_users(adapter_id, address) == set()
 
@@ -1266,13 +1335,7 @@ class DeviceManager:
             self._op_tasks[rec.device_id] = task
         fut: asyncio.Future | None = None
         try:
-            link_users = self.external_link_users(rec.adapter_id, rec.address)
-            if rec.device_id in self.audio_input.active_device_ids():
-                link_users = (
-                    set(link_users) | {"audio_input"}
-                    if link_users is not None
-                    else {"audio_input"}
-                )
+            link_users = self._active_link_users(rec)
             if link_users is None or bool(link_users):
                 names = ", ".join(sorted(link_users)) if link_users else "unknown"
                 try:
@@ -1331,7 +1394,7 @@ class DeviceManager:
                 ),
             )
             if not ok:
-                latest_users = self.external_link_users(rec.adapter_id, rec.address)
+                latest_users = self._active_link_users(rec)
                 if latest_users is None or bool(latest_users):
                     names = (
                         ", ".join(sorted(latest_users)) if latest_users else "unknown"
@@ -1449,6 +1512,14 @@ class DeviceManager:
             media_input_source = (
                 existing_rec.media_input_source if existing_rec else "avrcp"
             )
+        if "same_headset_switching" in body:
+            same_headset_switching = body["same_headset_switching"]
+            require(type(same_headset_switching) is bool)
+        else:
+            existing_rec = self._records.get(did)
+            same_headset_switching = (
+                existing_rec.same_headset_switching if existing_rec else False
+            )
         fp = signature({"config": did, "body": body})
         existing = self.request(rid, fp)
         if existing is not None:
@@ -1456,6 +1527,14 @@ class DeviceManager:
                 return self.get_device(did)
             raise Fault(
                 existing.get("error_code") or existing.get("status") or "failed", 409
+            )
+        if same_headset_switching and not self.allow_same_headset_switching:
+            raise Fault(
+                "same_headset_unsupported",
+                409,
+                recovery=(
+                    "Same-headset A2DP-to-HFP switching is disabled until verified on hardware."
+                ),
             )
         rec = self._records.get(did)
         if rec is None:
@@ -1467,6 +1546,7 @@ class DeviceManager:
                 and input_allowlist == rec.input_allowlist
                 and gesture_controls == rec.gesture_controls
                 and media_input_source == rec.media_input_source
+                and same_headset_switching == rec.same_headset_switching
             ):
                 try:
                     with self.db:
@@ -1488,9 +1568,11 @@ class DeviceManager:
             "input_allowlist": input_allowlist,
             "gesture_controls": gesture_controls,
             "media_input_source": media_input_source,
+            "same_headset_switching": same_headset_switching,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
             "paired": rec.paired,
+            **self.profiles.serialize(rec.device_id),
         }
         try:
             with self.db:
@@ -1520,6 +1602,7 @@ class DeviceManager:
         rec.input_allowlist = input_allowlist
         rec.gesture_controls = gesture_controls
         rec.media_input_source = media_input_source
+        rec.same_headset_switching = same_headset_switching
         self.hid.on_config_changed(
             rec.device_id,
             enabled=("hid_input" in enabled_features),
@@ -2100,7 +2183,265 @@ class DeviceManager:
             return {"device_id": did, "learn_id": None, "status": "idle"}
         return cancelled
 
-    # HFP/HSP audio input capture sessions (S-D7, S-D8 — separate output only)
+    # HFP/HSP audio input capture sessions (S-D7, S-D8, S-D9)
+
+    def _persist_transition(self, rec: _DeviceRecord) -> None:
+        if self._records.get(rec.device_id) is not rec:
+            return
+        with suppress(sqlite3.Error, OSError):
+            with self.db:
+                self._save_record(rec)
+
+    def _on_audio_input_started(self, device_id: str, session_id: str) -> None:
+        rec = self._records.get(device_id)
+        if rec is None:
+            return
+        st = self.profiles.get(device_id)
+        if st.state == "preparing":
+            self.profiles.mark_capturing(device_id, session_id)
+            self._persist_transition(rec)
+            self._emit(device_id, "device.capabilities_changed", self._public(rec))
+
+    def _spawn_restore(self, device_id: str) -> asyncio.Task:
+        existing = self._restore_tasks.get(device_id)
+        if existing is not None and not existing.done():
+            return existing
+        task = asyncio.create_task(self._restore_after_transition(device_id))
+        self._restore_tasks[device_id] = task
+
+        def _cleanup_restore(t: asyncio.Task) -> None:
+            if self._restore_tasks.get(device_id) is t:
+                self._restore_tasks.pop(device_id, None)
+
+        task.add_done_callback(_cleanup_restore)
+        return task
+
+    def _on_audio_input_finalized(
+        self, device_id: str, session_id: str, _reason: str
+    ) -> None:
+        rec = self._records.get(device_id)
+        if rec is None:
+            return
+        st = self.profiles.get(device_id)
+        if st.state in ("preparing", "capturing") and st.session_id == session_id:
+            if st.changed_profile:
+                self._spawn_restore(device_id)
+            else:
+                self.profiles.reset_idle(device_id, output_ready=False)
+                self._persist_transition(rec)
+                self._emit(device_id, "device.capabilities_changed", self._public(rec))
+
+    async def _restore_after_transition(self, device_id: str) -> bool:
+        rec = self._records.get(device_id)
+        if rec is None:
+            self.profiles.forget(device_id)
+            return False
+        if device_id in self._op_tasks:
+            return False
+        st = self.profiles.get(device_id)
+        if not st.changed_profile:
+            self.profiles.reset_idle(device_id, output_ready=st.output_ready)
+            self._persist_transition(rec)
+            self._emit(device_id, "device.capabilities_changed", self._public(rec))
+            return True
+        target = st.original_profile or A2DP_PROFILE
+        self.profiles.mark_restoring(device_id)
+        self._persist_transition(rec)
+        self._emit(device_id, "device.capabilities_changed", self._public(rec))
+        if self.profile_backend is None or not rec.connected:
+            if self._records.get(device_id) is not rec:
+                return False
+            self.profiles.mark_restore_failed(device_id)
+            self._persist_transition(rec)
+            self._emit(device_id, "device.capabilities_changed", self._public(rec))
+            return False
+        try:
+            # Skip redundant switch if pre-exec failure left output already ready.
+            cur = await self.profile_backend.current_profile(
+                rec.adapter_id, rec.address
+            )
+            if self._records.get(device_id) is not rec:
+                return False
+            if bool(cur.get("output_ready")):
+                self.profiles.mark_restored(device_id, output_ready=True)
+                self._persist_transition(rec)
+                self._emit(device_id, "device.capabilities_changed", self._public(rec))
+                return True
+            res = await self.profile_backend.switch_profile(
+                rec.adapter_id,
+                rec.address,
+                target,
+                valid=lambda: (
+                    self._records.get(device_id) is rec
+                    and rec.connected
+                    and not self.is_maintenance()
+                ),
+            )
+            if self._records.get(device_id) is not rec:
+                return False
+            if bool(res.get("output_ready")):
+                self.profiles.mark_restored(device_id, output_ready=True)
+                self._persist_transition(rec)
+                self._emit(device_id, "device.capabilities_changed", self._public(rec))
+                return True
+        except (Fault, TimeoutError, Exception):
+            pass
+        if self._records.get(device_id) is not rec:
+            return False
+        self.profiles.mark_restore_failed(device_id)
+        self._persist_transition(rec)
+        self._emit(device_id, "device.capabilities_changed", self._public(rec))
+        return False
+
+    async def restore_output(self, device_id: str, body: dict) -> dict:
+        rid = uuid(body["request_id"])
+        did = uuid(device_id)
+        fp = signature({"restore_output": did, "body": body})
+        existing = self.request(rid, fp)
+        if existing is not None:
+            return await self._resolve_existing(
+                rid, existing, lambda _res: self.get_device(did)
+            )
+        require(self.has_session(), "unauthorized", 401)
+        require(not self.is_maintenance(), "busy", 409)
+        if self.profile_backend is None:
+            raise Fault("unsupported_feature", 409)
+        rec = self._records.get(did)
+        if rec is None:
+            raise Fault("not_found", 404)
+        require(rec.connected, "disconnected", 409)
+        require(
+            did not in self.audio_input.active_device_ids()
+            and did not in self._op_tasks
+            and did not in self._restore_tasks,
+            "busy",
+            409,
+        )
+        st = self.profiles.get(did)
+        require(st.state == "restore_failed", "invalid_state", 409)
+
+        task = asyncio.current_task()
+        if task is not None:
+            self._op_tasks[did] = task
+        fut: asyncio.Future | None = None
+        try:
+            try:
+                with self.db:
+                    self._record_request(rid, fp, "restore_output", device_id=did)
+            except (sqlite3.Error, OSError) as exc:
+                raise _storage_fault(exc) from exc
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(
+                lambda f: f.exception() if not f.cancelled() else None
+            )
+            self._inflight[rid] = fut
+            target = st.original_profile or A2DP_PROFILE
+            self.profiles.mark_restoring(did)
+            self._persist_transition(rec)
+            self._emit(did, "device.capabilities_changed", self._public(rec))
+            res = await self.profile_backend.switch_profile(
+                rec.adapter_id,
+                rec.address,
+                target,
+                valid=lambda: (
+                    self.has_session()
+                    and not self.is_maintenance()
+                    and self._records.get(did) is rec
+                    and rec.connected
+                ),
+            )
+            if self._records.get(did) is not rec:
+                raise Fault("not_found", 404)
+            if not bool(res.get("output_ready")):
+                raise Fault("output_restore_failed", 409)
+            self.profiles.mark_restored(did, output_ready=True)
+            with self.db:
+                self._save_record(rec)
+                self._finish_request(rid, "succeeded", device_id=did)
+            self._emit(did, "device.capabilities_changed", self._public(rec))
+            public = self._public(rec)
+            if not fut.done():
+                fut.set_result(public)
+            return public
+        except TimeoutError:
+            err = Fault(
+                "outcome_unknown",
+                409,
+                recovery=self.profiles.get(did).recovery
+                or "Profile switch timed out. Inspect device state and retry restore-output if needed.",
+            )
+            if self._records.get(did) is rec:
+                self.profiles.mark_restore_failed(did, error_code="outcome_unknown")
+                self._persist_transition(rec)
+                self._emit(did, "device.capabilities_changed", self._public(rec))
+            if fut is not None:
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "unknown", "outcome_unknown")
+                if not fut.done():
+                    fut.set_exception(err)
+            raise err from None
+        except asyncio.CancelledError:
+            if self._records.get(did) is rec:
+                self.profiles.mark_restore_failed(did, error_code="cancelled")
+                self._persist_transition(rec)
+            if fut is not None:
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, "cancelled", "cancelled")
+                if not fut.done():
+                    fut.set_exception(Fault("cancelled", 409))
+            raise
+        except (Fault, Exception) as exc:
+            code = exc.code if isinstance(exc, Fault) else "output_restore_failed"
+            if code == "storage_error":
+                err = exc if isinstance(exc, Fault) else _storage_fault(exc)
+                if fut is not None and not fut.done():
+                    fut.set_exception(err)
+                raise err from exc
+            if self._records.get(did) is rec:
+                self.profiles.mark_restore_failed(
+                    did,
+                    error_code=(
+                        code
+                        if code
+                        in ("outcome_unknown", "cancelled", "disconnected", "busy")
+                        else "output_restore_failed"
+                    ),
+                )
+                self._persist_transition(rec)
+                self._emit(did, "device.capabilities_changed", self._public(rec))
+            if code == "outcome_unknown":
+                err = Fault(
+                    "outcome_unknown",
+                    409,
+                    recovery=self.profiles.get(did).recovery
+                    or "Profile switch timed out. Inspect device state and retry restore-output if needed.",
+                )
+                req_status = "unknown"
+            elif code in ("cancelled", "disconnected", "busy", "not_found"):
+                err = exc if isinstance(exc, Fault) else Fault(code, 409)
+                req_status = "failed"
+            else:
+                err = Fault(
+                    "output_restore_failed",
+                    409,
+                    recovery=self.profiles.get(did).recovery,
+                )
+                req_status = "failed"
+            if fut is not None:
+                with suppress(sqlite3.Error, OSError):
+                    with self.db:
+                        self._finish_request(rid, req_status, err.code)
+                if not fut.done():
+                    fut.set_exception(err)
+            raise err from exc
+        finally:
+            if fut is not None and not fut.done():
+                fut.cancel()
+            self._inflight.pop(rid, None)
+            if self._op_tasks.get(did) is task:
+                self._op_tasks.pop(did, None)
 
     def _is_audio_input_valid(self, device_id: str, connection_epoch: str) -> bool:
         rec = self._records.get(device_id)
@@ -2119,6 +2460,9 @@ class DeviceManager:
         max_raw = body.get("max_duration_s", DEFAULT_MAX_DURATION_S)
         require(isinstance(max_raw, (int, float)) and not isinstance(max_raw, bool))
         max_duration_s = float(max_raw)
+        same_headset = body.get("same_headset", False)
+        pause_confirmed = body.get("pause_confirmed", False)
+        require(type(same_headset) is bool and type(pause_confirmed) is bool)
         fp = signature({"audio_input_session": did, "body": body})
         existing = self.request(rid, fp)
         if existing is not None:
@@ -2148,22 +2492,89 @@ class DeviceManager:
                 409,
                 recovery="Enable audio_input on this device before starting microphone capture.",
             )
-        if (
-            rec.speaker_id is not None and self.is_speaker_playing(rec.speaker_id)
-        ) or self.is_adapter_busy(rec.adapter_id):
-            raise Fault(
-                "same_headset_unsupported",
-                409,
-                recovery=(
-                    "Stop playback on this headset/adapter before starting microphone capture. "
-                    "Same-headset A2DP-to-HFP switching is not enabled in this build."
-                ),
-            )
+        ts = self.profiles.get(did)
+        if ts.state == "restore_failed":
+            raise Fault("restore_failed", 409, recovery=ts.recovery)
+        if self.profiles.is_transitioning(did):
+            raise Fault("busy", 409)
+
         assert rec.connection_epoch is not None
         require(rid not in self._pending_ai_requests, "request_conflict", 409)
         self._pending_ai_requests.add(rid)
         epoch = rec.connection_epoch
+        prepared = False
         try:
+            if same_headset:
+                if (
+                    not self.allow_same_headset_switching
+                    or not rec.same_headset_switching
+                ):
+                    raise Fault(
+                        "same_headset_unsupported",
+                        409,
+                        recovery=(
+                            "Same-headset A2DP-to-HFP switching is disabled until verified on hardware."
+                        ),
+                    )
+                if self.profile_backend is None:
+                    raise Fault("source_unavailable", 409)
+                if not pause_confirmed:
+                    raise Fault(
+                        "pause_not_confirmed",
+                        409,
+                        recovery="Confirm playback pause before switching the headset to HFP.",
+                    )
+                if (
+                    rec.speaker_id is not None
+                    and self.is_speaker_playing(rec.speaker_id)
+                ) or self.is_adapter_busy(rec.adapter_id):
+                    raise Fault("busy", 409)
+                # Claim preparing synchronously before any async profile switch.
+                self.profiles.begin_prepare(did)
+                prepared = True
+                self._persist_transition(rec)
+                self._emit(did, "device.capabilities_changed", self._public(rec))
+                cur = await self.profile_backend.current_profile(
+                    rec.adapter_id, rec.address
+                )
+                if not self._is_audio_input_valid(did, epoch):
+                    raise Fault("disconnected", 409)
+                if not cur.get("input_ready"):
+                    orig = (
+                        cur.get("profile")
+                        if isinstance(cur.get("profile"), str)
+                        else A2DP_PROFILE
+                    )
+                    self.profiles.mark_profile_switched(
+                        did, changed=True, original_profile=orig
+                    )
+                    self._persist_transition(rec)
+                    await self.profile_backend.switch_profile(
+                        rec.adapter_id,
+                        rec.address,
+                        HFP_PROFILE,
+                        valid=lambda: self._is_audio_input_valid(did, epoch),
+                    )
+                else:
+                    self.profiles.mark_profile_switched(
+                        did, changed=False, original_profile=cur.get("profile")
+                    )
+                    self._persist_transition(rec)
+                if not self._is_audio_input_valid(did, epoch):
+                    raise Fault("disconnected", 409)
+            else:
+                if (
+                    rec.speaker_id is not None
+                    and self.is_speaker_playing(rec.speaker_id)
+                ) or self.is_adapter_busy(rec.adapter_id):
+                    raise Fault(
+                        "same_headset_unsupported",
+                        409,
+                        recovery=(
+                            "Stop playback on this headset/adapter before starting microphone capture. "
+                            "Same-headset A2DP-to-HFP switching is not enabled in this build."
+                        ),
+                    )
             res = await self.audio_input.create_session(
                 device_id=rec.device_id,
                 adapter_id=rec.adapter_id,
@@ -2172,10 +2583,10 @@ class DeviceManager:
                 max_duration_s=max_duration_s,
                 is_valid=lambda: self._is_audio_input_valid(rec.device_id, epoch),
             )
-            # Re-check same-headset / adapter occupancy after awaiting source check.
-            if (
-                rec.speaker_id is not None and self.is_speaker_playing(rec.speaker_id)
-            ) or self.is_adapter_busy(rec.adapter_id):
+            if not same_headset and (
+                (rec.speaker_id is not None and self.is_speaker_playing(rec.speaker_id))
+                or self.is_adapter_busy(rec.adapter_id)
+            ):
                 self.audio_input.abort_waiting(res["session_id"])
                 raise Fault(
                     "same_headset_unsupported",
@@ -2185,6 +2596,9 @@ class DeviceManager:
                         "Same-headset A2DP-to-HFP switching is not enabled in this build."
                     ),
                 )
+            if prepared:
+                self.profiles.bind_session(did, res["session_id"])
+                self._persist_transition(rec)
             try:
                 with self.db:
                     self._record_request(
@@ -2206,7 +2620,15 @@ class DeviceManager:
             except (sqlite3.Error, OSError) as exc:
                 self.audio_input.abort_waiting(res["session_id"])
                 raise _storage_fault(exc) from exc
+            prepared = False
             return res
+        except BaseException as exc:
+            if prepared:
+                restore_task = self._spawn_restore(did)
+                if not isinstance(exc, asyncio.CancelledError):
+                    with suppress(TimeoutError, Exception):
+                        await asyncio.wait([restore_task], timeout=6)
+            raise
         finally:
             self._pending_ai_requests.discard(rid)
 
@@ -2439,6 +2861,61 @@ class DeviceManager:
                 self._emit(
                     rec.device_id, "device.capabilities_changed", self._public(rec)
                 )
+            cur_ts = self.profiles.get(rec.device_id)
+            if self.profile_backend is not None and (
+                cur_ts.needs_reconcile
+                or (
+                    cur_ts.state == "idle"
+                    and not self.profiles.is_transitioning(rec.device_id)
+                    and rec.device_id not in self._op_tasks
+                    and rec.device_id not in self._restore_tasks
+                    and rec.device_id not in self.audio_input.active_device_ids()
+                    and rec.connected
+                    and "audio_output" in rec.capabilities
+                )
+            ):
+                was_needs_rec = cur_ts.needs_reconcile
+                before_ts = cur_ts.state
+                before_or = cur_ts.output_ready
+                try:
+                    prof = await self.profile_backend.current_profile(
+                        rec.adapter_id, rec.address
+                    )
+                except Exception:
+                    prof = {"output_ready": False}
+                if (
+                    self._records.get(rec.device_id) is not rec
+                    or self.profiles.get(rec.device_id).state != before_ts
+                    or (
+                        not was_needs_rec
+                        and self.profiles.is_transitioning(rec.device_id)
+                    )
+                    or rec.device_id in self._op_tasks
+                    or rec.device_id in self._restore_tasks
+                    or rec.device_id in self.audio_input.active_device_ids()
+                ):
+                    continue
+                if was_needs_rec:
+                    after_ts = self.profiles.reconcile_after_restart(
+                        rec.device_id,
+                        connected=rec.connected,
+                        output_ready=bool(prof.get("output_ready")),
+                    )
+                else:
+                    # In-process poll updates output_ready for idle devices only;
+                    # never clears restore_failed without explicit restore-output.
+                    after_ts = self.profiles.get(rec.device_id)
+                    if after_ts.state == "idle":
+                        after_ts.output_ready = bool(
+                            rec.connected and prof.get("output_ready")
+                        )
+                if after_ts.state != before_ts or after_ts.output_ready != before_or:
+                    self._persist_transition(rec)
+                    self._emit(
+                        rec.device_id,
+                        "device.capabilities_changed",
+                        self._public(rec),
+                    )
             await self._sync_avrcp_registration(rec.adapter_id)
 
     # WebSocket event stream
@@ -2577,6 +3054,7 @@ class DeviceManager:
             *self._reg_tasks.values(),
             *self._reconnect_tasks.values(),
             *self._op_tasks.values(),
+            *self._restore_tasks.values(),
             *self._avrcp_tasks,
         ]
         for task in tasks:

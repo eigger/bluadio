@@ -26,6 +26,7 @@ from .install import Installer
 from .ledger import Fault
 from .local import Local
 from .player import Player
+from .profile_switch import PipeWireProfileBackend
 from .quality import silent, supported
 from .release import trust
 from .runtime import Database, Runtime
@@ -199,6 +200,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                 lambda a: radio.paths.get(a),
                 radio.has_audio_gateway,
             )
+            profile_backend = PipeWireProfileBackend(lambda a: radio.paths.get(a))
 
             def origins() -> list[str]:
                 session = store.session()
@@ -249,6 +251,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                     devices=radio,
                     hid=hid_backend,
                     audio_input=audio_input_backend,
+                    profile_switch=profile_backend,
                 ),
                 stop,
                 path,

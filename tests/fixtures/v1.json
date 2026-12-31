@@ -1188,7 +1188,8 @@
       "battery",
       "avrcp",
       "hid_input",
-      "audio_input"
+      "audio_input",
+      "output_recovery"
     ],
     "http": {
       "POST /v1/scans (devices)": {
@@ -1272,7 +1273,10 @@
                 "source": "bluez_battery1",
                 "available": true,
                 "connection_epoch": "00000000-0000-4000-8000-000000000021"
-              }
+              },
+              "profile_transition": "idle",
+              "output_ready": true,
+              "same_headset_switching": false
             }
           ]
         }
@@ -1346,7 +1350,10 @@
             "source": "bluez_battery1",
             "available": true,
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
-          }
+          },
+          "profile_transition": "idle",
+          "output_ready": true,
+          "same_headset_switching": false
         }
       },
       "POST /v1/devices": {
@@ -1449,7 +1456,10 @@
             "source": "bluez_battery1",
             "available": true,
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
-          }
+          },
+          "profile_transition": "idle",
+          "output_ready": true,
+          "same_headset_switching": false
         }
       },
       "POST /v1/devices/{device_id}/disconnect": {
@@ -1523,7 +1533,10 @@
             "source": null,
             "available": false,
             "connection_epoch": null
-          }
+          },
+          "profile_transition": "idle",
+          "output_ready": false,
+          "same_headset_switching": false
         }
       },
       "PUT /v1/devices/{device_id}/config": {
@@ -1603,7 +1616,10 @@
             "source": "bluez_battery1",
             "available": true,
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
-          }
+          },
+          "profile_transition": "idle",
+          "output_ready": true,
+          "same_headset_switching": false
         }
       },
       "GET /v1/pairings/{job_id} (device)": {
@@ -1687,6 +1703,83 @@
         "response": {
           "session_id": "00000000-0000-4000-8000-000000000051",
           "status": "stopped"
+        }
+      },
+      "POST /v1/devices/{device_id}/restore-output": {
+        "body": {
+          "request_id": "00000000-0000-4000-8000-000000000060"
+        },
+        "status": 200,
+        "response": {
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "device_key": "abababababababababababababababababababababababababababababababab",
+          "adapter_id": "adapter-demo",
+          "speaker_id": "00000000-0000-4000-8000-000000000003",
+          "name": "Demo Headset",
+          "device_name": "Demo Headset",
+          "display_name": null,
+          "address_suffix": "AB:CD",
+          "paired": true,
+          "connected": true,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021",
+          "profiles": {
+            "audio_output": "connected",
+            "battery": "available",
+            "avrcp": "connected",
+            "hid_input": "unsupported",
+            "audio_input": "unsupported"
+          },
+          "capabilities": [
+            "audio_output",
+            "avrcp",
+            "battery"
+          ],
+          "enabled_features": [
+            "battery"
+          ],
+          "config_revision": 2,
+          "reconnect_policy": "auto",
+          "reconnect_state": "idle",
+          "input_allowlist": [],
+          "gesture_controls": [],
+          "media_input_source": "avrcp",
+          "input_attribution": "unknown",
+          "input_attribution_reason": "awaiting_verification",
+          "avrcp_volume": {
+            "volume": 0.5039,
+            "raw_volume": 64,
+            "muted": null,
+            "available": true,
+            "write_enabled": false,
+            "volume_axis": "mpv",
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
+          "hid": {
+            "state": "disabled",
+            "subtype": null,
+            "permission_state": "ok",
+            "recovery": null,
+            "learning": false
+          },
+          "audio_input": {
+            "state": "idle",
+            "session_id": null,
+            "sample_rate": 16000,
+            "channels": 1,
+            "format": "pcm_s16le",
+            "frame_ms": 20,
+            "frame_bytes": 640,
+            "max_duration_s": 30.0
+          },
+          "battery": {
+            "percentage": 80,
+            "source": "bluez_battery1",
+            "available": true,
+            "connection_epoch": "00000000-0000-4000-8000-000000000021"
+          },
+          "profile_transition": "idle",
+          "output_ready": true,
+          "same_headset_switching": false
         }
       },
       "GET /v1/devices/events": {
@@ -1776,7 +1869,10 @@
             "source": "bluez_battery1",
             "available": true,
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
-          }
+          },
+          "profile_transition": "idle",
+          "output_ready": true,
+          "same_headset_switching": false
         }
       },
       {
@@ -1874,7 +1970,10 @@
             "source": "bluez_battery1",
             "available": true,
             "connection_epoch": "00000000-0000-4000-8000-000000000021"
-          }
+          },
+          "profile_transition": "idle",
+          "output_ready": true,
+          "same_headset_switching": false
         }
       },
       {
@@ -2088,6 +2187,30 @@
           "error_code": "same_headset_unsupported",
           "retryable": false,
           "recovery": "Stop playback on this headset/adapter before starting microphone capture. Same-headset A2DP-to-HFP switching is not enabled in this build."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "pause_not_confirmed",
+          "retryable": false,
+          "recovery": "Confirm playback pause before switching the headset to HFP."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "restore_failed",
+          "retryable": false,
+          "recovery": "Output profile could not be restored. Reconnect the original headset and call POST /v1/devices/{id}/restore-output."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "output_restore_failed",
+          "retryable": false,
+          "recovery": "Output profile could not be restored. Reconnect the original headset and call POST /v1/devices/{id}/restore-output."
         }
       },
       {
