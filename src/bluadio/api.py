@@ -82,6 +82,7 @@ class Control:
                 runtime.clock,
                 is_route_device=self._is_route_device,
                 is_maintenance=lambda: bool(self.proxy and self.proxy.maintenance),
+                has_session=lambda: bool(self.session and self.session.token_hash),
                 epoch=self.epoch,
             )
             if self.proxy:
@@ -144,6 +145,8 @@ class Control:
         self.persist(
             Session(controller, secret, digest("Bearer " + token), allowed, True)
         )
+        if self.ble:
+            await self.ble.on_session_change(authorized=True)
         await self.close(r.app)
         return web.json_response(
             {
@@ -306,7 +309,11 @@ class Control:
                 self.background.append(asyncio.create_task(self.updates.watch()))
             if self.ble:
                 self.background.append(asyncio.create_task(self._watch_maintenance()))
-                if self.ble.enabled and not self.ble.clients:
+                if (
+                    self.ble.enabled
+                    and self.ble._session_active()
+                    and not self.ble.clients
+                ):
                     self.ble._schedule_grace()
 
     async def _watch_maintenance(self) -> None:
@@ -348,7 +355,7 @@ class Control:
         if not self.ble:
             return error(404, "not_found")
         if r.path == "/v1/ble/events":
-            return await self.ble.handle_ws(r)
+            return await self.ble.handle_ws(r, authorized=lambda: self.authorized(r))
         b: dict = {}
         try:
             if r.method in ("POST", "PUT"):
@@ -368,6 +375,11 @@ class Control:
                 if r.method == "GET":
                     return web.json_response(self.ble.list_connections())
                 return web.json_response(await self.ble.connect(b), status=201)
+            if r.path.startswith("/v1/ble/requests/"):
+                req_id = r.match_info["request_id"]
+                if r.method == "GET":
+                    return web.json_response(self.ble.get_request(req_id))
+                return web.json_response(await self.ble.cancel_request(req_id))
             handle = r.match_info["handle"]
             if r.method == "DELETE":
                 gen = int(r.query["generation"])
@@ -570,6 +582,10 @@ class Control:
         app.router.add_get("/v1/ble/events", self.ble_http, allow_head=False)
         app.router.add_get("/v1/ble/connections", self.ble_http, allow_head=False)
         app.router.add_post("/v1/ble/connections", self.ble_http)
+        app.router.add_get(
+            "/v1/ble/requests/{request_id}", self.ble_http, allow_head=False
+        )
+        app.router.add_delete("/v1/ble/requests/{request_id}", self.ble_http)
         app.router.add_delete("/v1/ble/connections/{handle}", self.ble_http)
         app.router.add_get(
             "/v1/ble/connections/{handle}/services", self.ble_http, allow_head=False

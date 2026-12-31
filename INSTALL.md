@@ -54,7 +54,8 @@ The optional `ble_proxy` capability (API v1) is disabled by default for new and 
 - Per-adapter roles: `audio_only` (default), `ble_only`, `dual` (experimental), or `disabled`.
 - Scanning uses a separate D-Bus client (`Transport=le`, `DuplicateData=true`). Only `active` scanning is advertised by BlueZ D-Bus.
 - GATT connections are disabled by default and require explicit approved addresses (`AA:BB:CC:DD:EE:FF` or `/random`), limited to 1 atomic slot per adapter. Dual-mode devices and existing OS bonds owned by other apps are protected.
-- Turning the option off, revoking the token (`bluadio revoke`), unplugging the adapter, or losing the BLE event stream past the 15-second grace period cleans up only service-owned BLE scans, subscriptions, and slots while leaving A2DP audio and OS pairings intact.
+- Turning the option off, unplugging the adapter, or losing the BLE event stream past the 15-second grace period cleans up only service-owned BLE scans, subscriptions, and slots while leaving A2DP audio and OS pairings intact.
+- Revoking the token (`bluadio revoke` or `DELETE /v1/session`) ends the controller session: it immediately cleans up service-owned BLE work and stops active audio playback leases, while preserving speaker registrations, other apps' connections, and existing OS pairings.
 - Raw BLE addresses, advertisement payloads, GATT values, and tokens are excluded from API state, diagnostics, and logs.
 
 ## Maintenance

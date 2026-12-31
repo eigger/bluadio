@@ -57,19 +57,22 @@ def _adapter_id(address: str) -> str:
     return "bt-" + hashlib.sha256(address.upper().encode()).hexdigest()[:24]
 
 
+def _is_classic_uuid(uuid: str) -> bool:
+    u = uuid.lower()
+    if len(u) != 36 or not u.endswith("-0000-1000-8000-00805f9b34fb"):
+        return False
+    try:
+        short = int(u[:8], 16)
+    except ValueError:
+        return False
+    return (0x0001 <= short <= 0x0100) or (0x1100 <= short <= 0x14FF)
+
+
 def _extract_ad(d: dict, observed_at: float) -> dict | None:
     address = d.get("Address")
     if not isinstance(address, str) or not address:
         return None
     addr_type = d.get("AddressType")
-    has_le_data = bool(
-        d.get("ServiceData")
-        or d.get("ManufacturerData")
-        or addr_type in ("public", "random")
-    )
-    # Ignore pure BR/EDR devices that carry no LE advertisement data or type.
-    if not has_le_data:
-        return None
     rssi = d.get("RSSI")
     tx_power = d.get("TxPower")
     raw_service_data = d.get("ServiceData") or {}
@@ -101,6 +104,24 @@ def _extract_ad(d: dict, observed_at: float) -> dict | None:
             name = alias
         else:
             name = None
+    has_classic_marker = bool(d.get("Class")) or any(_is_classic_uuid(u) for u in uuids)
+    has_le_payload = bool(
+        service_data
+        or mfr_data
+        or d.get("AdvertisingFlags")
+        or d.get("AdvertisingData")
+    )
+    has_le_uuid = any(not _is_classic_uuid(u) for u in uuids)
+    is_random = addr_type == "random"
+    has_le_name_or_rssi = bool(name or type(rssi) is int or type(tx_power) is int)
+    # Never classify a device as BLE solely from a public address type.
+    if not (
+        has_le_payload
+        or has_le_uuid
+        or is_random
+        or (not has_classic_marker and addr_type == "public" and has_le_name_or_rssi)
+    ):
+        return None
     return {
         "observed_at": observed_at,
         "address": address.upper(),
@@ -121,7 +142,7 @@ def _is_dual_mode(d: dict) -> bool:
     uuids = [str(u).lower() for u in (d.get("UUIDs") or [])]
     if SINK in uuids:
         return True
-    return any(u.startswith("000011") for u in uuids)
+    return any(_is_classic_uuid(u) for u in uuids)
 
 
 class BleBlueZ:
@@ -279,11 +300,14 @@ class BleBlueZ:
             raise Fault("gatt_failed", 409)
         return reply.body
 
-    async def objects(self) -> dict:
+    async def objects(self, limit: float | None = None) -> dict:
         await self.open()
         raw = (
             await self.call(
-                "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+                limit=limit if limit is not None else 10.0,
             )
         )[0]
         self.gatt_objects = {
@@ -486,7 +510,7 @@ class BleBlueZ:
             fallback_cb(uuid, data)
 
     def _on_device_update(self, path: str, delta: dict, *, is_new: bool) -> None:
-        prev = self.devices.get(path, {})
+        prev = dict(self.devices.get(path, {}))
         was_connected = prev.get("Connected")
         was_resolved = prev.get("ServicesResolved")
         d = self.devices.setdefault(path, {})
@@ -510,18 +534,43 @@ class BleBlueZ:
         observe = self.observers.get(aid)
         if not observe:
             return
-        ad_keys = {
-            "RSSI",
-            "Name",
-            "Alias",
-            "TxPower",
-            "UUIDs",
-            "ServiceData",
-            "ManufacturerData",
-            "AddressType",
-        }
-        if not is_new and not (ad_keys & delta.keys()):
-            return
+        if not is_new:
+            delta_has_le_payload = bool(
+                {
+                    "ServiceData",
+                    "ManufacturerData",
+                    "AdvertisingFlags",
+                    "AdvertisingData",
+                }
+                & delta.keys()
+            )
+            delta_uuids = [
+                str(u).lower() for u in (delta.get("UUIDs") or []) if isinstance(u, str)
+            ]
+            prev_uuids = {
+                str(u).lower() for u in (prev.get("UUIDs") or []) if isinstance(u, str)
+            }
+            delta_has_new_le_uuid = any(
+                not _is_classic_uuid(u) and u not in prev_uuids for u in delta_uuids
+            )
+            if _is_dual_mode(d):
+                if not (delta_has_le_payload or delta_has_new_le_uuid):
+                    return
+            else:
+                name_changed = (
+                    "Name" in delta
+                    and isinstance(delta.get("Name"), str)
+                    and bool(delta["Name"])
+                    and delta["Name"] != prev.get("Name")
+                )
+                if not (
+                    delta_has_le_payload
+                    or "RSSI" in delta
+                    or "TxPower" in delta
+                    or delta_has_new_le_uuid
+                    or name_changed
+                ):
+                    return
         payload = _extract_ad(d, self.clock())
         if payload is not None:
             observe(payload)
@@ -617,10 +666,10 @@ class BleBlueZ:
         return active
 
     async def _lookup_device(
-        self, adapter_id: str, address: str
+        self, adapter_id: str, address: str, *, limit: float | None = None
     ) -> tuple[str, dict] | None:
         path = self._adapter_path(adapter_id)
-        objects = await self.objects()
+        objects = await self.objects(limit=limit)
         target = address.upper()
         for dev_path, ifaces in objects.items():
             if DEVICE not in ifaces:
@@ -631,8 +680,10 @@ class BleBlueZ:
                 return dev_path, d
         return None
 
-    async def _find_device(self, adapter_id: str, address: str) -> tuple[str, dict]:
-        found = await self._lookup_device(adapter_id, address)
+    async def _find_device(
+        self, adapter_id: str, address: str, *, limit: float | None = None
+    ) -> tuple[str, dict]:
+        found = await self._lookup_device(adapter_id, address, limit=limit)
         if found is None:
             raise Fault("gatt_failed", 409)
         return found
@@ -677,9 +728,19 @@ class BleBlueZ:
         valid: Callable[[], bool] | None = None,
     ) -> dict:
         target = address.upper()
+        deadline = self.clock() + max(1.0, float(timeout_s))
+
+        def _remaining() -> float:
+            rem = deadline - self.clock()
+            if rem <= 0:
+                raise TimeoutError
+            return rem
+
         if valid is not None and not valid():
             raise Fault("stale_handle", 409)
-        dev_path, d = await self._find_device(adapter_id, target)
+        dev_path, d = await self._find_device(
+            adapter_id, target, limit=min(10.0, _remaining())
+        )
         # Verify the actual BlueZ AddressType matches the approved entry.
         actual_type = d.get("AddressType")
         if actual_type not in ("public", "random") or actual_type != address_type:
@@ -692,7 +753,9 @@ class BleBlueZ:
         if valid is not None and not valid():
             raise Fault("stale_handle", 409)
         if pair and not d.get("Paired"):
-            await self.pair(adapter_id, target, valid or (lambda: True))
+            await self.pair(
+                adapter_id, target, valid or (lambda: True), limit=_remaining()
+            )
         if valid is not None and not valid():
             raise Fault("stale_handle", 409)
         self.disconnect_cbs[(adapter_id, target)] = on_disconnect
@@ -700,14 +763,25 @@ class BleBlueZ:
         self.owned_connections.add((adapter_id, target))
         self._connecting.add((adapter_id, target))
         try:
-            await self.call(dev_path, DEVICE, "Connect", limit=max(1.0, timeout_s))
-            deadline = self.clock() + max(1.0, timeout_s)
-            while self.clock() < deadline:
-                _, d = await self._find_device(adapter_id, target)
+            await self.call(dev_path, DEVICE, "Connect", limit=_remaining())
+            while True:
+                if valid is not None and not valid():
+                    raise Fault("stale_handle", 409)
+                rem = _remaining()
+                _, d = await self._find_device(adapter_id, target, limit=min(5.0, rem))
+                if not d.get("Connected"):
+                    raise Fault("gatt_failed", 409)
                 if d.get("ServicesResolved"):
                     break
-                await asyncio.sleep(0.1)
-            tree = await self.services(adapter_id, target, refresh=True)
+                sleep_for = min(0.1, deadline - self.clock())
+                if sleep_for <= 0:
+                    raise TimeoutError
+                await asyncio.sleep(sleep_for)
+            if not d.get("Connected") or not d.get("ServicesResolved"):
+                raise TimeoutError
+            tree = await self.services(
+                adapter_id, target, refresh=True, limit=min(10.0, _remaining())
+            )
             mtu = DEFAULT_MTU
             for svc in tree:
                 for ch in svc["characteristics"]:
@@ -721,7 +795,7 @@ class BleBlueZ:
             return {
                 "mtu": mtu,
                 "paired": bool(d.get("Paired")),
-                "services_resolved": bool(d.get("ServicesResolved")),
+                "services_resolved": True,
             }
         except Fault as err:
             if err.code == "busy":
@@ -777,14 +851,19 @@ class BleBlueZ:
         return True
 
     async def services(
-        self, adapter_id: str, address: str, refresh: bool = False
+        self,
+        adapter_id: str,
+        address: str,
+        refresh: bool = False,
+        *,
+        limit: float | None = None,
     ) -> list[dict]:
         target = address.upper()
         cached = self.gatt_cache.get((adapter_id, target))
         if cached and not refresh:
             return cached["tree"]
-        dev_path, _ = await self._find_device(adapter_id, target)
-        objects = await self.objects()
+        dev_path, _ = await self._find_device(adapter_id, target, limit=limit)
+        objects = await self.objects(limit=limit)
         prefix = dev_path + "/"
         svc_map: dict[str, dict] = {}
         char_paths: dict[int, str] = {}
@@ -943,10 +1022,18 @@ class BleBlueZ:
         await self.call(path, GATT_CHAR, "StopNotify")
 
     async def pair(
-        self, adapter_id: str, address: str, valid: Callable[[], bool]
+        self,
+        adapter_id: str,
+        address: str,
+        valid: Callable[[], bool],
+        *,
+        limit: float | None = None,
     ) -> bool:
         target = address.upper()
-        dev_path, d = await self._find_device(adapter_id, target)
+        call_limit = 30.0 if limit is None else max(0.01, float(limit))
+        dev_path, d = await self._find_device(
+            adapter_id, target, limit=min(10.0, call_limit)
+        )
         if d.get("Paired"):
             return False
         async with self.lock:
@@ -957,12 +1044,13 @@ class BleBlueZ:
                     "RegisterAgent",
                     "os",
                     [BLE_AGENT, "NoInputNoOutput"],
+                    limit=min(10.0, call_limit),
                 )
                 self.agent = True
         require(valid(), "stale_handle", 409)
         self.allowed_agent[dev_path] = valid
         try:
-            await self.call(dev_path, DEVICE, "Pair", limit=30.0)
+            await self.call(dev_path, DEVICE, "Pair", limit=call_limit)
             return True
         finally:
             self.allowed_agent.pop(dev_path, None)

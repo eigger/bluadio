@@ -1165,3 +1165,153 @@ async def test_r20_bluez_restart_and_dbus_reconnect_recover_scan_and_connections
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+def test_item3_extract_ad_and_device_update_provenance():
+    from bluadio.ble_bluez import _extract_ad
+
+    # Classic-only audio device with public AddressType MUST be rejected.
+    classic_only = {
+        "Address": "AA:BB:CC:DD:EE:01",
+        "AddressType": "public",
+        "Class": 0x240414,
+        "UUIDs": [SINK, "0000110e-0000-1000-8000-00805f9b34fb"],
+        "Name": "Living Room Speaker",
+        "RSSI": -55,
+    }
+    assert _extract_ad(classic_only, 10.0) is None
+
+    # Bare public AddressType with no ad fields MUST be rejected.
+    assert (
+        _extract_ad({"Address": "AA:BB:CC:DD:EE:02", "AddressType": "public"}, 10.0)
+        is None
+    )
+
+    # LE-only name advertisement (no Classic markers) MUST be preserved.
+    le_name_only = {
+        "Address": "11:22:33:44:55:01",
+        "AddressType": "public",
+        "Name": "BLE Sensor",
+        "RSSI": -62,
+    }
+    ad_le = _extract_ad(le_name_only, 10.0)
+    assert ad_le is not None
+    assert ad_le["name"] == "BLE Sensor"
+
+    # Dual-mode device WITH genuine LE ManufacturerData MUST be preserved.
+    dual_with_le = {
+        **classic_only,
+        "ManufacturerData": {76: b"\x02\x15\x00"},
+    }
+    ad_dual = _extract_ad(dual_with_le, 10.0)
+    assert ad_dual is not None
+    assert ad_dual["manufacturer_data"] == {"76": "021500"}
+
+    # _on_device_update must NOT re-emit cached BLE ads on Alias/classic UUID/Name changes
+    # for dual-mode devices, while still emitting genuine LE payload updates.
+    ble = BleBlueZ(clock=lambda: 10.0)
+    ble.adapters_by_path["/org/bluez/hci0"] = "bt-0"
+    emitted = []
+    ble.observers["bt-0"] = emitted.append
+
+    path_dual = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01"
+    ble._on_device_update(
+        path_dual,
+        {"Adapter": "/org/bluez/hci0", **dual_with_le},
+        is_new=True,
+    )
+    assert len(emitted) == 1
+    # Classic name/alias/UUID/RSSI updates on dual-mode device emit 0 new BLE ads.
+    ble._on_device_update(path_dual, {"Name": "Renamed Speaker"}, is_new=False)
+    ble._on_device_update(path_dual, {"Alias": "Alias Speaker"}, is_new=False)
+    ble._on_device_update(
+        path_dual,
+        {"UUIDs": [SINK, "0000110c-0000-1000-8000-00805f9b34fb"]},
+        is_new=False,
+    )
+    ble._on_device_update(path_dual, {"RSSI": -50}, is_new=False)
+    assert len(emitted) == 1
+    # Genuine LE ManufacturerData update emits.
+    ble._on_device_update(
+        path_dual, {"ManufacturerData": {76: b"\x02\x15\x01"}}, is_new=False
+    )
+    assert len(emitted) == 2
+
+    # LE-only device: unchanged Name/UUIDs/Alias emit 0; RSSI emits.
+    path_le = "/org/bluez/hci0/dev_11_22_33_44_55_01"
+    ble._on_device_update(
+        path_le,
+        {
+            "Adapter": "/org/bluez/hci0",
+            **le_name_only,
+            "UUIDs": ["0000180f-0000-1000-8000-00805f9b34fb"],
+        },
+        is_new=True,
+    )
+    assert len(emitted) == 3
+    ble._on_device_update(path_le, {"Name": "BLE Sensor"}, is_new=False)
+    ble._on_device_update(path_le, {"Alias": "Something"}, is_new=False)
+    ble._on_device_update(
+        path_le, {"UUIDs": ["0000180f-0000-1000-8000-00805f9b34fb"]}, is_new=False
+    )
+    assert len(emitted) == 3
+    ble._on_device_update(path_le, {"RSSI": -60}, is_new=False)
+    assert len(emitted) == 4
+
+
+async def test_item2_bluez_connect_fails_when_services_unresolved_and_single_deadline():
+    now = [0.0]
+
+    def clock():
+        return now[0]
+
+    ble = BleBlueZ(clock=clock)
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": "11:22:33:44:55:66",
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": False,
+        "ServicesResolved": False,
+    }
+    limits = []
+
+    async def fake_find(aid, addr, *, limit=None):
+        limits.append(("find", limit))
+        return dev_path, dict(dev_props)
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        limits.append((member, limit))
+        if member == "Connect":
+            dev_props["Connected"] = True
+            now[0] += 0.6  # Consumes part of the single 1.0s budget.
+        return []
+
+    async def fake_sleep(delay):
+        now[0] += max(delay, 0.25)
+
+    ble._find_device = fake_find
+    ble.call = fake_call
+    import bluadio.ble_bluez as bb
+
+    orig_sleep = bb.asyncio.sleep
+    bb.asyncio.sleep = fake_sleep
+    try:
+        with pytest.raises(TimeoutError):
+            await ble.connect(
+                "bt-0",
+                "11:22:33:44:55:66",
+                "public",
+                1.0,
+                False,
+                lambda: None,
+                lambda: None,
+            )
+        # Every D-Bus call was bounded by the single 1.0s deadline.
+        connect_limit = next(lim for m, lim in limits if m == "Connect")
+        assert connect_limit <= 1.0
+        post_find_limits = [lim for m, lim in limits if m == "find"][1:]
+        assert post_find_limits and all(lim <= 0.41 for lim in post_find_limits)
+    finally:
+        bb.asyncio.sleep = orig_sleep
