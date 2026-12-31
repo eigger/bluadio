@@ -116,6 +116,14 @@ class HidManager:
         self._clear_runtime(st, cancel_learn_reason=reason, device_id=device_id)
         st.connection_epoch = None
 
+    def on_unavailable(self, device_id: str) -> None:
+        """Discard transient input state while retaining the Bluetooth epoch."""
+        st = self._states.get(device_id)
+        if st is not None:
+            self._clear_runtime(
+                st, cancel_learn_reason="disconnected", device_id=device_id
+            )
+
     def forget(self, device_id: str) -> None:
         st = self._states.pop(device_id, None)
         if st is not None:
@@ -412,11 +420,10 @@ class HidManager:
                     st.suppress_release_key = control
                     self._finish_learn(device_id, st, control, "press")
                 return
-            if value == 0 and st.suppress_release_key == control:
-                st.suppress_release_key = None
+            if st.suppress_release_key == control:
+                if value == 0:
+                    st.suppress_release_key = None
                 return
-            if value == 1 and st.suppress_release_key == control:
-                st.suppress_release_key = None
             if control not in input_allowlist:
                 return
             if (

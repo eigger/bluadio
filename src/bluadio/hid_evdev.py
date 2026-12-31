@@ -155,6 +155,10 @@ _GAMEPAD_BTN_CODES = frozenset(
     {304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318, 544, 545, 546, 547}
 )
 _MOUSE_BTN_CODES = frozenset({272, 273, 274, 275, 276})
+_TOUCH_BTN_CODES = frozenset(
+    {0x140, 0x141, 0x142, 0x143, 0x144, 0x145, 0x14A, 0x14D, 0x14E, 0x14F}
+)
+_MT_POSITION_CODES = frozenset({0x35, 0x36})
 _KBD_HINT_CODES = frozenset({1, 28, 30, 57, 103, 105, 106, 108})
 
 _EVENT_NAME_RE = re.compile(r"^event(\d+)$")
@@ -240,14 +244,15 @@ def _classify_subtype(device_dir: Path) -> str:
     key_bits = _read_sysfs_cap_bits(caps / "key")
     rel_bits = _read_sysfs_cap_bits(caps / "rel")
     abs_bits = _read_sysfs_cap_bits(caps / "abs")
-    if key_bits & _GAMEPAD_BTN_CODES:
-        return "gamepad"
-    if (EV_ABS in ev_bits) and (0 in abs_bits or 1 in abs_bits):
-        return "gamepad"
-    if (key_bits & _MOUSE_BTN_CODES) or (
-        EV_REL in ev_bits and (rel_bits & {0, 1, SCROLL_REL_CODE})
+    # Touch and pointer devices can expose ABS_X/Y, sometimes alongside buttons.
+    if (
+        (key_bits & (_TOUCH_BTN_CODES | _MOUSE_BTN_CODES))
+        or (abs_bits & _MT_POSITION_CODES)
+        or (EV_REL in ev_bits and rel_bits & {0, 1, SCROLL_REL_CODE})
     ):
         return "mouse"
+    if key_bits & _GAMEPAD_BTN_CODES:
+        return "gamepad"
     if (key_bits & _KBD_HINT_CODES) or len(key_bits) >= 20:
         return "keyboard"
     return "remote"
@@ -470,6 +475,8 @@ class LinuxHidEvdevBackend:
                 asyncio.get_running_loop().remove_reader(node.fd)
         with contextlib.suppress(OSError):
             os.close(node.fd)
+        # Report the gap even if the same scan immediately opens a replacement.
+        self._emit_status_changes()
 
     def _open_verified(self, verified: VerifiedHidNode) -> None:
         flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
@@ -575,6 +582,8 @@ class LinuxHidEvdevBackend:
                 if ev_type == EV_REL and code in POINTER_REL_CODES:
                     # Drop pointer coordinates immediately at the boundary.
                     continue
+                if ev_type == EV_ABS and node.verified.subtype != "gamepad":
+                    continue
                 abs_range = (
                     node.verified.abs_ranges.get(code) if ev_type == EV_ABS else None
                 )
@@ -596,6 +605,9 @@ class LinuxHidEvdevBackend:
         """Re-verify every open node and discover newly authorized event nodes."""
         if self._closed:
             return
+        # Close vanished or replaced identities before opening any new nodes, so
+        # a renumbered last node still clears its previous input state.
+        pending: list[VerifiedHidNode] = []
         seen_keys: set[str] = set()
         if self.dev_root.is_dir() and self.sysfs_root.is_dir():
             try:
@@ -634,10 +646,12 @@ class LinuxHidEvdevBackend:
                                 pass
                         continue
                     self._close_node(key)
-                self._open_verified(verified)
+                pending.append(verified)
         for key in list(self._nodes):
             if key not in seen_keys:
                 self._close_node(key)
+        for verified in pending:
+            self._open_verified(verified)
         for key in list(self._denied):
             if key not in seen_keys:
                 self._denied.pop(key, None)

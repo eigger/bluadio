@@ -5,6 +5,7 @@ import struct
 from pathlib import Path
 
 from bluadio.hid_evdev import (
+    EV_ABS,
     EV_KEY,
     EV_REL,
     EV_SYN,
@@ -88,13 +89,14 @@ def test_verify_evdev_node_accepts_bluetooth_and_rejects_others(tmp_path: Path):
     mnode = verify_evdev_node(ev_mouse, sysfs_root, approved, allow_non_char=True)
     assert mnode is not None and mnode.subtype == "mouse"
 
-    # Gamepad classified via ABS_X/ABS_Y
+    # Gamepad requires a gamepad button as well as axes
     ev_pad = dev_root / "event2"
     ev_pad.write_bytes(b"")
     _write_sysfs(
         sysfs_root,
         "event2",
         ev_cap="b",
+        key_cap="1000000000000 0 0 0 0",
         abs_cap="3",
     )
     gnode = verify_evdev_node(ev_pad, sysfs_root, approved, allow_non_char=True)
@@ -327,3 +329,150 @@ async def test_multi_node_secondary_denied_and_reader_reattach(
         assert backend._nodes[str(fifo)].reader_attached is True
     finally:
         backend.close()
+
+
+def test_absolute_pointer_events_are_dropped_before_dispatch(tmp_path: Path):
+    dev_root, sysfs_root = tmp_path / "dev", tmp_path / "sys"
+    dev_root.mkdir()
+    sysfs_root.mkdir()
+    fifo = dev_root / "event0"
+    os.mkfifo(fifo)
+    # BTN_TOUCH and ABS_X/Y, even when gamepad buttons are also advertised.
+    _write_sysfs(
+        sysfs_root,
+        "event0",
+        ev_cap="b",
+        key_cap="400 1000000000000 0 0 0 0",
+        abs_cap="3",
+    )
+    backend = LinuxHidEvdevBackend(
+        dev_root=dev_root, sysfs_root=sysfs_root, allow_non_char=True
+    )
+    events = []
+    backend.set_observer(events.append)
+    backend.sync_approved(
+        [
+            {
+                "device_id": "dev-1",
+                "adapter_id": "bt-adp1",
+                "adapter_address": ADP_ADDR,
+                "address": DEV_ADDR,
+                "enabled": True,
+            }
+        ]
+    )
+    assert backend.status("dev-1")["subtype"] != "gamepad"
+    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(fd, _pack(EV_ABS, 0, 20000) + _pack(EV_ABS, 1, 10000))
+        assert backend.read_now(str(fifo)) == 0
+        assert not [event for event in events if event["type"] == "hid_raw"]
+    finally:
+        os.close(fd)
+        backend.close()
+
+
+def test_same_scan_node_replacement_reports_loss_and_recovery(tmp_path: Path):
+    dev_root, sysfs_root = tmp_path / "dev", tmp_path / "sys"
+    dev_root.mkdir()
+    sysfs_root.mkdir()
+    node = dev_root / "event0"
+    node.write_bytes(b"")
+    _write_sysfs(sysfs_root, "event0")
+    backend = LinuxHidEvdevBackend(
+        dev_root=dev_root, sysfs_root=sysfs_root, allow_non_char=True
+    )
+    events = []
+    backend.set_observer(events.append)
+    backend.sync_approved(
+        [
+            {
+                "device_id": "dev-1",
+                "adapter_id": "bt-adp1",
+                "adapter_address": ADP_ADDR,
+                "address": DEV_ADDR,
+                "enabled": True,
+            }
+        ]
+    )
+    events.clear()
+    node.unlink()
+    node.write_bytes(b"replacement")
+    backend.rescan()
+    assert [event["state"] for event in events if event["type"] == "hid_status"] == [
+        "unavailable",
+        "connected",
+    ]
+    backend.close()
+
+
+def test_gamepad_absolute_events_are_dispatched(tmp_path: Path):
+    dev_root, sysfs_root = tmp_path / "dev", tmp_path / "sys"
+    dev_root.mkdir()
+    sysfs_root.mkdir()
+    fifo = dev_root / "event0"
+    os.mkfifo(fifo)
+    _write_sysfs(
+        sysfs_root, "event0", ev_cap="b", key_cap="1000000000000 0 0 0 0", abs_cap="3"
+    )
+    backend = LinuxHidEvdevBackend(
+        dev_root=dev_root, sysfs_root=sysfs_root, allow_non_char=True
+    )
+    events = []
+    backend.set_observer(events.append)
+    backend.sync_approved(
+        [
+            {
+                "device_id": "dev-1",
+                "adapter_id": "bt-adp1",
+                "adapter_address": ADP_ADDR,
+                "address": DEV_ADDR,
+                "enabled": True,
+            }
+        ]
+    )
+    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(fd, _pack(EV_ABS, 0, 20000))
+        assert backend.read_now(str(fifo)) == 1
+        assert [event["value"] for event in events if event["type"] == "hid_raw"] == [
+            20000
+        ]
+    finally:
+        os.close(fd)
+        backend.close()
+
+
+def test_renumbered_last_node_reports_loss_before_recovery(tmp_path: Path):
+    dev_root, sysfs_root = tmp_path / "dev", tmp_path / "sys"
+    dev_root.mkdir()
+    sysfs_root.mkdir()
+    old = dev_root / "event1"
+    old.write_bytes(b"")
+    _write_sysfs(sysfs_root, "event1")
+    backend = LinuxHidEvdevBackend(
+        dev_root=dev_root, sysfs_root=sysfs_root, allow_non_char=True
+    )
+    events = []
+    backend.set_observer(events.append)
+    backend.sync_approved(
+        [
+            {
+                "device_id": "dev-1",
+                "adapter_id": "bt-adp1",
+                "adapter_address": ADP_ADDR,
+                "address": DEV_ADDR,
+                "enabled": True,
+            }
+        ]
+    )
+    events.clear()
+    old.unlink()
+    (dev_root / "event0").write_bytes(b"")
+    _write_sysfs(sysfs_root, "event0")
+    backend.rescan()
+    assert [event["state"] for event in events if event["type"] == "hid_status"] == [
+        "unavailable",
+        "connected",
+    ]
+    backend.close()

@@ -1944,6 +1944,8 @@ class DeviceManager:
         if rec is None:
             return
         if kind == "hid_status":
+            if payload.get("state") in {"unavailable", "permission_denied"}:
+                self.hid.on_unavailable(did)
             if (
                 payload.get("state") == "connected"
                 and "hid_input" not in rec.capabilities

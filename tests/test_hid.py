@@ -480,6 +480,7 @@ async def test_bluez_scoped_display_pin_pairing(monkeypatch, tmp_path):
         registered_caps: list[str] = []
         unregistered: list[str] = []
         other_rejected = [False]
+        exchange_tasks = []
 
         def handle(msg):
             if msg.message_type != MessageType.METHOD_CALL:
@@ -518,11 +519,16 @@ async def test_bluez_scoped_display_pin_pairing(monkeypatch, tmp_path):
                     )
                     assert ok.message_type == MessageType.METHOD_RETURN
 
-                asyncio.create_task(run_pin_exchange())
+                exchange_tasks.append(asyncio.create_task(run_pin_exchange()))
                 return Message.new_method_return(msg)
             if msg.member == "Pair":
-                objects[d_path][DEVICE]["Paired"] = Variant("b", True)
-                return Message.new_method_return(msg)
+
+                def finish_pair(_task):
+                    objects[d_path][DEVICE]["Paired"] = Variant("b", True)
+                    server.send(Message.new_method_return(msg))
+
+                exchange_tasks[0].add_done_callback(finish_pair)
+                return True
             if msg.member == "UnregisterAgent":
                 unregistered.append(msg.body[0])
                 return Message.new_method_return(msg)
@@ -539,6 +545,7 @@ async def test_bluez_scoped_display_pin_pairing(monkeypatch, tmp_path):
             lambda: True,
             on_pin=lambda code, entered: seen_pins.append((code, entered)),
         )
+        await exchange_tasks[0]
         assert made is True
         assert registered_caps == ["DisplayOnly"]
         assert unregistered == ["/org/bluadio/agent/pin"]
@@ -722,7 +729,7 @@ async def test_bluez_pin_agent_already_exists_malformed_and_clean_timeout(
         mode = ["already_exists"]
         malformed_rejected = [False, False, False]
         pins_seen: list[tuple[str, int | None]] = []
-        exchange_done = asyncio.Event()
+        exchange_tasks = []
 
         def handle(msg):
             if msg.message_type != MessageType.METHOD_CALL:
@@ -734,67 +741,71 @@ async def test_bluez_pin_agent_already_exists_malformed_and_clean_timeout(
                 agent_bus = msg.sender
 
                 async def exchange():
-                    try:
-                        # Out-of-range passkey rejected
-                        r1 = await server.call(
-                            Message(
-                                destination=agent_bus,
-                                path=agent_path,
-                                interface=BLUEZ + ".Agent1",
-                                member="DisplayPasskey",
-                                signature="ouq",
-                                body=[d_path, 1000000, 0],
-                            )
+                    # Out-of-range passkey rejected
+                    r1 = await server.call(
+                        Message(
+                            destination=agent_bus,
+                            path=agent_path,
+                            interface=BLUEZ + ".Agent1",
+                            member="DisplayPasskey",
+                            signature="ouq",
+                            body=[d_path, 1000000, 0],
                         )
-                        malformed_rejected[0] = r1.message_type == MessageType.ERROR
-                        # RequestPinCode rejected
-                        r2 = await server.call(
-                            Message(
-                                destination=agent_bus,
-                                path=agent_path,
-                                interface=BLUEZ + ".Agent1",
-                                member="RequestPinCode",
-                                signature="o",
-                                body=[d_path],
-                            )
+                    )
+                    malformed_rejected[0] = r1.message_type == MessageType.ERROR
+                    # RequestPinCode rejected
+                    r2 = await server.call(
+                        Message(
+                            destination=agent_bus,
+                            path=agent_path,
+                            interface=BLUEZ + ".Agent1",
+                            member="RequestPinCode",
+                            signature="o",
+                            body=[d_path],
                         )
-                        malformed_rejected[1] = r2.message_type == MessageType.ERROR
-                        # Valid DisplayPinCode accepted
-                        r3 = await server.call(
-                            Message(
-                                destination=agent_bus,
-                                path=agent_path,
-                                interface=BLUEZ + ".Agent1",
-                                member="DisplayPinCode",
-                                signature="os",
-                                body=[d_path, "1234"],
-                            )
+                    )
+                    malformed_rejected[1] = r2.message_type == MessageType.ERROR
+                    # Valid DisplayPinCode accepted
+                    r3 = await server.call(
+                        Message(
+                            destination=agent_bus,
+                            path=agent_path,
+                            interface=BLUEZ + ".Agent1",
+                            member="DisplayPinCode",
+                            signature="os",
+                            body=[d_path, "1234"],
                         )
-                        assert r3.message_type == MessageType.METHOD_RETURN
-                        # Non-ASCII DisplayPinCode rejected
-                        r4 = await server.call(
-                            Message(
-                                destination=agent_bus,
-                                path=agent_path,
-                                interface=BLUEZ + ".Agent1",
-                                member="DisplayPinCode",
-                                signature="os",
-                                body=[d_path, "가나다"],
-                            )
+                    )
+                    assert r3.message_type == MessageType.METHOD_RETURN
+                    # Non-ASCII DisplayPinCode rejected
+                    r4 = await server.call(
+                        Message(
+                            destination=agent_bus,
+                            path=agent_path,
+                            interface=BLUEZ + ".Agent1",
+                            member="DisplayPinCode",
+                            signature="os",
+                            body=[d_path, "가나다"],
                         )
-                        malformed_rejected[2] = r4.message_type == MessageType.ERROR
-                    finally:
-                        exchange_done.set()
+                    )
+                    malformed_rejected[2] = r4.message_type == MessageType.ERROR
 
                 if mode[0] == "already_exists":
-                    asyncio.create_task(exchange())
+                    exchange_tasks.append(asyncio.create_task(exchange()))
                 return Message.new_method_return(msg)
             if msg.member == "Pair":
                 if mode[0] == "already_exists":
-                    objects[d_path][DEVICE]["Paired"] = Variant("b", True)
-                    return Message.new_error(
-                        msg, "org.bluez.Error.AlreadyExists", "Already paired"
-                    )
+                    # Keep the agent alive until all simulated BlueZ callbacks finish.
+                    def finish_pair(_task):
+                        objects[d_path][DEVICE]["Paired"] = Variant("b", True)
+                        server.send(
+                            Message.new_error(
+                                msg, "org.bluez.Error.AlreadyExists", "Already paired"
+                            )
+                        )
+
+                    exchange_tasks[0].add_done_callback(finish_pair)
+                    return True
                 if mode[0] == "hang_cancel":
                     # Tell dbus-fast we will reply later (true hung Pair); CancelPairing rejects; device stays unpaired.
                     return True
@@ -816,7 +827,7 @@ async def test_bluez_pin_agent_already_exists_malformed_and_clean_timeout(
             on_pin=lambda code, entered: pins_seen.append((code, entered)),
         )
         assert created is False
-        await asyncio.wait_for(exchange_done.wait(), 2)
+        await exchange_tasks[0]
         assert pins_seen == [("1234", None)]
         assert malformed_rejected == [True, True, True]
 

@@ -565,6 +565,7 @@ M1–M5 검증 기록
   - **P1 #1**: `_pair_with_pin_agent()`의 `RegisterAgent`(5초)·`CancelPairing`(1초)·취소 후 대기(1초) 타임아웃 제한, `self.owner` 대조, `call_pair()` 내부 중복 `wait_for` 제거 및 `self.device()` 상태 확인 후에만 `TimeoutError`(어댑터 격리)로 승격, `finally`에서 `pair_task` 취소.
   - **P1 #2**: `_cancelled_jobs`로 취소 직후 `_ephemeral_pins` 즉시 폐기 및 지연 `DisplayPasskey`/`DisplayPinCode` 재기록 차단, `"pin"` 응답에 `Cache-Control: no-store` 헤더 부여.
   - **P2/P3**: `AlreadyExists` 반환 시 기존 bond 소유권 미주장(`False`), `_schedule_wake()` 자기 취소 방지 및 `cancel_learn()` 재스케줄, 제스처 중복 `value=1` 무시 및 학습 직후 `value=0` 릴리스 억제, `device_changed`의 `hid_input` 유지, `DisplayPasskey`/`DisplayPinCode` 엄격 검증, `read_now()` 읽기 전 sysfs 재검증 및 `rescan()` 리더 재부착·2.0초 주기 제한, 다중 노드 보조 `permission_denied` 노출 및 headless `setfacl` 안내, `on_session_change()` 정리 순서, `v1.json` `profiles.hid_input` 및 `DELETE /v1/devices/{device_id}/learn` 동기화.
+- PR 49 후속 검토에서 게임패드로 확인된 노드만 절대축을 전달하도록 제한했다. 학습한 키는 해제까지 반복 입력을 차단한다. 마지막 입력 노드가 사라지거나 같은 스캔에서 교체되면 학습과 제스처를 초기화한다. 모의 BlueZ는 PIN 교환이 끝난 뒤 페어링 결과를 반환하도록 수정했다.
 - 최종 검증 결과 (`bluadio-check-tmp:latest`, Python 3.14.11, non-root `nobody`, `bluadio` shim):
   - `ruff format --check .`: **80 files already formatted**
   - `ruff check .`: **All checks passed**
