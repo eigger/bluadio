@@ -16,12 +16,13 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from .avrcp import MEDIA_INPUT_SOURCES, AvrcpManager
 from .battery import BatteryMonitor
-from .bluez import BATTERY_SERVICE, SINK
+from .bluez import AVRCP_UUIDS, BATTERY_SERVICE, SINK
 from .ledger import Fault, integer, key, require, signature, uuid
 from .runtime import Database, DeviceBackend
 
-SUPPORTED_FEATURES = ("audio_output", "battery")
+SUPPORTED_FEATURES = ("audio_output", "battery", "avrcp")
 RECONNECT_POLICIES = ("off", "auto")
 RECONNECT_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
 FLAP_WINDOW_S = 60.0
@@ -71,7 +72,10 @@ def _allowlist(value: object, *, default: list[str] | None = None) -> list[str]:
 
 
 def _capabilities_from_info(
-    uuids: list[str], *, battery_available: bool = False
+    uuids: list[str],
+    *,
+    battery_available: bool = False,
+    avrcp_volume_available: bool = False,
 ) -> list[str]:
     caps: list[str] = []
     lower = {str(u).lower() for u in uuids}
@@ -79,6 +83,8 @@ def _capabilities_from_info(
         caps.append("audio_output")
     if battery_available or BATTERY_SERVICE in lower:
         caps.append("battery")
+    if avrcp_volume_available or any(u in lower for u in AVRCP_UUIDS):
+        caps.append("avrcp")
     return sorted(caps)
 
 
@@ -105,6 +111,7 @@ class _DeviceRecord:
     enabled_features: list[str]
     reconnect_policy: str
     input_allowlist: list[str]
+    media_input_source: str = "avrcp"
     paired: bool | None = True
     connected: bool = False
     connection_epoch: str | None = None
@@ -173,6 +180,11 @@ class DeviceManager:
         self.epoch = epoch or str(uuid4())
 
         self.battery = BatteryMonitor()
+        self.avrcp = AvrcpManager()
+        self._avrcp_registered: set[str] = set()
+        self._avrcp_dirty: set[str] = set()
+        self._avrcp_lock = asyncio.Lock()
+        self._avrcp_tasks: set[asyncio.Task] = set()
         self._records: dict[str, _DeviceRecord] = {}
         self._by_key: dict[str, str] = {}
         self._reg_tasks: dict[str, asyncio.Task] = {}
@@ -212,6 +224,7 @@ class DeviceManager:
                 enabled_features=list(body.get("enabled_features", ["battery"])),
                 reconnect_policy=body.get("reconnect_policy", "off"),
                 input_allowlist=list(body.get("input_allowlist", [])),
+                media_input_source=body.get("media_input_source", "avrcp"),
                 capabilities=list(body.get("capabilities", [])),
                 uuids=list(body.get("uuids", [])),
                 paired=body.get("paired", True),
@@ -226,6 +239,7 @@ class DeviceManager:
             "enabled_features": rec.enabled_features,
             "reconnect_policy": rec.reconnect_policy,
             "input_allowlist": rec.input_allowlist,
+            "media_input_source": rec.media_input_source,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
             "paired": rec.paired,
@@ -386,6 +400,8 @@ class DeviceManager:
 
     def _public(self, rec: _DeviceRecord) -> dict:
         battery = self.battery.get(rec.device_id)
+        attr_status, attr_reason = self.avrcp.get_attribution(rec.device_id)
+        avrcp_vol = self.avrcp.get_volume(rec.device_id)
         profiles = {
             "audio_output": (
                 "connected"
@@ -399,6 +415,13 @@ class DeviceManager:
                 if battery["available"]
                 else "unavailable"
                 if "battery" in rec.capabilities
+                else "unsupported"
+            ),
+            "avrcp": (
+                "connected"
+                if rec.connected and "avrcp" in rec.capabilities
+                else "disconnected"
+                if "avrcp" in rec.capabilities
                 else "unsupported"
             ),
         }
@@ -421,6 +444,10 @@ class DeviceManager:
             "reconnect_policy": rec.reconnect_policy,
             "reconnect_state": rec.reconnect_state,
             "input_allowlist": list(rec.input_allowlist),
+            "media_input_source": rec.media_input_source,
+            "input_attribution": attr_status,
+            "input_attribution_reason": attr_reason,
+            "avrcp_volume": avrcp_vol,
             "battery": battery,
         }
 
@@ -447,6 +474,8 @@ class DeviceManager:
         require(reconnect_policy in RECONNECT_POLICIES)
         display_name = _alias(body.get("display_name"))
         input_allowlist = _allowlist(body.get("input_allowlist"), default=[])
+        media_input_source = body.get("media_input_source", "avrcp")
+        require(media_input_source in MEDIA_INPUT_SOURCES)
         req_sid = body.get("speaker_id")
         if req_sid is not None:
             req_sid = uuid(req_sid)
@@ -541,6 +570,7 @@ class DeviceManager:
                 enabled_features=enabled_features,
                 reconnect_policy=reconnect_policy,
                 input_allowlist=input_allowlist,
+                media_input_source=media_input_source,
             )
         )
         self._reg_tasks[jid] = task
@@ -560,6 +590,7 @@ class DeviceManager:
         enabled_features: list[str],
         reconnect_policy: str,
         input_allowlist: list[str],
+        media_input_source: str = "avrcp",
     ) -> None:
         made = False
         saved = False
@@ -601,8 +632,14 @@ class DeviceManager:
                     raise Fault("already_registered", 409)
                 uuids = list(info["uuids"]) if info else []
                 bat_avail = bool(info and info.get("battery_available"))
+                vol_snap = self.backend.avrcp_volume_snapshot(adapter_id, address)
+                vol_avail = bool(vol_snap and vol_snap.get("available"))
                 name = (info.get("name") if info else "") or fallback_name
-                caps = _capabilities_from_info(uuids, battery_available=bat_avail)
+                caps = _capabilities_from_info(
+                    uuids,
+                    battery_available=bat_avail,
+                    avrcp_volume_available=vol_avail,
+                )
                 did = str(uuid4())
                 connected = bool(info and info.get("connected"))
                 conn_epoch = str(uuid4()) if connected else None
@@ -619,6 +656,7 @@ class DeviceManager:
                     enabled_features=enabled_features,
                     reconnect_policy=reconnect_policy,
                     input_allowlist=input_allowlist,
+                    media_input_source=media_input_source,
                     paired=True,
                     connected=connected,
                     connection_epoch=conn_epoch,
@@ -635,6 +673,7 @@ class DeviceManager:
                 self._by_key[dkey] = did
                 if connected and conn_epoch is not None:
                     self.battery.on_connected(did, conn_epoch)
+                    self.avrcp.on_connected(did, conn_epoch)
                     bat_update = None
                     if info is not None:
                         bat_update = self.battery.observe(
@@ -646,9 +685,23 @@ class DeviceManager:
                             signal_seq=int(info.get("signal_seq", 0)),
                             from_snapshot=True,
                         )
+                    vol_ev = None
+                    if vol_snap is not None:
+                        vol_ev, _ = self.avrcp.observe_volume(
+                            did,
+                            connection_epoch=conn_epoch,
+                            raw_volume=vol_snap.get("raw_volume"),
+                            available=bool(vol_snap.get("available")),
+                            signal_seq=int(vol_snap.get("signal_seq", 0)),
+                            from_snapshot=True,
+                        )
                     self._emit(did, "device.connected", self._public(rec))
                     if bat_update is not None and "battery" in rec.enabled_features:
                         self._emit(did, "battery.changed", bat_update)
+                    if vol_ev is not None and "avrcp" in rec.enabled_features:
+                        self._emit(did, "avrcp.volume_changed", vol_ev)
+                if "avrcp" in enabled_features:
+                    self._schedule_avrcp_sync(adapter_id)
         except (Exception, asyncio.CancelledError) as exc:
             if not saved:
                 is_cancel = isinstance(exc, asyncio.CancelledError)
@@ -794,6 +847,8 @@ class DeviceManager:
             self._records.pop(did, None)
             self._by_key.pop(rec.device_key, None)
             self.battery.forget(did)
+            self.avrcp.forget(did)
+            self._schedule_avrcp_sync(adapter_id)
             if was_connected:
                 self._emit(
                     did,
@@ -944,7 +999,29 @@ class DeviceManager:
             if not was_connected or rec.connection_epoch is None:
                 rec.connection_epoch = str(uuid4())
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
+                vol_snap = self.backend.avrcp_volume_snapshot(
+                    rec.adapter_id, rec.address
+                )
+                vol_ev = None
+                if vol_snap is not None:
+                    vol_ev, _ = self.avrcp.observe_volume(
+                        rec.device_id,
+                        connection_epoch=rec.connection_epoch,
+                        raw_volume=vol_snap.get("raw_volume"),
+                        available=bool(vol_snap.get("available")),
+                        signal_seq=int(vol_snap.get("signal_seq", 0)),
+                        from_snapshot=True,
+                    )
+                    if (
+                        vol_ev
+                        and vol_ev["available"]
+                        and "avrcp" not in rec.capabilities
+                    ):
+                        rec.capabilities = sorted({*rec.capabilities, "avrcp"})
                 self._emit(rec.device_id, "device.connected", self._public(rec))
+                if vol_ev is not None and "avrcp" in rec.enabled_features:
+                    self._emit(rec.device_id, "avrcp.volume_changed", vol_ev)
             with self.db:
                 self._finish_request(rid, "succeeded", device_id=rec.device_id)
             result = self._public(rec)
@@ -1181,6 +1258,14 @@ class DeviceManager:
         else:
             existing_rec = self._records.get(did)
             input_allowlist = list(existing_rec.input_allowlist) if existing_rec else []
+        if "media_input_source" in body:
+            media_input_source = body["media_input_source"]
+            require(media_input_source in MEDIA_INPUT_SOURCES)
+        else:
+            existing_rec = self._records.get(did)
+            media_input_source = (
+                existing_rec.media_input_source if existing_rec else "avrcp"
+            )
         fp = signature({"config": did, "body": body})
         existing = self.request(rid, fp)
         if existing is not None:
@@ -1197,6 +1282,7 @@ class DeviceManager:
                 enabled_features == rec.enabled_features
                 and reconnect_policy == rec.reconnect_policy
                 and input_allowlist == rec.input_allowlist
+                and media_input_source == rec.media_input_source
             ):
                 try:
                     with self.db:
@@ -1216,6 +1302,7 @@ class DeviceManager:
             "enabled_features": enabled_features,
             "reconnect_policy": reconnect_policy,
             "input_allowlist": input_allowlist,
+            "media_input_source": media_input_source,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
             "paired": rec.paired,
@@ -1231,15 +1318,28 @@ class DeviceManager:
         except (sqlite3.Error, OSError) as exc:
             raise _storage_fault(exc) from exc
 
+        avrcp_changed = ("avrcp" in rec.enabled_features) != (
+            "avrcp" in enabled_features
+        )
+        source_changed = rec.media_input_source != media_input_source
         rec.config_revision = rev
         rec.enabled_features = enabled_features
         rec.reconnect_policy = reconnect_policy
         rec.input_allowlist = input_allowlist
+        rec.media_input_source = media_input_source
+        if source_changed and media_input_source != "avrcp":
+            self.avrcp.set_attribution(
+                rec.device_id,
+                "unknown",
+                "hid_media_owner" if media_input_source == "hid" else "disabled",
+            )
         if reconnect_policy == "off":
             self._cancel_reconnect(rec)
             rec.reconnect_state = "idle"
             rec.reconnect_failures = 0
             rec.next_attempt_at = 0.0
+        if avrcp_changed:
+            self._schedule_avrcp_sync(rec.adapter_id)
         self._emit(rec.device_id, "device.capabilities_changed", self._public(rec))
         return self._public(rec)
 
@@ -1346,6 +1446,7 @@ class DeviceManager:
                 rec.state_seq += 1
                 rec.connection_epoch = str(uuid4())
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
                 self._emit(rec.device_id, "device.connected", self._public(rec))
             rec.reconnect_failures = 0
             rec.reconnect_state = "idle"
@@ -1373,6 +1474,49 @@ class DeviceManager:
         finally:
             self._reconnect_tasks.pop(device_id, None)
 
+    # AVRCP player reference counting
+
+    def _adapter_needs_avrcp(self, adapter_id: str) -> bool:
+        return self.has_session() and any(
+            rec.adapter_id == adapter_id and "avrcp" in rec.enabled_features
+            for rec in self._records.values()
+        )
+
+    async def _sync_avrcp_registration(self, adapter_id: str) -> None:
+        async with self._avrcp_lock:
+            need = self._adapter_needs_avrcp(adapter_id)
+            if need and adapter_id not in self._avrcp_registered:
+                # Track dirty before awaiting so cancellation/timeout still cleans up.
+                self._avrcp_dirty.add(adapter_id)
+                try:
+                    ok = await self.backend.register_avrcp_player(adapter_id)
+                except (Fault, Exception):
+                    return
+                if not ok:
+                    self._avrcp_dirty.discard(adapter_id)
+                    return
+                if self._adapter_needs_avrcp(adapter_id):
+                    self._avrcp_dirty.discard(adapter_id)
+                    self._avrcp_registered.add(adapter_id)
+                else:
+                    self._avrcp_registered.discard(adapter_id)
+                    with suppress(Exception):
+                        await self.backend.unregister_avrcp_player(adapter_id)
+                        self._avrcp_dirty.discard(adapter_id)
+            elif not need and (
+                adapter_id in self._avrcp_registered or adapter_id in self._avrcp_dirty
+            ):
+                self._avrcp_registered.discard(adapter_id)
+                self._avrcp_dirty.add(adapter_id)
+                with suppress(Exception):
+                    await self.backend.unregister_avrcp_player(adapter_id)
+                    self._avrcp_dirty.discard(adapter_id)
+
+    def _schedule_avrcp_sync(self, adapter_id: str) -> None:
+        task = asyncio.create_task(self._sync_avrcp_registration(adapter_id))
+        self._avrcp_tasks.add(task)
+        task.add_done_callback(self._avrcp_tasks.discard)
+
     # Backend live signals & sync
 
     def _mark_disconnected(self, rec: _DeviceRecord, *, reason: str) -> None:
@@ -1383,6 +1527,7 @@ class DeviceManager:
         rec.connection_epoch = None
         rec.explicit_hold = False
         bat_update = self.battery.on_disconnected(rec.device_id)
+        vol_update = self.avrcp.on_disconnected(rec.device_id)
         if was_connected:
             self._emit(
                 rec.device_id,
@@ -1395,11 +1540,19 @@ class DeviceManager:
             )
         if bat_update is not None and "battery" in rec.enabled_features:
             self._emit(rec.device_id, "battery.changed", bat_update)
+        if vol_update is not None and "avrcp" in rec.enabled_features:
+            self._emit(
+                rec.device_id,
+                "avrcp.volume_changed",
+                {**vol_update, "source": "bluez_media_transport1", "echo": False},
+            )
 
     def _on_backend_event(self, payload: dict) -> None:
         kind = payload.get("type")
         if kind == "bluez_restarted":
             self._quarantined_adapters.clear()
+            self._avrcp_registered.clear()
+            self._avrcp_dirty.clear()
             for item in self._records.values():
                 item.state_seq += 1
                 if item.connected:
@@ -1408,6 +1561,61 @@ class DeviceManager:
                 target = self._records.get(did)
                 if target and "battery" in target.enabled_features:
                     self._emit(did, "battery.changed", bat)
+            for did, vol in self.avrcp.on_bluez_restarted():
+                target = self._records.get(did)
+                if target and "avrcp" in target.enabled_features:
+                    self._emit(
+                        did,
+                        "avrcp.volume_changed",
+                        {**vol, "source": "bluez_media_transport1", "echo": False},
+                    )
+            if self.has_session():
+                adapters = {
+                    rec.adapter_id
+                    for rec in self._records.values()
+                    if "avrcp" in rec.enabled_features
+                }
+                for aid in adapters:
+                    self._schedule_avrcp_sync(aid)
+            return
+        if kind == "avrcp_command":
+            command = str(payload.get("command") or "")
+            verified = payload.get("verified_source") is True
+            adapter_id = payload.get("adapter_id")
+            address = payload.get("address")
+            if verified and isinstance(adapter_id, str) and isinstance(address, str):
+                rec = self._find_by_addr(adapter_id, address)
+                if rec is not None:
+                    self.observe_avrcp_command(
+                        rec.device_id,
+                        command=command,
+                        connection_epoch=rec.connection_epoch,
+                        verified_source=True,
+                    )
+                return
+            # Unverified MPRIS command: update diagnostics only, emit zero commands.
+            candidates = [
+                r
+                for r in self._records.values()
+                if r.connected and "avrcp" in r.enabled_features
+            ]
+            multiple = len(candidates) > 1
+            for cand in candidates:
+                _, changed = self.avrcp.handle_command(
+                    cand.device_id,
+                    command=command,
+                    connection_epoch=cand.connection_epoch,
+                    verified_source=False,
+                    multiple_candidates=multiple,
+                    media_input_source=cand.media_input_source,
+                    enabled=True,
+                )
+                if changed:
+                    self._emit(
+                        cand.device_id,
+                        "device.capabilities_changed",
+                        self._public(cand),
+                    )
             return
         adapter_id = payload.get("adapter_id")
         address = payload.get("address")
@@ -1415,6 +1623,27 @@ class DeviceManager:
             return
         rec = self._find_by_addr(adapter_id, address)
         if rec is None:
+            return
+        if kind == "avrcp_volume_changed":
+            ev, _ = self.avrcp.observe_volume(
+                rec.device_id,
+                connection_epoch=rec.connection_epoch,
+                raw_volume=payload.get("raw_volume"),
+                muted=payload.get("muted"),
+                available=bool(payload.get("available")),
+                signal_seq=int(payload.get("signal_seq", 0)),
+                from_snapshot=False,
+            )
+            if ev is not None:
+                if ev["available"] and "avrcp" not in rec.capabilities:
+                    rec.capabilities = sorted({*rec.capabilities, "avrcp"})
+                    self._emit(
+                        rec.device_id,
+                        "device.capabilities_changed",
+                        self._public(rec),
+                    )
+                if "avrcp" in rec.enabled_features:
+                    self._emit(rec.device_id, "avrcp.volume_changed", ev)
             return
         if kind == "device_removed":
             rec.paired = False
@@ -1454,6 +1683,9 @@ class DeviceManager:
             rec.capabilities = _capabilities_from_info(
                 rec.uuids,
                 battery_available=self.battery.get(rec.device_id)["available"],
+                avrcp_volume_available=self.avrcp.get_volume(rec.device_id)[
+                    "available"
+                ],
             )
             new_connected = bool(payload.get("connected", rec.connected))
             if new_connected and not rec.connected:
@@ -1464,7 +1696,29 @@ class DeviceManager:
                 rec.reconnect_state = "idle"
                 rec.next_attempt_at = 0.0
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
+                vol_snap = self.backend.avrcp_volume_snapshot(
+                    rec.adapter_id, rec.address
+                )
+                vol_ev = None
+                if vol_snap is not None:
+                    vol_ev, _ = self.avrcp.observe_volume(
+                        rec.device_id,
+                        connection_epoch=rec.connection_epoch,
+                        raw_volume=vol_snap.get("raw_volume"),
+                        available=bool(vol_snap.get("available")),
+                        signal_seq=int(vol_snap.get("signal_seq", 0)),
+                        from_snapshot=True,
+                    )
+                    if (
+                        vol_ev
+                        and vol_ev["available"]
+                        and "avrcp" not in rec.capabilities
+                    ):
+                        rec.capabilities = sorted({*rec.capabilities, "avrcp"})
                 self._emit(rec.device_id, "device.connected", self._public(rec))
+                if vol_ev is not None and "avrcp" in rec.enabled_features:
+                    self._emit(rec.device_id, "avrcp.volume_changed", vol_ev)
             elif not new_connected and rec.connected:
                 self._mark_disconnected(rec, reason="link_lost")
                 if not rec.user_disconnected:
@@ -1473,6 +1727,85 @@ class DeviceManager:
                 self._emit(
                     rec.device_id, "device.capabilities_changed", self._public(rec)
                 )
+
+    def observe_avrcp_command(
+        self,
+        device_id: str,
+        *,
+        command: str,
+        connection_epoch: str | None,
+        verified_source: bool,
+        session_player_conflict: bool = False,
+        multiple_candidates: bool = False,
+    ) -> dict | None:
+        """Process a command through strict attribution checks; never runs MPV."""
+        rec = self._records.get(device_id)
+        if rec is None:
+            return None
+        ev, attr_changed = self.avrcp.handle_command(
+            device_id,
+            command=command,
+            connection_epoch=connection_epoch,
+            verified_source=verified_source,
+            session_player_conflict=session_player_conflict,
+            multiple_candidates=multiple_candidates,
+            media_input_source=rec.media_input_source,
+            enabled=("avrcp" in rec.enabled_features),
+        )
+        if attr_changed:
+            self._emit(device_id, "device.capabilities_changed", self._public(rec))
+        if ev is not None:
+            self._emit(device_id, "avrcp.command", ev)
+        return ev
+
+    def record_avrcp_target_volume(
+        self,
+        device_id: str,
+        *,
+        connection_epoch: str | None,
+        volume: float | None = None,
+        muted: bool | None = None,
+    ) -> None:
+        """Record an outgoing target volume/mute for echo matching."""
+        self.avrcp.record_outgoing_target(
+            device_id,
+            connection_epoch=connection_epoch,
+            volume=volume,
+            muted=muted,
+        )
+
+    def observe_avrcp_volume(
+        self,
+        device_id: str,
+        *,
+        connection_epoch: str | None,
+        raw_volume: object,
+        muted: object = None,
+        available: bool,
+        signal_seq: int,
+        from_snapshot: bool = False,
+    ) -> dict | None:
+        """Apply a volume/mute observation and emit non-echo changes when enabled."""
+        rec = self._records.get(device_id)
+        if (
+            rec is None
+            or not rec.connected
+            or rec.connection_epoch is None
+            or connection_epoch != rec.connection_epoch
+        ):
+            return None
+        ev, _ = self.avrcp.observe_volume(
+            device_id,
+            connection_epoch=connection_epoch,
+            raw_volume=raw_volume,
+            muted=muted,
+            available=available,
+            signal_seq=signal_seq,
+            from_snapshot=from_snapshot,
+        )
+        if ev is not None and "avrcp" in rec.enabled_features:
+            self._emit(device_id, "avrcp.volume_changed", ev)
+        return ev
 
     def observe_battery_report(
         self,
@@ -1535,7 +1868,29 @@ class DeviceManager:
                 rec.reconnect_state = "idle"
                 rec.next_attempt_at = 0.0
                 self.battery.on_connected(rec.device_id, rec.connection_epoch)
+                self.avrcp.on_connected(rec.device_id, rec.connection_epoch)
+                vol_snap = self.backend.avrcp_volume_snapshot(
+                    rec.adapter_id, rec.address
+                )
+                vol_ev = None
+                if vol_snap is not None:
+                    vol_ev, _ = self.avrcp.observe_volume(
+                        rec.device_id,
+                        connection_epoch=rec.connection_epoch,
+                        raw_volume=vol_snap.get("raw_volume"),
+                        available=bool(vol_snap.get("available")),
+                        signal_seq=int(vol_snap.get("signal_seq", 0)),
+                        from_snapshot=True,
+                    )
+                    if (
+                        vol_ev
+                        and vol_ev["available"]
+                        and "avrcp" not in rec.capabilities
+                    ):
+                        rec.capabilities = sorted({*rec.capabilities, "avrcp"})
                 self._emit(rec.device_id, "device.connected", self._public(rec))
+                if vol_ev is not None and "avrcp" in rec.enabled_features:
+                    self._emit(rec.device_id, "avrcp.volume_changed", vol_ev)
             elif not new_connected and rec.connected:
                 self._mark_disconnected(rec, reason="link_lost")
                 if not rec.user_disconnected:
@@ -1549,16 +1904,33 @@ class DeviceManager:
                 signal_seq=int(info.get("signal_seq", 0)),
                 from_snapshot=True,
             )
+            vol_snap = self.backend.avrcp_volume_snapshot(rec.adapter_id, rec.address)
+            vol_ev = None
+            if vol_snap is not None:
+                vol_ev, _ = self.avrcp.observe_volume(
+                    rec.device_id,
+                    connection_epoch=rec.connection_epoch,
+                    raw_volume=vol_snap.get("raw_volume"),
+                    available=bool(vol_snap.get("available")),
+                    signal_seq=int(vol_snap.get("signal_seq", 0)),
+                    from_snapshot=True,
+                )
             rec.capabilities = _capabilities_from_info(
                 rec.uuids,
                 battery_available=self.battery.get(rec.device_id)["available"],
+                avrcp_volume_available=self.avrcp.get_volume(rec.device_id)[
+                    "available"
+                ],
             )
             if bat_update is not None and "battery" in rec.enabled_features:
                 self._emit(rec.device_id, "battery.changed", bat_update)
-            elif rec.capabilities != old_caps:
+            if vol_ev is not None and "avrcp" in rec.enabled_features:
+                self._emit(rec.device_id, "avrcp.volume_changed", vol_ev)
+            if rec.capabilities != old_caps:
                 self._emit(
                     rec.device_id, "device.capabilities_changed", self._public(rec)
                 )
+            await self._sync_avrcp_registration(rec.adapter_id)
 
     # WebSocket event stream
 
@@ -1638,6 +2010,11 @@ class DeviceManager:
         if not authorized:
             for rec in self._records.values():
                 rec.explicit_hold = False
+            for aid in list(self._avrcp_registered | self._avrcp_dirty):
+                self._avrcp_registered.discard(aid)
+                with suppress(Exception):
+                    await self.backend.unregister_avrcp_player(aid)
+                    self._avrcp_dirty.discard(aid)
 
     async def revoke(self) -> None:
         await self.on_session_change(authorized=False)
@@ -1651,6 +2028,7 @@ class DeviceManager:
             *self._reg_tasks.values(),
             *self._reconnect_tasks.values(),
             *self._op_tasks.values(),
+            *self._avrcp_tasks,
         ]
         for task in tasks:
             if not task.done():
