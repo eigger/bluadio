@@ -35,9 +35,19 @@ class Scans:
         self.tasks: dict[str, asyncio.Task] = {}
         self.scans: dict[str, dict] = {}
         self.found: dict[str, dict] = {}
+        self.audio_allowed: Callable[[str], bool] | None = None
 
     def available(self) -> set[str]:
-        return {a for a, v in self.adapters.items() if v["available"]}
+        return {
+            a
+            for a, v in self.adapters.items()
+            if v["available"]
+            and (
+                a.startswith("pw-")
+                or self.audio_allowed is None
+                or self.audio_allowed(a)
+            )
+        }
 
     def radios(self) -> set[str]:
         return {a for a in self.available() if not a.startswith("pw-")}

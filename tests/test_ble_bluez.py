@@ -7,6 +7,7 @@ import pytest
 from dbus_fast import Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
 
+from bluadio.ble import BleProxy
 from bluadio.ble_bluez import (
     BLE_AGENT,
     GATT_CHAR,
@@ -17,6 +18,7 @@ from bluadio.ble_bluez import (
 )
 from bluadio.bluez import ADAPTER, BLUEZ, DEVICE, SINK, BlueZ
 from bluadio.ledger import Fault
+from bluadio.runtime import Database
 
 
 def test_scoped_ble_agent():
@@ -1165,3 +1167,619 @@ async def test_r20_bluez_restart_and_dbus_reconnect_recover_scan_and_connections
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+def test_item3_extract_ad_and_device_update_provenance():
+    from bluadio.ble_bluez import _extract_ad
+
+    # Classic-only audio device with public AddressType MUST be rejected.
+    classic_only = {
+        "Address": "AA:BB:CC:DD:EE:01",
+        "AddressType": "public",
+        "Class": 0x240414,
+        "UUIDs": [SINK, "0000110e-0000-1000-8000-00805f9b34fb"],
+        "Name": "Living Room Speaker",
+        "RSSI": -55,
+    }
+    assert _extract_ad(classic_only, 10.0) is None
+
+    # Bare public AddressType with no ad fields MUST be rejected.
+    assert (
+        _extract_ad({"Address": "AA:BB:CC:DD:EE:02", "AddressType": "public"}, 10.0)
+        is None
+    )
+
+    # LE-only name advertisement (no Classic markers) MUST be preserved.
+    le_name_only = {
+        "Address": "11:22:33:44:55:01",
+        "AddressType": "public",
+        "Name": "BLE Sensor",
+        "RSSI": -62,
+    }
+    ad_le = _extract_ad(le_name_only, 10.0)
+    assert ad_le is not None
+    assert ad_le["name"] == "BLE Sensor"
+
+    # Dual-mode device WITH genuine LE ManufacturerData MUST be preserved.
+    dual_with_le = {
+        **classic_only,
+        "ManufacturerData": {76: b"\x02\x15\x00"},
+    }
+    ad_dual = _extract_ad(dual_with_le, 10.0)
+    assert ad_dual is not None
+    assert ad_dual["manufacturer_data"] == {"76": "021500"}
+
+    # _on_device_update must NOT re-emit cached BLE ads on Alias/classic UUID/Name changes
+    # for dual-mode devices, while still emitting genuine LE payload updates.
+    ble = BleBlueZ(clock=lambda: 10.0)
+    ble.adapters_by_path["/org/bluez/hci0"] = "bt-0"
+    emitted = []
+    ble.observers["bt-0"] = emitted.append
+
+    path_dual = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01"
+    ble._on_device_update(
+        path_dual,
+        {"Adapter": "/org/bluez/hci0", **dual_with_le},
+        is_new=True,
+    )
+    assert len(emitted) == 1
+    # Classic name/alias/UUID/RSSI updates on dual-mode device emit 0 new BLE ads.
+    ble._on_device_update(path_dual, {"Name": "Renamed Speaker"}, is_new=False)
+    ble._on_device_update(path_dual, {"Alias": "Alias Speaker"}, is_new=False)
+    ble._on_device_update(
+        path_dual,
+        {"UUIDs": [SINK, "0000110c-0000-1000-8000-00805f9b34fb"]},
+        is_new=False,
+    )
+    ble._on_device_update(path_dual, {"RSSI": -50}, is_new=False)
+    assert len(emitted) == 1
+    # Genuine LE ManufacturerData update emits.
+    ble._on_device_update(
+        path_dual, {"ManufacturerData": {76: b"\x02\x15\x01"}}, is_new=False
+    )
+    assert len(emitted) == 2
+
+    # LE-only device: unchanged Name/UUIDs/Alias emit 0; RSSI emits.
+    path_le = "/org/bluez/hci0/dev_11_22_33_44_55_01"
+    ble._on_device_update(
+        path_le,
+        {
+            "Adapter": "/org/bluez/hci0",
+            **le_name_only,
+            "UUIDs": ["0000180f-0000-1000-8000-00805f9b34fb"],
+        },
+        is_new=True,
+    )
+    assert len(emitted) == 3
+    ble._on_device_update(path_le, {"Name": "BLE Sensor"}, is_new=False)
+    ble._on_device_update(path_le, {"Alias": "Something"}, is_new=False)
+    ble._on_device_update(
+        path_le, {"UUIDs": ["0000180f-0000-1000-8000-00805f9b34fb"]}, is_new=False
+    )
+    assert len(emitted) == 3
+    ble._on_device_update(path_le, {"RSSI": -60}, is_new=False)
+    assert len(emitted) == 4
+
+
+async def test_item2_bluez_connect_fails_when_services_unresolved_and_single_deadline():
+    now = [0.0]
+
+    def clock():
+        return now[0]
+
+    ble = BleBlueZ(clock=clock)
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": "11:22:33:44:55:66",
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": False,
+        "ServicesResolved": False,
+    }
+    limits = []
+
+    async def fake_find(aid, addr, *, limit=None):
+        limits.append(("find", limit))
+        return dev_path, dict(dev_props)
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        limits.append((member, limit))
+        if member == "Connect":
+            dev_props["Connected"] = True
+            now[0] += 0.6  # Consumes part of the single 1.0s budget.
+        return []
+
+    async def fake_sleep(delay):
+        now[0] += max(delay, 0.25)
+
+    ble._find_device = fake_find
+    ble.call = fake_call
+    import bluadio.ble_bluez as bb
+
+    orig_sleep = bb.asyncio.sleep
+    bb.asyncio.sleep = fake_sleep
+    try:
+        with pytest.raises(TimeoutError):
+            await ble.connect(
+                "bt-0",
+                "11:22:33:44:55:66",
+                "public",
+                1.0,
+                False,
+                lambda: None,
+                lambda: None,
+            )
+        # Every D-Bus call was bounded by the single 1.0s deadline.
+        connect_limit = next(lim for m, lim in limits if m == "Connect")
+        assert connect_limit <= 1.0
+        post_find_limits = [lim for m, lim in limits if m == "find"][1:]
+        assert post_find_limits and all(lim <= 0.41 for lim in post_find_limits)
+    finally:
+        bb.asyncio.sleep = orig_sleep
+
+
+async def test_p1_02_and_p1_03_and_p2_bluez_tri_state_pending_and_notify_cleanup():
+    now = [10.0]
+    ble = BleBlueZ(clock=lambda: now[0], connect_settle_s=35.0)
+    aid = "bt-0"
+    addr = "11:22:33:44:55:66"
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    ble.paths[aid] = "/org/bluez/hci0"
+    ble.adapters_by_path["/org/bluez/hci0"] = aid
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": addr,
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": True,
+        "ServicesResolved": True,
+    }
+    calls = []
+
+    async def lookup_fault(a, ad, *, limit=None):
+        raise Fault("gatt_failed", 409)
+
+    # P1-02: lookup fault returns None (unknown), never False.
+    ble._lookup_device = lookup_fault
+    assert await ble.is_paired(aid, addr) is None
+
+    async def lookup_ok(a, ad, *, limit=None):
+        return dev_path, dict(dev_props)
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        calls.append(member)
+        if member == "Connect":
+            raise TimeoutError
+        return []
+
+    ble._lookup_device = lookup_ok
+    ble.call = fake_call
+
+    # P1-03: Connect timeout marks pending_connects; immediate Connected=False keeps ownership.
+    with pytest.raises(TimeoutError):
+        await ble.connect(aid, addr, "public", 1.0, True, lambda: None, lambda: None)
+    assert "Pair" not in calls
+    assert (aid, addr) in ble.pending_connects
+    assert (aid, addr) in ble.owned_connections
+    assert await ble.disconnect(aid, addr) is False
+    assert (aid, addr) in ble.owned_connections
+    assert await ble.is_connected(aid, addr) is None
+
+    # Late Connected=True moves from pending to late_connected while keeping ownership.
+    ble.devices[dev_path] = dict(dev_props)
+    ble._on_device_update(dev_path, {"Connected": True}, is_new=False)
+    assert (aid, addr) not in ble.pending_connects
+    assert (aid, addr) in ble.late_connected
+    assert (aid, addr) in ble.owned_connections
+
+    # P2: unexpected disconnect clears notify tracking maps too.
+    char_path = dev_path + "/service0010/char0012"
+    ble.notify_paths[(aid, addr, 18)] = char_path
+    ble.notify_cbs[(char_path, 18)] = lambda u, v: None
+    ble.notify_cbs_by_path[char_path] = (18, lambda u, v: None)
+    ble._notify_disconnect(dict(dev_props))
+    assert not ble.notify_paths
+    assert not ble.notify_cbs
+    assert not ble.notify_cbs_by_path
+    assert (aid, addr) not in ble.owned_connections
+
+    # P1-02: unpair refuses dual-mode device before RemoveDevice.
+    dev_props["Class"] = 0x240414
+    dev_props["Paired"] = True
+    calls.clear()
+    with pytest.raises(Fault) as err:
+        await ble.unpair(aid, addr)
+    assert err.value.code == "dual_mode_unsupported"
+    assert "RemoveDevice" not in calls
+
+
+async def test_r21_approval_revoked_during_inflight_connect_keeps_quarantine(tmp_path):
+    now = [10.0]
+    aid = "bt-0"
+    addr = "11:22:33:44:55:66"
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    ble = BleBlueZ(clock=lambda: now[0], connect_settle_s=35.0)
+    ble.paths[aid] = "/org/bluez/hci0"
+    ble.adapters_by_path["/org/bluez/hci0"] = aid
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": addr,
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": False,
+        "ServicesResolved": False,
+    }
+    connect_started = asyncio.Event()
+    release_connect = asyncio.Event()
+
+    async def fake_adapters():
+        return [
+            {
+                "adapter_id": aid,
+                "name": "hci0",
+                "transport": "usb",
+                "available": True,
+                "le_supported": True,
+                "supported_scan_modes": ["active"],
+                "error_code": None,
+            }
+        ]
+
+    async def fake_lookup(a, ad, *, limit=None):
+        return dev_path, dict(dev_props)
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        if member == "Connect":
+            connect_started.set()
+            await release_connect.wait()
+            dev_props["Connected"] = True
+            dev_props["ServicesResolved"] = True
+            return []
+        return []
+
+    async def fake_objects(*, limit=None):
+        return {dev_path: {DEVICE: dict(dev_props)}}
+
+    async def fake_start_scan(a, mode, cb):
+        ble.scanning.add(a)
+
+    async def fake_stop_scan(a):
+        ble.scanning.discard(a)
+
+    ble.adapters = fake_adapters
+    ble.objects = fake_objects
+    ble._lookup_device = fake_lookup
+    ble.call = fake_call
+    ble.start_scan = fake_start_scan
+    ble.stop_scan = fake_stop_scan
+
+    db = Database(tmp_path / "r21.sqlite")
+    proxy = BleProxy("bridge-r21", db, ble, lambda: now[0])
+    try:
+        await proxy.refresh_adapters()
+        await proxy.apply_config(
+            {
+                "enabled": True,
+                "adapters": {
+                    aid: {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [
+                            {"address": addr, "address_type": "public"}
+                        ],
+                    }
+                },
+            }
+        )
+        conn_task = asyncio.create_task(
+            proxy.connect(
+                {
+                    "request_id": "00000000-0000-4000-8000-000000000021",
+                    "adapter_id": aid,
+                    "address": addr,
+                    "address_type": "public",
+                }
+            )
+        )
+        await connect_started.wait()
+        # Revoke approval while BlueZ Connect is still pending and Connected=False.
+        await proxy.apply_config(
+            {
+                "enabled": True,
+                "adapters": {
+                    aid: {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [],
+                    }
+                },
+            }
+        )
+        assert dev_props["Connected"] is False
+        assert proxy.quarantined
+        assert proxy.slots
+        assert (aid, addr) in ble.owned_connections
+        assert (aid, addr) in ble.pending_connects
+
+        # Now let BlueZ Connect complete late with Connected=True.
+        release_connect.set()
+        with pytest.raises(Fault) as err:
+            await conn_task
+        assert err.value.code == "stale_handle"
+
+        # Refresh adapters: late connection MUST remain tracked & quarantined.
+        await proxy.refresh_adapters()
+        assert dev_props["Connected"] is True
+        assert proxy.quarantined
+        assert proxy.slots
+        assert (aid, addr) in ble.owned_connections
+    finally:
+        await proxy.stop()
+        db.db.close()
+
+
+async def test_r22_approval_revoked_during_unpair_lookup_blocks_remove_device(tmp_path):
+    now = [10.0]
+    aid = "bt-0"
+    addr = "11:22:33:44:55:66"
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    ble = BleBlueZ(clock=lambda: now[0])
+    ble.paths[aid] = "/org/bluez/hci0"
+    ble.adapters_by_path["/org/bluez/hci0"] = aid
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": addr,
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": False,
+        "ServicesResolved": True,
+    }
+    calls: list[str] = []
+    pause_unpair_lookup = False
+    unpair_lookup_entered = asyncio.Event()
+    release_unpair_lookup = asyncio.Event()
+
+    async def fake_adapters():
+        return [
+            {
+                "adapter_id": aid,
+                "name": "hci0",
+                "transport": "usb",
+                "available": True,
+                "le_supported": True,
+                "supported_scan_modes": ["active"],
+                "error_code": None,
+            }
+        ]
+
+    async def fake_lookup(a, ad, *, limit=None):
+        if pause_unpair_lookup:
+            unpair_lookup_entered.set()
+            await release_unpair_lookup.wait()
+        return dev_path, dict(dev_props)
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        calls.append(member)
+        if member == "Connect":
+            dev_props["Connected"] = True
+        elif member == "Disconnect":
+            dev_props["Connected"] = False
+        elif member == "RemoveDevice":
+            dev_props["Paired"] = False
+        return []
+
+    async def fake_objects(*, limit=None):
+        return {dev_path: {DEVICE: dict(dev_props)}}
+
+    async def fake_start_scan(a, mode, cb):
+        ble.scanning.add(a)
+
+    async def fake_stop_scan(a):
+        ble.scanning.discard(a)
+
+    ble.adapters = fake_adapters
+    ble.objects = fake_objects
+    ble._lookup_device = fake_lookup
+    ble.call = fake_call
+    ble.start_scan = fake_start_scan
+    ble.stop_scan = fake_stop_scan
+
+    db = Database(tmp_path / "r22.sqlite")
+    proxy = BleProxy("bridge-r22", db, ble, lambda: now[0])
+    try:
+        await proxy.refresh_adapters()
+        await proxy.apply_config(
+            {
+                "enabled": True,
+                "adapters": {
+                    aid: {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [
+                            {"address": addr, "address_type": "public"}
+                        ],
+                    }
+                },
+            }
+        )
+        conn = await proxy.connect(
+            {
+                "request_id": "00000000-0000-4000-8000-000000000031",
+                "adapter_id": aid,
+                "address": addr,
+                "address_type": "public",
+            }
+        )
+        handle, gen = conn["connection_handle"], conn["session_generation"]
+        # Mark bond as service-owned and Paired=True.
+        dev_props["Paired"] = True
+        db.add_ble_bond(aid, addr)
+
+        # Pause inside BleBlueZ.unpair()'s _find_device await, then revoke approval.
+        orig_find = ble._find_device
+
+        async def paused_find(a, ad, *, limit=None):
+            if pause_unpair_lookup:
+                unpair_lookup_entered.set()
+                await release_unpair_lookup.wait()
+            return await orig_find(a, ad, limit=limit)
+
+        ble._find_device = paused_find
+        pause_unpair_lookup = True
+        unpair_task = asyncio.create_task(
+            proxy.pair(
+                handle,
+                {
+                    "request_id": "00000000-0000-4000-8000-000000000032",
+                    "generation": gen,
+                    "action": "unpair",
+                },
+            )
+        )
+        await unpair_lookup_entered.wait()
+        # Revoke approval before unpair finishes its lookup.
+        pause_unpair_lookup = False
+        await proxy.apply_config(
+            {
+                "enabled": True,
+                "adapters": {
+                    aid: {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [],
+                    }
+                },
+            }
+        )
+        assert not proxy.connections
+        release_unpair_lookup.set()
+        with pytest.raises(Fault) as err:
+            await unpair_task
+        assert err.value.code == "stale_handle"
+        assert "RemoveDevice" not in calls
+        assert db.has_ble_bond(aid, addr) is True
+        assert dev_props["Paired"] is True
+    finally:
+        await proxy.stop()
+        db.db.close()
+
+
+async def test_r28_explicit_gatt_failed_releases_slot_without_quarantine(tmp_path):
+    now = [10.0]
+    aid = "bt-0"
+    addr = "11:22:33:44:55:66"
+    dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    ble = BleBlueZ(clock=lambda: now[0], connect_settle_s=35.0)
+    ble.paths[aid] = "/org/bluez/hci0"
+    ble.adapters_by_path["/org/bluez/hci0"] = aid
+    dev_props = {
+        "Adapter": "/org/bluez/hci0",
+        "Address": addr,
+        "AddressType": "public",
+        "Connected": False,
+        "Paired": False,
+        "ServicesResolved": False,
+    }
+    fail_once = [True]
+
+    async def fake_adapters():
+        return [
+            {
+                "adapter_id": aid,
+                "name": "hci0",
+                "transport": "usb",
+                "available": True,
+                "le_supported": True,
+                "supported_scan_modes": ["active"],
+                "error_code": None,
+            }
+        ]
+
+    async def fake_lookup(a, ad, *, limit=None):
+        return dev_path, dict(dev_props)
+
+    async def fake_objects(*, limit=None):
+        return {dev_path: {DEVICE: dict(dev_props)}}
+
+    async def fake_call(path, iface, member, *args, limit=10.0, **kwargs):
+        if member == "Connect":
+            if fail_once[0]:
+                fail_once[0] = False
+                raise Fault("gatt_failed", 409)
+            dev_props["Connected"] = True
+            dev_props["ServicesResolved"] = True
+        elif member == "Disconnect":
+            dev_props["Connected"] = False
+        return []
+
+    async def fake_start_scan(a, mode, cb):
+        ble.scanning.add(a)
+
+    async def fake_stop_scan(a):
+        ble.scanning.discard(a)
+
+    ble.adapters = fake_adapters
+    ble._lookup_device = fake_lookup
+    ble.objects = fake_objects
+    ble.call = fake_call
+    ble.start_scan = fake_start_scan
+    ble.stop_scan = fake_stop_scan
+
+    db = Database(tmp_path / "r28.sqlite")
+    proxy = BleProxy("bridge-r28", db, ble, lambda: now[0])
+    try:
+        await proxy.refresh_adapters()
+        await proxy.apply_config(
+            {
+                "enabled": True,
+                "adapters": {
+                    aid: {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [
+                            {"address": addr, "address_type": "public"}
+                        ],
+                    }
+                },
+            }
+        )
+        with pytest.raises(Fault) as err:
+            await proxy.connect(
+                {
+                    "request_id": "00000000-0000-4000-8000-000000000041",
+                    "adapter_id": aid,
+                    "address": addr,
+                    "address_type": "public",
+                }
+            )
+        assert err.value.code == "gatt_failed"
+        assert dev_props["Connected"] is False
+        assert proxy.slots == {}
+        assert proxy.quarantined == {}
+        assert ble.pending_connects == {}
+        assert ble.owned_connections == set()
+
+        # Immediate retry succeeds without waiting for connect_settle_s.
+        conn = await proxy.connect(
+            {
+                "request_id": "00000000-0000-4000-8000-000000000042",
+                "adapter_id": aid,
+                "address": addr,
+                "address_type": "public",
+            }
+        )
+        assert conn["services_resolved"] is True
+    finally:
+        await proxy.stop()
+        db.db.close()
