@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 · 2026-12-31 · API v1
 
 - Add x86_64 (amd64) builds for PCs with Debian 13, Ubuntu 24.04 or newer. Each release now carries an ARM64 and an x86_64 archive, and the same install line picks the right one. API v1 and ARM64 updates are unchanged. Not yet tested with physical speakers on x86_64.
 
