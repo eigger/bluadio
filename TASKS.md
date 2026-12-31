@@ -573,6 +573,27 @@ M1–M5 검증 기록
   - `pytest -p no:cacheprovider -q`: **506 passed in 33.47s** (0 failed)
 - 미검증 범위: 실제 Linux 커널/BlueZ 환경의 Classic HID·BLE HOGP evdev 노드, headless `setfacl` 실기기 설정·회수 절차, 32비트 `armhf` `time_t` 레이아웃, `hass-bluadio` `H-D5`·`H-D6` 연동 및 `v1.json` 동기화.
 
+### S-D7 · S-D8 진행 기록 (PR 4, 독립 리뷰 `APPROVE` · 실기기/H-D7·H-D8 미완료)
+
+- 브랜치 `feat/bluetooth-audio-input-d7-d8` (PR #49 병합 후 `main` `1ec4d8b`에 리베이스). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 1건, P2 6건, P3 다수) → 2차 최종 확인 **`APPROVE`** 판정.
+- 변경 범위: PipeWire HFP/HSP 소스 해석·링크 격리([graph.py](src/bluadio/graph.py)), `pw-cat` 기반 격리 캡처 및 정확한 640B(20ms 16kHz S16LE mono) 프레이밍([audio_capture.py](src/bluadio/audio_capture.py)), 단일 소유자 메모리 세션·`X-Bluadio-Stream-Token`·즉시 자원 해제([audio_input.py](src/bluadio/audio_input.py)), `CaptureStream`/`AudioCaptureBackend`([runtime.py](src/bluadio/runtime.py)), HFP/HSP 게이트웨이 확인([bluez.py](src/bluadio/bluez.py)), 후보 감지·공유 소유권·API 연동([scans.py](src/bluadio/scans.py), [devices.py](src/bluadio/devices.py), [api.py](src/bluadio/api.py), [cli.py](src/bluadio/cli.py)), `tests/fixtures/v1.json` 동기화, `tests/test_audio_input.py` 추가, `tests/test_devices.py` 미지원 기능 검증 갱신. PIN 교환 테스트는 PR #49의 수정본을 유지했다. 동일 헤드셋 전환은 PR 5(D9) 전까지 `409 same_headset_unsupported`로 차단한다. DB 스키마는 `user_version=7` 유지, 원음 및 `stream_token` 미저장(`Cache-Control: no-store`).
+- 독립 리뷰 주요 수정:
+  - **P1 #1**: `PipeWireCaptureStream`에 `self._pending: deque[bytes]`를 도입해 `stdout.read(4096)`에 복수 프레임이 들어와도 2..N번째 프레임을 유실하지 않도록 수정(`test_pipewire_capture_stream_preserves_all_multiframe_reads`).
+  - **P2 #2**: `handle_stream()` 조기 종료 경로에서 `close_code`만 기록하고 `finally:`가 `stream.close()` 및 `_finalize()`를 먼저 실행해 지연된 클라이언트가 S-D8 자원 해제를 막지 않도록 수정.
+  - **P2 #3**: `create_session()`이 `await has_source()` 직후 `stop_event`/세션 잔존 여부를 재검사해 죽은 `201` 응답을 방지(`test_audio_input_create_race_and_concurrent_duplicate_rid`).
+  - **P2 #4**: `_next_deadline()`에서 `stop_event`가 설정된 세션을 제외해 종료 중 `delay=0.0` busy-spin 제거.
+  - **P2 #5**: `handle_stream()`의 `on_error()`가 `stop_event` 설정 이후 오탐 `audio_input.error: "disconnected"` 발행을 차단.
+  - **P2 #6**: `DeviceManager.tick()`에서 `is_maintenance()` 시 `audio_input.stop_all("maintenance")` 호출.
+  - **P2 #7**: `_adapter_busy_for_ops()`로 캡처 중 일반 등록/연결/해제/재연결을 차단·지연하고, `disconnect()`·`_can_disconnect_link()`·`delete()`에서 `audio_input` 소유권을 확인·정리 대기.
+  - **P3**: `Graph.source()`의 `object.serial is not None` 및 `Graph.source_linked()`의 `source.device is not None` 필수화, `_fail()` 재진입 방지, `read_frame()`의 `pw-cat` 조기 종료 감지, `abort_waiting()` 무발행 롤백, `_pending_ai_requests`/`IntegrityError` 동시 중복 `409 request_conflict`, `stop_session()`/`stop_all_wait()` 타임아웃(`EXIT_TIMEOUT_S + 2.0`) 및 세션 철회 시 `unauthorized` 대기 정리.
+- PR #50 후속 검토에서 WebSocket 연결 실패·취소 시 장치와 어댑터 점유를 해제하도록 수정했다. 캡처 중에는 최초 승인한 장치 경로, 주소, 프로필과 노드가 모두 일치해야 한다. 종료된 세션의 요청을 다시 보내면 같은 장치에서 새 캡처가 진행 중이어도 기존 세션에는 `stopped`를 반환한다.
+- 최종 검증 결과 (`bluadio-check-tmp:latest`, Python 3.14.11, non-root `nobody`, `bluadio` shim):
+  - `ruff format --check .`: **83 files already formatted**
+  - `ruff check .`: **All checks passed**
+  - `mypy --platform linux src`: **Success: no issues found in 30 source files**
+  - `pytest -p no:cacheprovider -q`: **519 passed in 34.44s** (0 failed)
+- 미검증 범위 및 비차단 메모: 실제 PipeWire/WirePlumber HFP/HSP 하드웨어(`pw-cat` `PIPEWIRE_PROPS`/`--target`/`bluez5.source-loopback`), `lag_exceeded` 큐 초과 직접 단언, `disconnect()` 실패 후 `latest_users`의 `audio_input` 통합, 실제 PipeWire 초기 덤프에서 소스 전환 검증, `hass-bluadio` `H-D7`·`H-D8` 연동 및 `v1.json` 동기화.
+
 ### D1–D9 추가 회귀 시험
 
 - [ ] D1–D2 — 재생 중 다른 장치의 재연결 예약, 사용자의 연결 해제, 반복 단절과 BlueZ 조회 실패를 각각 재현한다. 이전 연결의 배터리 보고가 늦게 도착해도 새 연결의 0%를 보존한다.

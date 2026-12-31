@@ -15,6 +15,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .api import Control
+from .audio_capture import PipeWireCaptureBackend
 from .ble_bluez import BleBlueZ
 from .bluez import BlueZ
 from .discovery import addresses, advertise
@@ -194,6 +195,10 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
             radio = BlueZ()
             ble_radio = BleBlueZ()
             hid_backend = LinuxHidEvdevBackend()
+            audio_input_backend = PipeWireCaptureBackend(
+                lambda a: radio.paths.get(a),
+                radio.has_audio_gateway,
+            )
 
             def origins() -> list[str]:
                 session = store.session()
@@ -243,6 +248,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                     ble=ble_radio,
                     devices=radio,
                     hid=hid_backend,
+                    audio_input=audio_input_backend,
                 ),
                 stop,
                 path,

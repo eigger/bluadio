@@ -120,6 +120,15 @@ class Control:
                     if isinstance(runtime.devices, BlueZ)
                     else None
                 ),
+                audio_input_backend=runtime.audio_input,
+                is_speaker_playing=lambda sid: bool(
+                    self.proxy
+                    and any(
+                        v.get("speaker_id") == sid
+                        and v.get("status") in ("active", "draining")
+                        for v in self.proxy.book.live()
+                    )
+                ),
                 epoch=self.epoch,
             )
         if self.proxy:
@@ -355,6 +364,8 @@ class Control:
             capabilities.append("ble_proxy")
         if self.devices:
             capabilities.extend(["bluetooth_devices", "battery", "avrcp", "hid_input"])
+            if self.devices.audio_input_backend is not None:
+                capabilities.append("audio_input")
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
@@ -587,6 +598,14 @@ class Control:
             return await self.devices.handle_ws(
                 r, authorized=lambda: self.authorized(r)
             )
+        if r.path.startswith("/v1/audio-input/sessions/") and r.path.endswith(
+            "/stream"
+        ):
+            return await self.devices.handle_audio_input_stream(
+                r,
+                r.match_info["id"],
+                authorized=lambda: self.authorized(r),
+            )
         b: dict = {}
         try:
             if r.method in ("POST", "PUT"):
@@ -597,6 +616,30 @@ class Control:
                 return error(401, "unauthorized")
             method = r.method
             ident = r.match_info.get("id", "")
+            if r.path == "/v1/audio-input/sessions" and method == "POST":
+                res = await self.devices.create_audio_input_session(b)
+                if not self.authorized(r) or not self.session:
+                    await self.devices.stop_audio_input_session(
+                        res["session_id"], reason="unauthorized"
+                    )
+                    return error(401, "unauthorized")
+                return web.json_response(
+                    res, status=201, headers={"Cache-Control": "no-store"}
+                )
+            if r.path.startswith("/v1/audio-input/sessions/"):
+                if r.path.endswith("/mute") and method == "POST":
+                    res = await self.devices.mute_audio_input_session(ident, b)
+                    if not self.authorized(r) or not self.session:
+                        return error(401, "unauthorized")
+                    return web.json_response(res)
+                if method == "DELETE":
+                    res = await self.devices.stop_audio_input_session(
+                        ident, reason="stopped"
+                    )
+                    if not self.authorized(r) or not self.session:
+                        return error(401, "unauthorized")
+                    return web.json_response(res)
+                raise Fault("not_found", 404)
             if r.path == "/v1/devices":
                 if method == "GET":
                     return web.json_response(self.devices.list_devices())
@@ -900,6 +943,14 @@ class Control:
         app.router.add_put("/v1/devices/{id}/config", self.devices_http)
         app.router.add_post("/v1/devices/{id}/learn", self.devices_http)
         app.router.add_delete("/v1/devices/{id}/learn", self.devices_http)
+        app.router.add_post("/v1/audio-input/sessions", self.devices_http)
+        app.router.add_get(
+            "/v1/audio-input/sessions/{id}/stream",
+            self.devices_http,
+            allow_head=False,
+        )
+        app.router.add_delete("/v1/audio-input/sessions/{id}", self.devices_http)
+        app.router.add_post("/v1/audio-input/sessions/{id}/mute", self.devices_http)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
         return app

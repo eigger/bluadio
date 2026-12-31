@@ -1187,7 +1187,8 @@
       "bluetooth_devices",
       "battery",
       "avrcp",
-      "hid_input"
+      "hid_input",
+      "audio_input"
     ],
     "http": {
       "POST /v1/scans (devices)": {
@@ -1221,7 +1222,8 @@
                 "audio_output": "connected",
                 "battery": "available",
                 "avrcp": "connected",
-                "hid_input": "unsupported"
+                "hid_input": "unsupported",
+                "audio_input": "unsupported"
               },
               "capabilities": [
                 "audio_output",
@@ -1255,6 +1257,16 @@
                 "recovery": null,
                 "learning": false
               },
+              "audio_input": {
+                "state": "idle",
+                "session_id": null,
+                "sample_rate": 16000,
+                "channels": 1,
+                "format": "pcm_s16le",
+                "frame_ms": 20,
+                "frame_bytes": 640,
+                "max_duration_s": 30.0
+              },
               "battery": {
                 "percentage": 80,
                 "source": "bluez_battery1",
@@ -1284,7 +1296,8 @@
             "audio_output": "connected",
             "battery": "available",
             "avrcp": "connected",
-            "hid_input": "unsupported"
+            "hid_input": "unsupported",
+            "audio_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1317,6 +1330,16 @@
             "permission_state": "ok",
             "recovery": null,
             "learning": false
+          },
+          "audio_input": {
+            "state": "idle",
+            "session_id": null,
+            "sample_rate": 16000,
+            "channels": 1,
+            "format": "pcm_s16le",
+            "frame_ms": 20,
+            "frame_bytes": 640,
+            "max_duration_s": 30.0
           },
           "battery": {
             "percentage": 80,
@@ -1376,7 +1399,8 @@
             "audio_output": "connected",
             "battery": "available",
             "avrcp": "connected",
-            "hid_input": "unsupported"
+            "hid_input": "unsupported",
+            "audio_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1410,6 +1434,16 @@
             "recovery": null,
             "learning": false
           },
+          "audio_input": {
+            "state": "idle",
+            "session_id": null,
+            "sample_rate": 16000,
+            "channels": 1,
+            "format": "pcm_s16le",
+            "frame_ms": 20,
+            "frame_bytes": 640,
+            "max_duration_s": 30.0
+          },
           "battery": {
             "percentage": 80,
             "source": "bluez_battery1",
@@ -1439,7 +1473,8 @@
             "audio_output": "disconnected",
             "battery": "unavailable",
             "avrcp": "disconnected",
-            "hid_input": "unsupported"
+            "hid_input": "unsupported",
+            "audio_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1472,6 +1507,16 @@
             "permission_state": "ok",
             "recovery": null,
             "learning": false
+          },
+          "audio_input": {
+            "state": "idle",
+            "session_id": null,
+            "sample_rate": 16000,
+            "channels": 1,
+            "format": "pcm_s16le",
+            "frame_ms": 20,
+            "frame_bytes": 640,
+            "max_duration_s": 30.0
           },
           "battery": {
             "percentage": null,
@@ -1508,7 +1553,8 @@
             "audio_output": "connected",
             "battery": "available",
             "avrcp": "connected",
-            "hid_input": "unsupported"
+            "hid_input": "unsupported",
+            "audio_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1541,6 +1587,16 @@
             "permission_state": "ok",
             "recovery": null,
             "learning": false
+          },
+          "audio_input": {
+            "state": "idle",
+            "session_id": null,
+            "sample_rate": 16000,
+            "channels": 1,
+            "format": "pcm_s16le",
+            "frame_ms": 20,
+            "frame_bytes": 640,
+            "max_duration_s": 30.0
           },
           "battery": {
             "percentage": 80,
@@ -1587,6 +1643,52 @@
           "status": "cancelled"
         }
       },
+      "POST /v1/audio-input/sessions": {
+        "body": {
+          "request_id": "00000000-0000-4000-8000-000000000050",
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "max_duration_s": 30
+        },
+        "status": 201,
+        "response": {
+          "session_id": "00000000-0000-4000-8000-000000000051",
+          "device_id": "00000000-0000-4000-8000-000000000020",
+          "adapter_id": "adapter-demo",
+          "status": "waiting",
+          "stream_token": "demo-ephemeral-token",
+          "sample_rate": 16000,
+          "channels": 1,
+          "format": "pcm_s16le",
+          "frame_ms": 20,
+          "frame_bytes": 640,
+          "max_duration_s": 30.0,
+          "expires_in_s": 10.0,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021"
+        }
+      },
+      "GET /v1/audio-input/sessions/{session_id}/stream": {
+        "body": null,
+        "status": 101,
+        "response": null
+      },
+      "DELETE /v1/audio-input/sessions/{session_id}": {
+        "body": null,
+        "status": 200,
+        "response": {
+          "session_id": "00000000-0000-4000-8000-000000000051",
+          "status": "stopped"
+        }
+      },
+      "POST /v1/audio-input/sessions/{session_id}/mute": {
+        "body": {
+          "muted": true
+        },
+        "status": 200,
+        "response": {
+          "session_id": "00000000-0000-4000-8000-000000000051",
+          "status": "stopped"
+        }
+      },
       "GET /v1/devices/events": {
         "body": null,
         "status": 101,
@@ -1624,7 +1726,8 @@
             "audio_output": "connected",
             "battery": "available",
             "avrcp": "connected",
-            "hid_input": "unsupported"
+            "hid_input": "unsupported",
+            "audio_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1657,6 +1760,16 @@
             "permission_state": "ok",
             "recovery": null,
             "learning": false
+          },
+          "audio_input": {
+            "state": "idle",
+            "session_id": null,
+            "sample_rate": 16000,
+            "channels": 1,
+            "format": "pcm_s16le",
+            "frame_ms": 20,
+            "frame_bytes": 640,
+            "max_duration_s": 30.0
           },
           "battery": {
             "percentage": 80,
@@ -1711,7 +1824,8 @@
             "audio_output": "connected",
             "battery": "available",
             "avrcp": "connected",
-            "hid_input": "unsupported"
+            "hid_input": "unsupported",
+            "audio_input": "unsupported"
           },
           "capabilities": [
             "audio_output",
@@ -1744,6 +1858,16 @@
             "permission_state": "ok",
             "recovery": null,
             "learning": false
+          },
+          "audio_input": {
+            "state": "idle",
+            "session_id": null,
+            "sample_rate": 16000,
+            "channels": 1,
+            "format": "pcm_s16le",
+            "frame_ms": 20,
+            "frame_bytes": 640,
+            "max_duration_s": 30.0
           },
           "battery": {
             "percentage": 80,
@@ -1818,6 +1942,43 @@
           "action": "press",
           "connection_epoch": "00000000-0000-4000-8000-000000000021"
         }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 11,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "audio_input.started",
+        "data": {
+          "session_id": "00000000-0000-4000-8000-000000000051",
+          "sample_rate": 16000,
+          "channels": 1,
+          "format": "pcm_s16le",
+          "frame_ms": 20,
+          "frame_bytes": 640,
+          "connection_epoch": "00000000-0000-4000-8000-000000000021"
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 12,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "audio_input.error",
+        "data": {
+          "session_id": "00000000-0000-4000-8000-000000000051",
+          "error_code": "source_missing",
+          "connection_epoch": "00000000-0000-4000-8000-000000000021"
+        }
+      },
+      {
+        "stream_id": "00000000-0000-4000-8000-000000000030",
+        "sequence": 13,
+        "device_id": "00000000-0000-4000-8000-000000000020",
+        "type": "audio_input.stopped",
+        "data": {
+          "session_id": "00000000-0000-4000-8000-000000000051",
+          "reason": "stopped",
+          "connection_epoch": "00000000-0000-4000-8000-000000000021"
+        }
       }
     ],
     "errors": [
@@ -1850,7 +2011,7 @@
         "response": {
           "error_code": "unsupported_feature",
           "retryable": false,
-          "recovery": "Supported features in this build: audio_output, battery, avrcp, hid_input."
+          "recovery": "Supported features in this build: audio_output, battery, avrcp, hid_input, audio_input."
         }
       },
       {
@@ -1904,6 +2065,29 @@
           "error_code": "requester_required",
           "retryable": false,
           "recovery": "Provide stream_id from GET /v1/devices/events so learned input is delivered only to the requester."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "source_unavailable",
+          "retryable": false,
+          "recovery": "Connect the headset HFP/HSP source profile and retry."
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "session_in_use",
+          "retryable": false
+        }
+      },
+      {
+        "status": 409,
+        "response": {
+          "error_code": "same_headset_unsupported",
+          "retryable": false,
+          "recovery": "Stop playback on this headset/adapter before starting microphone capture. Same-headset A2DP-to-HFP switching is not enabled in this build."
         }
       },
       {
