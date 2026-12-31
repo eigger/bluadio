@@ -18,7 +18,7 @@ from aiohttp import web
 
 from .audio_capture import DEFAULT_MAX_DURATION_S
 from .audio_input import AudioInputManager
-from .avrcp import MEDIA_INPUT_SOURCES, AvrcpManager
+from .avrcp import MEDIA_INPUT_SOURCES, AvrcpManager, quantize_volume
 from .battery import BatteryMonitor
 from .bluez import AUDIO_INPUT_UUIDS, AVRCP_UUIDS, BATTERY_SERVICE, HID_UUIDS, SINK
 from .hid import (
@@ -541,7 +541,7 @@ class DeviceManager:
     def _public(self, rec: _DeviceRecord) -> dict:
         battery = self.battery.get(rec.device_id)
         attr_status, attr_reason = self.avrcp.get_attribution(rec.device_id)
-        avrcp_vol = self.avrcp.get_volume(rec.device_id)
+        avrcp_vol = self._volume_status(rec)
         hid_state = self._hid_status(rec)
         ai_state = self.audio_input.device_status(rec.device_id)
         ts = self.profiles.get(rec.device_id)
@@ -2692,6 +2692,81 @@ class DeviceManager:
             self._emit(device_id, "avrcp.command", ev)
         return ev
 
+    def _volume_status(self, rec: _DeviceRecord) -> dict:
+        probe = getattr(self.backend, "can_write_device_volume", None)
+        supported = bool(
+            rec.connected
+            and rec.connection_epoch
+            and "avrcp" in rec.enabled_features
+            and not self.profiles.is_transitioning(rec.device_id)
+            and probe
+            and probe(rec.adapter_id, rec.address)
+        )
+        self.avrcp.set_write_support(rec.device_id, supported)
+        return self.avrcp.get_volume(rec.device_id)
+
+    def mark_mpv_volume(self, adapter: str, address: str) -> None:
+        rec = self._find_by_addr(adapter, address)
+        if rec:
+            self.avrcp.mark_mpv(rec.device_id)
+
+    async def set_device_volume(
+        self, lease: dict, address: str, args: dict, valid: Callable[[], bool]
+    ) -> None:
+        adapter = lease["adapter_id"]
+        rec = self._find_by_addr(adapter, address)
+        if rec is None or rec.device_key != lease["device_key"]:
+            raise Fault("route_mismatch", 412)
+        did = rec.device_id
+        epoch = args["connection_epoch"]
+
+        def current() -> bool:
+            return (
+                valid()
+                and self.has_session()
+                and not self.is_maintenance()
+                and self._records.get(did) is rec
+                and rec.connected
+                and rec.connection_epoch == epoch
+                and rec.speaker_id in (None, lease["speaker_id"])
+                and "avrcp" in rec.enabled_features
+                and not self.profiles.is_transitioning(did)
+            )
+
+        require(current(), "route_mismatch", 412)
+        status = self._volume_status(rec)
+        require(status["connection_epoch"] == epoch, "route_mismatch", 412)
+        self.avrcp.can_switch_axis(
+            did,
+            target_axis="device",
+            effective_volume_preserved=valid(),  # lease, track and MPV gain unchanged
+        )
+        raw = quantize_volume(args["volume"])
+        writer = getattr(self.backend, "write_device_volume", None)
+        if writer is None:
+            raise Fault("volume_axis_locked", 409)
+
+        def before_write() -> None:
+            require(current(), "route_mismatch", 412)
+            self.record_avrcp_target_volume(
+                did, connection_epoch=epoch, volume=args["volume"]
+            )
+
+        actual = None
+        try:
+            readback = await writer(
+                adapter, address, raw, valid=current, before_write=before_write
+            )
+            require(current(), "outcome_unknown", 409)
+            require(
+                type(readback) is int and 0 <= readback <= 127, "outcome_unknown", 409
+            )
+            actual = readback
+        finally:
+            self.avrcp.finish_write(did, epoch, actual)
+        if actual != raw:
+            raise Fault("volume_changed", 409)
+
     def record_avrcp_target_volume(
         self,
         device_id: str,
@@ -2931,6 +3006,17 @@ class DeviceManager:
     # WebSocket event stream
 
     def _emit(self, device_id: str | None, event_type: str, data: dict) -> None:
+        if (
+            event_type == "avrcp.volume_changed"
+            and device_id in self._records
+            and device_id is not None
+        ):
+            state = self._volume_status(self._records[device_id])
+            data = {
+                **data,
+                "write_enabled": state["write_enabled"],
+                "volume_axis": state["volume_axis"],
+            }
         dropped = False
         for ws, client in list(self._clients.items()):
             if len(client.queue) >= DEVICE_WS_QUEUE_SIZE:

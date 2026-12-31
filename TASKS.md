@@ -544,7 +544,7 @@ M1–M5 검증 기록
 ### S-D3 · S-D4 진행 기록 (PR 2, 독립 리뷰 `APPROVE` · 실기기/H-D3·H-D4 미완료)
 
 - 브랜치 `feat/bluetooth-avrcp-d3-d4` (기준 `692fe89`, `feat/bluetooth-devices-d1-d2` 위 스택 PR). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 3건, P2 5건, P3 5건) → 2차 최종 확인 **`APPROVE`** 판정.
-- 변경 범위: AVRCP 명령 발신 판정·`MediaTransport1.Volume` 상태 머신([avrcp.py](src/bluadio/avrcp.py)), `DeviceBackend` 확장([runtime.py](src/bluadio/runtime.py)), `Media1.RegisterPlayer`/`UnregisterPlayer`·MPRIS `Properties`·`Volume` 신호 및 tombstone([bluez.py](src/bluadio/bluez.py)), 어댑터별 참조 카운트·이벤트·`media_input_source` 연동([devices.py](src/bluadio/devices.py), [scans.py](src/bluadio/scans.py), [api.py](src/bluadio/api.py)), `tests/fixtures/v1.json` 동기화, `tests/test_avrcp.py` 및 `tests/test_avrcp_bluez.py` 추가. **절대 볼륨 쓰기는 검증 전까지 기본 비활성(`write_enabled=False`, `volume_axis="mpv"`)으로 유지한다.**
+- 변경 범위: AVRCP 명령 발신 판정·`MediaTransport1.Volume` 상태 머신([avrcp.py](src/bluadio/avrcp.py)), `DeviceBackend` 확장([runtime.py](src/bluadio/runtime.py)), `Media1.RegisterPlayer`/`UnregisterPlayer`·MPRIS `Properties`·`Volume` 신호 및 tombstone([bluez.py](src/bluadio/bluez.py)), 어댑터별 참조 카운트·이벤트·`media_input_source` 연동([devices.py](src/bluadio/devices.py), [scans.py](src/bluadio/scans.py), [api.py](src/bluadio/api.py)), `tests/fixtures/v1.json` 동기화, `tests/test_avrcp.py` 및 `tests/test_avrcp_bluez.py` 추가. 장치 음량 쓰기는 아래 PR #53에서 추가했다.
 - 독립 리뷰 주요 수정:
   - **P1 #1**: `BlueZ.avrcp_uncertain`·`DeviceManager._avrcp_dirty`를 `RegisterPlayer` 대기 전에 기록하고, BlueZ `owner` 변경 가드 및 취소/타임아웃 후 `UnregisterPlayer` 재시도를 보장해 `/org/bluadio/mpris` 잔류(절전 방해) 차단.
   - **P1 #2**: 볼륨 전용 쓰기 뒤 물리 음소거 변경 및 음소거 전용 쓰기 뒤 물리 볼륨 변경을 반향으로 삼키지 않도록 분기 분리, 전송 무효화 시 `pending_echo`/`target_*` 초기화.
@@ -623,3 +623,8 @@ M1–M5 검증 기록
 
 - 서비스 전역 차단을 제거했다. 등록 또는 설정에서 장치별 전환을 허용한 뒤 재생 임대를 반환하고 일시정지를 확인한 요청만 전환한다. 별도 마이크 사용에는 전환 동의가 필요 없다.
 - 실기기에서는 A2DP 복구, 사용자의 정지 의도 보존, 다른 장치로 출력되지 않는지 확인한다.
+
+### PR #53 장치 음량 조절
+
+- 기존 재생 명령에서 `device_volume` 지원 여부와 연결 세대를 확인한다. 사용자가 선택한 축에만 쓰고 대상이 모호하거나 결과가 불확실하면 재시도하지 않는다.
+- 독립 D-Bus의 모의 BlueZ에서 쓰기와 재조회를 시험했다. 실기기에서는 낮은 음량부터 물리 버튼 경합, 재연결과 음소거 유지 여부를 확인한다.

@@ -139,6 +139,8 @@ class Control:
                 self.proxy.on_adapters = self._on_adapters
             if self.devices:
                 self.proxy.device_busy = self.devices.busy_adapters
+                self.proxy.set_device_volume = self.devices.set_device_volume
+                self.proxy.mark_mpv_volume = self.devices.mark_mpv_volume
             if self.ble:
                 self.proxy.ble_audio_allowed = self.ble.audio_allowed
                 self.proxy.ble_role = self.ble.adapter_role
@@ -365,6 +367,8 @@ class Control:
             capabilities.append("ble_proxy")
         if self.devices:
             capabilities.extend(["bluetooth_devices", "battery", "avrcp", "hid_input"])
+            if callable(getattr(self.devices.backend, "write_device_volume", None)):
+                capabilities.append("device_volume")
             if self.devices.audio_input_backend is not None:
                 capabilities.append("audio_input")
             if self.devices.profile_backend is not None:

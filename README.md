@@ -49,6 +49,12 @@ Use a headset with A2DP output and an HFP/HSP microphone. The host needs PipeWir
 
 To turn switching off, end capture and set `same_headset_switching` to `false` in the device configuration. Pairing is preserved.
 
+## Bluetooth device volume
+
+Volume commands use MPV by default. To change the speaker’s own level, enable AVRCP on the registered device. During playback, check for `device_volume` in `GET /v1/state` and `avrcp_volume.write_enabled` on the device. Start low because the speaker may retain this level.
+
+On the current playback lease, send `volume_set` with `args` such as `{"volume_axis":"device","volume":0.1,"connection_epoch":"current connection value"}`. Use the device reading as the starting point. MPV gain and mute stay unchanged. Omit `volume_axis` on the next command to adjust MPV. After a `202` response, check `command.finished` and the device state. If the outcome is unknown, refresh the state before taking any further action.
+
 ## Recovery and removal
 
 - Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures run `~/.local/bin/bluadio logs`.

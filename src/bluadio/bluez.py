@@ -446,6 +446,8 @@ class BlueZ:
         elif from_added or from_snapshot:
             raw = None
             available = False
+        elif prev is not None:
+            raw, available = prev["raw_volume"], prev["available"]
         else:
             return
         prev_dev_changed = (
@@ -471,11 +473,156 @@ class BlueZ:
             "available": available,
             "seq": seq,
             "active": True,
+            "state": None
+            if "State" in invalid
+            else values.get(
+                "State",
+                None
+                if from_snapshot or from_added
+                else prev.get("state")
+                if prev
+                else None,
+            ),
+            "uuid": None
+            if "UUID" in invalid
+            else str(values["UUID"]).lower()
+            if "UUID" in values
+            else prev.get("uuid")
+            if prev
+            else None,
         }
         if not from_snapshot:
             if prev_dev_changed and prev is not None:
                 self._emit_volume_transition(prev["device"], before_old, seq)
             self._emit_volume_transition(device_path, before, seq)
+
+    def can_write_device_volume(self, adapter_id: str, address: str) -> bool:
+        root = self.paths.get(adapter_id)
+        if not root or not self.owner:
+            return False
+        matches = []
+        for path, row in self.volumes.items():
+            device = self.devices.get(row.get("device") or "", {})
+            if (
+                device.get("Adapter") == root
+                and str(device.get("Address", "")).upper() == address.upper()
+                and device.get("Connected") is True
+                and row.get("active", True)
+                and row.get("uuid") == SOURCE
+                and row.get("state") == "active"
+            ):
+                matches.append((path, row))
+        return len(matches) == 1 and matches[0][1].get("available") is True
+
+    @staticmethod
+    def _write_volume_target(
+        objects: dict, root: str, address: str
+    ) -> tuple[str, str, int] | None:
+        devices = []
+        for path, interfaces in objects.items():
+            device = interfaces.get(DEVICE, {})
+            if (
+                device.get("Adapter") is not None
+                and device["Adapter"].value == root
+                and device.get("Address") is not None
+                and str(device["Address"].value).upper() == address.upper()
+                and device.get("Connected") is not None
+                and device["Connected"].value is True
+            ):
+                devices.append(path)
+        if len(devices) != 1:
+            return None
+        matches = []
+        for path, interfaces in objects.items():
+            media = interfaces.get(MEDIA, {})
+            if (
+                media.get("Device") is not None
+                and media["Device"].value == devices[0]
+                and media.get("UUID") is not None
+                and str(media["UUID"].value).lower() == SOURCE
+                and media.get("State") is not None
+                and media["State"].value == "active"
+            ):
+                matches.append((path, media.get("Volume")))
+        if len(matches) != 1:
+            return None
+        path, volume = matches[0]
+        if (
+            volume is None
+            or volume.signature != "q"
+            or type(volume.value) is not int
+            or not 0 <= volume.value <= AVRCP_MAX_RAW
+        ):
+            return None
+        return devices[0], path, volume.value
+
+    async def write_device_volume(
+        self,
+        adapter_id: str,
+        address: str,
+        raw_volume: int,
+        *,
+        valid: Callable[[], bool],
+        before_write: Callable[[], None],
+    ) -> int:
+        require(type(raw_volume) is int and 0 <= raw_volume <= AVRCP_MAX_RAW)
+        root, owner = self.paths.get(adapter_id), self.owner
+        require(
+            bool(root and owner and self.bus and self.bus.connected),
+            "adapter_unavailable",
+            409,
+        )
+        assert root is not None
+        seq = self._signal_seq
+        objects = await self.objects()
+        target = self._write_volume_target(objects, root, address)
+        require(
+            self.owner == owner and self.paths.get(adapter_id) == root and valid(),
+            "disconnected",
+            409,
+        )
+        require(
+            target is not None and self._signal_seq == seq, "avrcp_unavailable", 409
+        )
+        assert target is not None
+        device_path, transport_path, _ = target
+        before_write()
+        require(
+            self.owner == owner and self.paths.get(adapter_id) == root and valid(),
+            "disconnected",
+            409,
+        )
+        try:
+            await self.call(
+                transport_path,
+                DBUS + ".Properties",
+                "Set",
+                "ssv",
+                [MEDIA, "Volume", Variant("q", raw_volume)],
+                dest=owner,
+            )
+            if self.owner != owner or self.paths.get(adapter_id) != root or not valid():
+                raise Fault("outcome_unknown", 409)
+            after_seq = self._signal_seq
+            after = await self.objects()
+            current = self._write_volume_target(after, root, address)
+            if (
+                self.owner != owner
+                or self.paths.get(adapter_id) != root
+                or not valid()
+                or self._signal_seq != after_seq
+                or current is None
+                or current[:2] != (device_path, transport_path)
+            ):
+                raise Fault("outcome_unknown", 409)
+            self._record_volume(transport_path, props(after[transport_path][MEDIA]))
+            return current[2]
+        except (TimeoutError, asyncio.CancelledError):
+            raise Fault("outcome_unknown", 409) from None
+        except Fault as exc:
+            if exc.code == "outcome_unknown":
+                raise
+            raise Fault("outcome_unknown", 409) from exc
 
     def avrcp_volume_snapshot(self, adapter_id: str, address: str) -> dict | None:
         root = self.paths.get(adapter_id)
