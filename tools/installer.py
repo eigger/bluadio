@@ -1,5 +1,6 @@
 """Fill install.sh with what it may trust. Signed releases use the same feed and
-public keys as the packaged build. An unsigned beta accepts one exact file."""
+public keys as the packaged build. An unsigned beta accepts one exact
+file for each processor."""
 
 import re
 from pathlib import Path
@@ -35,10 +36,10 @@ def stable(trust: dict, version: str) -> str:
     return render(trust | {"feed": f"{RELEASES}v{version}/"})
 
 
-def beta(
-    version: str, arch: str, size: int, unpacked: int, checksum: str, feed: str = ""
-) -> str:
-    pin = f"{version} {arch} {size} {unpacked} {checksum}"
-    if not re.fullmatch(PIN, pin):
+def beta(version: str, assets: list[dict], feed: str = "") -> str:
+    """One line for each processor."""
+    fields = ("arch", "size", "unpacked", "sha256")
+    pins = [" ".join([version, *(str(a[f]) for f in fields)]) for a in assets]
+    if not pins or not all(re.fullmatch(PIN, pin) for pin in pins):
         raise ValueError("Only a beta may be installed without a signature")
-    return fill(FEED=feed or f"{RELEASES}v{version}/", PIN=pin)
+    return fill(FEED=feed or f"{RELEASES}v{version}/", PIN="\n".join(pins))

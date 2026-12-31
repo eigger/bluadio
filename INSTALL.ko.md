@@ -4,7 +4,7 @@
 
 ## 한 줄 설치와 제거
 
-64비트 ARM의 Debian 13, Raspberry Pi OS 13(trixie), Ubuntu 24.04 이상에서 사용한다. Debian 12에서는 아무것도 바꾸지 않고 멈춘다. 오디오 세션 사용자로 SSH 접속해 붙여 넣는다. git이나 저장소 복제는 필요 없다.
+64비트 ARM(arm64) 또는 Intel/AMD(amd64)의 Debian 13, Raspberry Pi OS 13(trixie), Ubuntu 24.04 이상에서 사용한다. Debian 12에서는 아무것도 바꾸지 않고 멈춘다. 오디오 세션 사용자로 SSH 접속해 붙여 넣는다. git이나 저장소 복제는 필요 없다.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
