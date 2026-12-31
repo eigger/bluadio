@@ -1829,23 +1829,32 @@ async def test_device_volume_command_is_scoped_and_never_falls_back(lab):
         assert p.command(sid, b) == receipt
         return p.book.request(b["request_id"])
 
-    assert (await send(2, 0.5))["status"] == "succeeded"
+    assert (await send(2, 0.5))["error_code"] == "volume_axis_locked"
+    assert (await send(3, 40 / 127))["status"] == "succeeded"
+    assert writes == []
+    assert (await send(4, 0.5))["status"] == "succeeded"
     assert writes == [("onboard", address, 64)]
     assert p.speaker(sid)["volume"] == initial
     status = manager.get_device(did)["avrcp_volume"]
     assert status["write_enabled"] and status["volume_axis"] == "device"
     assert status["raw_volume"] == 64
-    assert (await send(3, 0.5, uid()))["error_code"] == "route_mismatch"
-    assert (await send(4, 1))["error_code"] == "outcome_unknown"
+    assert (await send(5, 0.5, uid()))["error_code"] == "route_mismatch"
+    assert (await send(6, 1))["error_code"] == "outcome_unknown"
     rec.enabled_features = []
-    assert (await send(5, 0.5))["status"] == "failed"
+    assert (await send(7, 0.5))["status"] == "failed"
     assert len(writes) == 2
     x.radio.command.assert_not_awaited()
     assert p.book.valid(lid)
-    b = command(grant, 6, "volume_set")
-    b["args"] = {"volume": 0.3}
-    p.command(sid, b)
-    await p.work[lid]
+    for n, target in [(8, 0.3), (9, initial), (10, 0.3)]:
+        b = command(grant, n, "volume_set")
+        b["args"] = {"volume": target}
+        p.command(sid, b)
+        await p.work[lid]
+        if n == 8:
+            assert p.book.request(b["request_id"])["error_code"] == "volume_axis_locked"
+        if n < 10:
+            x.radio.command.assert_not_awaited()
+            assert p.speaker(sid)["volume"] == initial
     x.radio.command.assert_awaited_once()
     assert p.speaker(sid)["volume"] == 0.3
     assert manager.get_device(did)["avrcp_volume"]["volume_axis"] == "mpv"

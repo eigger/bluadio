@@ -2736,12 +2736,17 @@ class DeviceManager:
         require(current(), "route_mismatch", 412)
         status = self._volume_status(rec)
         require(status["connection_epoch"] == epoch, "route_mismatch", 412)
+        raw = quantize_volume(args["volume"])
+        selecting = status["volume_axis"] != "device"
         self.avrcp.can_switch_axis(
             did,
             target_axis="device",
-            effective_volume_preserved=valid(),  # lease, track and MPV gain unchanged
+            effective_volume_preserved=not selecting or raw == status["raw_volume"],
         )
-        raw = quantize_volume(args["volume"])
+        if selecting:
+            # Selecting a control must never itself change either gain.
+            self.avrcp.finish_write(did, epoch, raw)
+            return
         writer = getattr(self.backend, "write_device_volume", None)
         if writer is None:
             raise Fault("volume_axis_locked", 409)

@@ -53,7 +53,7 @@ A2DP 출력과 HFP/HSP 마이크를 모두 지원하는 헤드셋에서 사용�
 
 기본 음량 조절은 MPV를 사용합니다. 장치 자체 음량을 바꾸려면 등록한 장치에서 AVRCP를 켜고 재생 중 `GET /v1/state`의 `device_volume` 지원 여부와 장치의 `avrcp_volume.write_enabled`를 확인하세요. 장치 음량은 다음 재생에도 남을 수 있으므로 낮은 값부터 시작하세요.
 
-연동 클라이언트는 기존 재생 임대의 `volume_set` 명령에 `args`로 `{"volume_axis":"device","volume":0.1,"connection_epoch":"현재 연결 값"}`을 보냅니다. 장치의 현재 값을 기준으로 조절하세요. MPV 음량과 음소거는 유지됩니다. 다음 명령에서 `volume_axis`를 생략하면 MPV를 조절합니다. `202` 응답 후 `command.finished`와 장치 상태를 확인하세요. 결과가 불명확하면 명령을 반복하지 말고 상태를 새로 읽으세요.
+연동 클라이언트는 기존 재생 임대의 `volume_set` 명령에 `args`로 `{"volume_axis":"device","volume":0.1,"connection_epoch":"현재 연결 값"}`을 보냅니다. 처음에는 예시 값 대신 현재 `avrcp_volume.volume`을 보내 장치를 선택합니다. 이때 양쪽 음량은 그대로 유지됩니다. 성공 후 같은 제어 대상과 연결 값으로 원하는 음량을 보냅니다. MPV로 돌아갈 때는 `volume_axis`를 생략하고 현재 `speaker.volume`을 보낸 뒤 다음 명령에서 조절하세요. 선택과 동시에 음량을 바꾸면 `volume_axis_locked`로 거절합니다. 음소거는 유지됩니다. `202` 응답 후 `command.finished`와 장치 상태를 확인하세요. 결과가 불명확하면 명령을 반복하지 말고 상태를 새로 읽으세요.
 
 ## 복구와 제거
 

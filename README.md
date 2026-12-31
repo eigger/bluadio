@@ -53,7 +53,7 @@ To turn switching off, end capture and set `same_headset_switching` to `false` i
 
 Volume commands use MPV by default. To change the speaker’s own level, enable AVRCP on the registered device. During playback, check for `device_volume` in `GET /v1/state` and `avrcp_volume.write_enabled` on the device. Start low because the speaker may retain this level.
 
-On the current playback lease, send `volume_set` with `args` such as `{"volume_axis":"device","volume":0.1,"connection_epoch":"current connection value"}`. Use the device reading as the starting point. MPV gain and mute stay unchanged. Omit `volume_axis` on the next command to adjust MPV. After a `202` response, check `command.finished` and the device state. If the outcome is unknown, refresh the state before taking any further action.
+On the current playback lease, send `volume_set` with `args` such as `{"volume_axis":"device","volume":0.1,"connection_epoch":"current connection value"}`. First select the device by sending its current `avrcp_volume.volume` in place of the example value. This selection leaves both gains unchanged. Wait for success before sending a new level with the same axis and epoch. To return to MPV, send the current `speaker.volume` with `volume_axis` omitted, then adjust it on the next command. A different level during selection returns `volume_axis_locked`. Mute stays unchanged. After a `202` response, check `command.finished` and the device state. If the outcome is unknown, refresh the state before taking any further action.
 
 ## Recovery and removal
 

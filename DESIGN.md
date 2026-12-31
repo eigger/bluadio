@@ -424,7 +424,7 @@ HA의 프록시 설정에 ‘Bluetooth 프록시 사용’ 옵션을 둔다. 같
 
 `avrcp.py`에서 Media1.RegisterPlayer로 MPRIS 플레이어를 등록하고 기존 세션 플레이어와의 경합 및 발신 경로 식별 가능성을 먼저 검증한다. play, pause, play_pause, stop, next, previous 중 수신한 명령만 전달한다. 발신이 불분명하면 장치 이벤트와 제어를 모두 억제한다. HA 제어 모드에서도 서비스가 MPV 명령을 중복 실행하지 않는다. HID와 겹치는 미디어 키는 장치별로 한 입력원만 선택한다.
 
-`device_volume`을 제공하는 서비스에서만 `volume_set`의 `args.volume_axis`에 `device`와 현재 `args.connection_epoch`를 지정해 장치 음량을 조절할 수 있다. 생략하거나 `mpv`를 지정하면 기존 소프트웨어 음량을 조절한다. 각 명령은 한쪽 이득만 변경한다. `speaker.volume`은 MPV 이득, `avrcp_volume.volume`은 장치 보고값이며 축을 바꿀 때 한쪽 값을 다른 쪽으로 복사하지 않는다. 활성 재생 임대와 단일 A2DP 전송을 확인한 뒤 MediaTransport1.Volume을 한 번만 쓴다. 기존 MPV 이득과 장치 이득 중 사용자 조절 축을 하나로 고정한다. 실효 음량을 보존할 수 없으면 전환을 거절한다. 반올림 오차와 자체 쓰기 반향을 걸러내고 시스템 기본 볼륨은 변경하지 않는다.
+`device_volume`을 제공하는 서비스에서만 `volume_set`의 `args.volume_axis`에 `device`와 현재 `args.connection_epoch`를 지정해 장치 음량을 조절할 수 있다. 생략하거나 `mpv`를 지정하면 기존 소프트웨어 음량을 조절한다. 제어 대상을 변경할 때는 새 대상의 현재 값을 보내야 하며 선택 요청 자체는 쓰기를 수행하지 않는다. 다른 값은 `volume_axis_locked`로 거절한다. 이후 각 명령은 한쪽 이득만 변경한다. `speaker.volume`은 MPV 이득, `avrcp_volume.volume`은 장치 보고값이며 축을 바꿀 때 한쪽 값을 다른 쪽으로 복사하지 않는다. 활성 재생 임대와 단일 A2DP 전송을 확인한 뒤 MediaTransport1.Volume을 한 번만 쓴다. 기존 MPV 이득과 장치 이득 중 사용자 조절 축을 하나로 고정한다. 실효 음량을 보존할 수 없으면 전환을 거절한다. 반올림 오차와 자체 쓰기 반향을 걸러내고 시스템 기본 볼륨은 변경하지 않는다.
 
 ### D5–D6 HID
 

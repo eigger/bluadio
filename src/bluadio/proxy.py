@@ -89,6 +89,7 @@ class Proxy:
             Callable[[dict, str, dict, Callable[[], bool]], Awaitable[None]] | None
         ) = None
         self.mark_mpv_volume: Callable[[str, str], None] | None = None
+        self.device_volume_leases: set[str] = set()
         self.device_busy: Callable[[], set[str]] | None = None
         self.ble_audio_allowed: Callable[[str], bool] | None = None
         self.ble_role: Callable[[str], str] | None = None
@@ -497,6 +498,14 @@ class Proxy:
         )
 
     def released(self, lid: str) -> None:
+        if lid in self.device_volume_leases:
+            self.device_volume_leases.discard(lid)
+            lease = self.book.get(lid)
+            route = self.db.execute(
+                "SELECT address FROM routes WHERE sid=?", (lease["speaker_id"],)
+            ).fetchone()
+            if route and self.mark_mpv_volume:
+                self.mark_mpv_volume(lease["adapter_id"], route[0])
         self.book.released(lid)
         self.disconnecting.discard(lid)
         self.announcements.pop(lid, None)
@@ -956,6 +965,8 @@ class Proxy:
             mode = args.get("sound_mode", "Flat" if cmd == "play_url" else None)
             require(isinstance(mode, str) and mode in FILTERS)
         if cmd == "play_url":
+            if lid in self.device_volume_leases and "volume" in args:
+                require(args["volume"] == s["volume"], "volume_axis_locked", 409)
             options = WIRED if lease["adapter_id"].startswith("pw-") else CODECS
             require(args.get("output_preference", "auto") in ("auto", *options))
             require(type(args.get("hold_at_end", False)) is bool)
@@ -1176,6 +1187,17 @@ class Proxy:
 
                 require(current_track(), "volume_axis_locked", 409)
                 await self.set_device_volume(lease, address, args, current_track)
+                self.device_volume_leases.add(lid)
+            elif cmd == "volume_set" and lid in self.device_volume_leases:
+                # Hand control back at the observed MPV level, without a gain write.
+                require(
+                    args["volume"] == self.speaker(sid)["volume"],
+                    "volume_axis_locked",
+                    409,
+                )
+                self.device_volume_leases.discard(lid)
+                if self.mark_mpv_volume:
+                    self.mark_mpv_volume(a, address)
             elif cmd != "connect":
                 assert audio
                 require(valid(), "lease_expired", 409)
@@ -1207,6 +1229,7 @@ class Proxy:
                     }
                 )
                 if cmd in ("play_url", "volume_set") and self.mark_mpv_volume:
+                    self.device_volume_leases.discard(lid)
                     self.mark_mpv_volume(a, address)
             state.update(current())
             self.emit("speaker.updated", self.speaker(sid))
@@ -1229,7 +1252,13 @@ class Proxy:
             if (
                 (
                     cmd == "announce"
-                    or (cmd == "volume_set" and args.get("volume_axis") == "device")
+                    or (
+                        cmd == "volume_set"
+                        and (
+                            args.get("volume_axis") == "device"
+                            or code == "volume_axis_locked"
+                        )
+                    )
                     or (cmd == "seek" and code in ("seek_range", "seek_failed"))
                 )
                 and valid()
