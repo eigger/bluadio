@@ -62,10 +62,14 @@ class AudioInputManager:
         clock: Callable[[], float],
         emit_event: Callable[[str, str, dict], None],
         backend: AudioCaptureBackend | None = None,
+        on_stream_started: Callable[[str, str], None] | None = None,
+        on_session_finalized: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.clock = clock
         self._emit_event = emit_event
         self.backend = backend
+        self.on_stream_started = on_stream_started
+        self.on_session_finalized = on_session_finalized
         self._sessions: dict[str, _CaptureSession] = {}
         self._by_device: dict[str, str] = {}
         self._by_adapter: dict[str, str] = {}
@@ -184,6 +188,10 @@ class AudioInputManager:
                     "connection_epoch": sess.connection_epoch,
                 },
             )
+            if self.on_session_finalized is not None:
+                self.on_session_finalized(
+                    sess.device_id, sess.session_id, sess.stop_reason
+                )
         sess.done_event.set()
         self._schedule_wake()
 
@@ -198,6 +206,14 @@ class AudioInputManager:
         if sess.state == "waiting":
             # Unclaimed sessions have no running stream task; finalize immediately.
             self._finalize(sess, reason)
+
+    @staticmethod
+    def validate_duration(max_duration_s: float) -> None:
+        require(
+            MIN_DURATION_S <= max_duration_s <= MAX_DURATION_CAP_S,
+            "invalid_argument",
+            422,
+        )
 
     async def create_session(
         self,
@@ -215,11 +231,7 @@ class AudioInputManager:
                 409,
                 recovery="Audio input capture backend is unavailable on this host.",
             )
-        require(
-            MIN_DURATION_S <= max_duration_s <= MAX_DURATION_CAP_S,
-            "invalid_argument",
-            422,
-        )
+        self.validate_duration(max_duration_s)
         require(
             device_id not in self._by_device and adapter_id not in self._by_adapter,
             "busy",
@@ -400,6 +412,8 @@ class AudioInputManager:
                 return ws
 
             self._schedule_wake()
+            if self.on_stream_started is not None:
+                self.on_stream_started(sess.device_id, sess.session_id)
             self._emit_event(
                 sess.device_id,
                 "audio_input.started",

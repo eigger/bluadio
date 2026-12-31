@@ -121,6 +121,7 @@ class Control:
                     else None
                 ),
                 audio_input_backend=runtime.audio_input,
+                profile_backend=runtime.profile_switch,
                 is_speaker_playing=lambda sid: bool(
                     self.proxy
                     and any(
@@ -366,6 +367,8 @@ class Control:
             capabilities.extend(["bluetooth_devices", "battery", "avrcp", "hid_input"])
             if self.devices.audio_input_backend is not None:
                 capabilities.append("audio_input")
+            if self.devices.profile_backend is not None:
+                capabilities.append("output_recovery")
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
@@ -660,6 +663,11 @@ class Control:
                 if method == "DELETE":
                     return web.json_response(self.devices.cancel_learn(ident))
                 return web.json_response(self.devices.learn(ident, b))
+            if r.path.endswith("/restore-output") and method == "POST":
+                res = await self.devices.restore_output(ident, b)
+                if not self.authorized(r) or not self.session:
+                    return error(401, "unauthorized")
+                return web.json_response(res)
             if method == "GET":
                 return web.json_response(self.devices.get_device(ident))
             if method == "DELETE":
@@ -943,6 +951,7 @@ class Control:
         app.router.add_put("/v1/devices/{id}/config", self.devices_http)
         app.router.add_post("/v1/devices/{id}/learn", self.devices_http)
         app.router.add_delete("/v1/devices/{id}/learn", self.devices_http)
+        app.router.add_post("/v1/devices/{id}/restore-output", self.devices_http)
         app.router.add_post("/v1/audio-input/sessions", self.devices_http)
         app.router.add_get(
             "/v1/audio-input/sessions/{id}/stream",

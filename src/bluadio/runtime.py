@@ -192,6 +192,18 @@ class AudioCaptureBackend(Protocol):
     ) -> CaptureStream: ...
 
 
+class ProfileBackend(Protocol):
+    async def current_profile(self, adapter_id: str, address: str) -> dict: ...
+    async def switch_profile(
+        self,
+        adapter_id: str,
+        address: str,
+        target_profile: str,
+        *,
+        valid: Callable[[], bool],
+    ) -> dict: ...
+
+
 @dataclass(frozen=True)
 class Runtime:
     store: Store
@@ -207,6 +219,7 @@ class Runtime:
     devices: DeviceBackend | None = None
     hid: HidBackend | None = None
     audio_input: AudioCaptureBackend | None = None
+    profile_switch: ProfileBackend | None = None
 
 
 class Database:
