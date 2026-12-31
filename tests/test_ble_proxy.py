@@ -1677,3 +1677,226 @@ async def test_r11_quarantine_uses_readonly_status_without_repeating_disconnect(
         await client.close()
         await server.close()
         db.db.close()
+
+
+async def test_r13_ws_reconnect_during_grace_cleanup_waits_for_cleanup(tmp_path):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    approved = "11:22:33:44:55:66"
+    service.ble.disconnect_grace_s = 0.05
+    try:
+        r_cfg = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "enabled": True,
+                "adapters": {
+                    "bt-adapter1": {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [
+                            {"address": approved, "address_type": "public"}
+                        ],
+                    }
+                },
+            },
+        )
+        assert r_cfg.status == 200
+        assert "bt-adapter1" in service.ble.scanning
+
+        r_conn = await client.post(
+            server.make_url("/v1/ble/connections"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "adapter_id": "bt-adapter1",
+                "address": approved,
+                "address_type": "public",
+            },
+        )
+        assert r_conn.status == 201
+
+        order: list[str] = []
+        stop_entered = asyncio.Event()
+        release_stop = asyncio.Event()
+
+        async def gated_stop_scan(aid):
+            order.append("stop_scan_start")
+            stop_entered.set()
+            await release_stop.wait()
+            order.append("stop_scan_done")
+            ble_backend.observers.pop(aid, None)
+
+        async def async_disconnect(aid, addr):
+            await asyncio.sleep(0.02)
+            order.append("disconnect_done")
+            return True
+
+        async def tracked_start_scan(aid, mode, observe):
+            order.append("start_scan")
+            ble_backend.observers[aid] = observe
+
+        ble_backend.stop_scan = gated_stop_scan
+        ble_backend.disconnect = async_disconnect
+        ble_backend.start_scan = tracked_start_scan
+
+        async with client.ws_connect(
+            server.make_url("/v1/ble/events"), headers=headers, ssl=pin
+        ) as ws:
+            snap0 = await ws.receive_json()
+            assert snap0["type"] == "ble.snapshot"
+
+        # Wait until grace expired and cleanup_all is paused in stop_scan.
+        await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+
+        async def _reconnect():
+            async with client.ws_connect(
+                server.make_url("/v1/ble/events"), headers=headers, ssl=pin
+            ) as ws2:
+                return await ws2.receive_json()
+
+        ws_task = asyncio.create_task(_reconnect())
+        await asyncio.sleep(0.05)
+
+        # Must NOT cancel cleanup or start scanning again before cleanup finishes.
+        assert not ws_task.done()
+        assert "start_scan" not in order
+
+        release_stop.set()
+        snap = await asyncio.wait_for(ws_task, timeout=2.0)
+        assert snap["type"] == "ble.snapshot"
+        assert snap["data"]["connections"] == []
+        assert service.ble.grace_expired is False
+        assert "bt-adapter1" in service.ble.scanning
+        assert not service.ble.connections
+        assert service.ble.state()["adapters"][0]["slots_free"] == 1
+        assert order == [
+            "stop_scan_start",
+            "stop_scan_done",
+            "disconnect_done",
+            "start_scan",
+        ]
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()
+
+
+async def test_r14_late_connect_after_quarantined_disconnect_does_not_repeat_disconnect(
+    tmp_path,
+):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    approved = "11:22:33:44:55:66"
+    cfg_payload = {
+        "enabled": True,
+        "adapters": {
+            "bt-adapter1": {
+                "role": "dual",
+                "scan_mode": "active",
+                "connect_enabled": True,
+                "max_slots": 1,
+                "approved_devices": [{"address": approved, "address_type": "public"}],
+            }
+        },
+    }
+    try:
+        for final_connected_state in (None, False):
+            r_cfg = await client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json=cfg_payload,
+            )
+            assert r_cfg.status == 200
+
+            connect_entered = asyncio.Event()
+            release_connect = asyncio.Event()
+            disconnect_calls = 0
+            is_connected_calls: list[tuple[str, str]] = []
+            connected_state: list[bool | None] = [final_connected_state]
+
+            async def delayed_connect(
+                aid,
+                addr,
+                addr_type,
+                timeout_s,
+                pair,
+                on_disc,
+                on_sc,
+                valid=None,
+            ):
+                connect_entered.set()
+                await release_connect.wait()
+                return {"mtu": 23, "paired": False, "services_resolved": True}
+
+            async def uncertain_disconnect(aid, addr):
+                nonlocal disconnect_calls
+                disconnect_calls += 1
+                return False
+
+            async def readonly_is_connected(aid, addr):
+                is_connected_calls.append((aid, addr.upper()))
+                return connected_state[0]
+
+            ble_backend.connect = delayed_connect
+            ble_backend.disconnect = uncertain_disconnect
+            ble_backend.is_connected = readonly_is_connected
+
+            connect_task = asyncio.create_task(
+                client.post(
+                    server.make_url("/v1/ble/connections"),
+                    headers=headers,
+                    ssl=pin,
+                    json={
+                        "request_id": str(uuid4()),
+                        "adapter_id": "bt-adapter1",
+                        "address": approved,
+                        "address_type": "public",
+                    },
+                )
+            )
+            await asyncio.wait_for(connect_entered.wait(), timeout=2.0)
+
+            # Option OFF triggers Disconnect while Connect is still awaiting reply.
+            r_off = await client.put(
+                server.make_url("/v1/ble/config"),
+                headers=headers,
+                ssl=pin,
+                json={"enabled": False, "adapters": {}},
+            )
+            assert r_off.status == 200
+            assert disconnect_calls == 1
+            assert service.ble.quarantined
+            assert service.ble.slots
+
+            # Late Connect reply arrives now: must NOT repeat Disconnect.
+            release_connect.set()
+            r_conn = await asyncio.wait_for(connect_task, timeout=2.0)
+            assert r_conn.status == 409
+            assert (await r_conn.json())["error_code"] == "stale_handle"
+            assert disconnect_calls == 1
+            assert len(is_connected_calls) >= 1
+
+            if final_connected_state is None:
+                assert service.ble.quarantined
+                assert service.ble.slots
+                # Release before next loop iteration.
+                connected_state[0] = False
+                service.ble.enabled = True
+                await service.ble.refresh_adapters()
+                assert not service.ble.quarantined
+                assert not service.ble.slots
+            else:
+                assert not service.ble.quarantined
+                assert not service.ble.slots
+    finally:
+        await client.close()
+        await server.close()
+        db.db.close()

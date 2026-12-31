@@ -444,4 +444,8 @@ M1–M5 검증 기록
   - R10: `BleProxy._connect_valid()`가 승인·역할·`connect_enabled`·유지보수·유예 만료·세대 변경을 모두 검사하고 `BleBackend.connect(..., valid=...)` 호출 전후로 재확인한다. `BleBlueZ.connect()`에서도 `Device1.Connect` 직전(일반 연결 및 페어링 직후)에 `valid()`를 재검사해 무효 상태에서 `Connect` 호출 0회를 보장한다(`test_r10_connect_rechecks_valid_before_device_connect`, `test_r10_bluez_connect_skips_dbus_connect_when_valid_becomes_false`).
   - R11: `BleBlueZ._lookup_device()`와 읽기 전용 `is_connected()`를 추가해 `disconnect()` 중 조회 `Fault`/`TimeoutError` 발생 시 소유권과 격리를 유지하고 `False`를 반환하도록 수정했다. `BleProxy.refresh_adapters()`는 불명확한 `Disconnect`를 반복하지 않고 읽기 전용 `is_connected()`로 해제 확정(`False`) 또는 어댑터 제거 시에만 슬롯을 반환한다(`test_r11_quarantine_uses_readonly_status_without_repeating_disconnect`, `test_r11_bluez_disconnect_lookup_fault_keeps_ownership_and_readonly_check`).
   - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **436 passed in 25.46s**.
-- [ ] **3차 독립 리뷰 대기**: R09–R12 수정분에 대한 별도 세션 재검토가 남아 있다.
+- [x] **3차 독립 리뷰 결함 수정(PR #40, R13–R14)**:
+  - R13: 유예 대기 타이머(`grace_task`)와 실제 정리 작업(`cleanup_task`)의 수명주기를 분리했다. `_cancel_grace()`는 대기 타이머만 취소하며, 재접속(`handle_ws`)·설정 변경(`apply_config`)·종료(`stop`)는 `_wait_cleanup()`으로 진행 중인 정리가 끝난 뒤에만 새 세션/스캔을 활성화한다(`test_r13_ws_reconnect_during_grace_cleanup_waits_for_cleanup`).
+  - R14: `_close_handle()`이 진행 중인 정리 태스크를 `self.closing`으로 공유하도록 하고, 늦은 `Connect` 응답이 이미 격리되었거나 닫힌 연결에서 도착하면 `Disconnect`를 반복하지 않고 `_check_quarantined_handle()`의 읽기 전용 `is_connected()`로 상태 확인 및 격리 유지/해제만 수행하도록 수정했다(`test_r14_late_connect_after_quarantined_disconnect_does_not_repeat_disconnect`).
+  - Linux Docker 비-root 검증: `ruff format --check .`, `ruff check .`, `mypy src`, `pytest -q` **438 passed in 26.09s**.
+- [ ] **4차 독립 리뷰 대기**: R13–R15 수정분에 대한 별도 세션 재검토가 남아 있다.

@@ -124,7 +124,9 @@ class BleProxy:
         self.clients: dict[
             web.WebSocketResponse, tuple[asyncio.Queue, asyncio.Queue, asyncio.Task]
         ] = {}
+        self.closing: dict[str, asyncio.Task[bool]] = {}
         self.grace_task: asyncio.Task | None = None
+        self.cleanup_task: asyncio.Task | None = None
         self.grace_expired = False
         self.closed = False
 
@@ -400,14 +402,7 @@ class BleProxy:
         for h, q in list(self.quarantined.items()):
             aid = q["adapter_id"]
             if aid in new_map and new_map[aid].get("available"):
-                connected_state: bool | None = None
-                with suppress(Exception):
-                    connected_state = await asyncio.wait_for(
-                        self.backend.is_connected(aid, q["address"]), timeout=5.0
-                    )
-                if connected_state is False:
-                    self.quarantined.pop(h, None)
-                    self._release_slot(aid, h)
+                await self._check_quarantined_handle(h, aid, q["address"])
         await self._reconcile_scans()
 
     async def _reconcile_scans(self) -> None:
@@ -495,6 +490,7 @@ class BleProxy:
                 "approved_devices": approved,
             }
 
+        await self._wait_cleanup()
         was_enabled = self.enabled
         self.enabled = bool(enabled)
         self.config = normalized
@@ -584,6 +580,7 @@ class BleProxy:
 
     async def stop(self) -> None:
         self.closed = True
+        await self._wait_cleanup()
         await self.cleanup_all(close_sockets=True)
         with suppress(Exception):
             await self.backend.close()
@@ -593,21 +590,41 @@ class BleProxy:
             return
         if self.grace_task and not self.grace_task.done():
             return
+        if self.cleanup_task and not self.cleanup_task.done():
+            return
 
-        async def _expire() -> None:
+        async def _wait_grace() -> None:
             try:
                 await asyncio.sleep(self.disconnect_grace_s)
                 if not self.clients and not self.closed:
                     self.grace_expired = True
                     self.generation += 1
-                    await self.cleanup_all(close_sockets=False)
+                    self._start_grace_cleanup()
             except asyncio.CancelledError:
                 return
             finally:
                 if self.grace_task is asyncio.current_task():
                     self.grace_task = None
 
-        self.grace_task = asyncio.create_task(_expire())
+        self.grace_task = asyncio.create_task(_wait_grace())
+
+    def _start_grace_cleanup(self) -> None:
+        if self.cleanup_task and not self.cleanup_task.done():
+            return
+
+        async def _run_cleanup() -> None:
+            try:
+                await self.cleanup_all(close_sockets=False)
+            finally:
+                if self.cleanup_task is asyncio.current_task():
+                    self.cleanup_task = None
+
+        self.cleanup_task = asyncio.create_task(_run_cleanup())
+
+    async def _wait_cleanup(self) -> None:
+        task = self.cleanup_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            await asyncio.shield(task)
 
     def _cancel_grace(self) -> None:
         current = asyncio.current_task()
@@ -619,6 +636,7 @@ class BleProxy:
         ws = web.WebSocketResponse(heartbeat=30, timeout=2)
         await ws.prepare(r)
         self._cancel_grace()
+        await self._wait_cleanup()
         if self.grace_expired and self.enabled and not self.closed:
             self.grace_expired = False
             await self._reconcile_scans()
@@ -668,6 +686,7 @@ class BleProxy:
 
         sender = asyncio.create_task(_sender())
         self.clients[ws] = (ctrl_q, adv_q, sender)
+        self._cancel_grace()
         try:
             async for _ in ws:
                 await ws.close(code=1008)
@@ -909,25 +928,14 @@ class BleProxy:
                 valid=_connect_valid,
             )
             if not _connect_valid():
-                if handle not in self.connections:
-                    disconnected = False
-                    with suppress(Exception):
-                        disconnected = bool(
-                            await asyncio.shield(
-                                asyncio.wait_for(
-                                    self.backend.disconnect(adapter_id, address),
-                                    timeout=5.0,
-                                )
-                            )
-                        )
-                    if disconnected:
-                        self.quarantined.pop(handle, None)
-                        self._release_slot(adapter_id, handle)
-                    else:
-                        self.quarantined[handle] = {
-                            "adapter_id": adapter_id,
-                            "address": address,
-                        }
+                if closing_task := self.closing.get(handle):
+                    await asyncio.shield(closing_task)
+                if handle in self.quarantined:
+                    await self._check_quarantined_handle(handle, adapter_id, address)
+                    raise Fault("stale_handle", 409)
+                if handle in self.connections:
+                    raise Fault("stale_handle", 409)
+                await self._check_quarantined_handle(handle, adapter_id, address)
                 raise Fault("stale_handle", 409)
             if pair and not conn["known_paired_before"] and result.get("paired"):
                 self.store.add_ble_bond(adapter_id, address)
@@ -977,53 +985,86 @@ class BleProxy:
             self._finish_idempotent(rid, fp, error="gatt_failed", status=409)
             raise Fault("gatt_failed", 409) from None
 
+    async def _check_quarantined_handle(
+        self, handle: str, adapter_id: str, address: str
+    ) -> bool:
+        connected_state: bool | None = None
+        with suppress(Exception):
+            connected_state = await asyncio.wait_for(
+                self.backend.is_connected(adapter_id, address), timeout=5.0
+            )
+        if connected_state is False:
+            self.quarantined.pop(handle, None)
+            self._release_slot(adapter_id, handle)
+            return True
+        self.quarantined[handle] = {"adapter_id": adapter_id, "address": address}
+        self.slots.setdefault(adapter_id, set()).add(handle)
+        return False
+
     async def _close_handle(self, handle: str) -> bool:
+        existing = self.closing.get(handle)
+        if existing is not None:
+            return await asyncio.shield(existing)
         c = self.connections.pop(handle, None)
         if not c:
             return False
         adapter_id = c["adapter_id"]
         address = c["address"]
         was_started = bool(c["connected"] or c.get("connect_started"))
-        disconnected = not was_started
-        for char_handle in list(c["notifying"]):
-            with suppress(Exception):
-                await asyncio.shield(
-                    asyncio.wait_for(
-                        self.backend.stop_notify(adapter_id, address, char_handle),
-                        timeout=2.0,
-                    )
-                )
-        c["notifying"].clear()
-        if was_started:
-            with suppress(Exception):
-                disconnected = bool(
-                    await asyncio.shield(
-                        asyncio.wait_for(
-                            self.backend.disconnect(adapter_id, address),
-                            timeout=5.0,
+
+        async def _run_close() -> bool:
+            try:
+                disconnected = not was_started
+                for char_handle in list(c["notifying"]):
+                    with suppress(Exception):
+                        await asyncio.shield(
+                            asyncio.wait_for(
+                                self.backend.stop_notify(
+                                    adapter_id, address, char_handle
+                                ),
+                                timeout=2.0,
+                            )
                         )
+                c["notifying"].clear()
+                if was_started:
+                    with suppress(Exception):
+                        disconnected = bool(
+                            await asyncio.shield(
+                                asyncio.wait_for(
+                                    self.backend.disconnect(adapter_id, address),
+                                    timeout=5.0,
+                                )
+                            )
+                        )
+                if disconnected:
+                    self.quarantined.pop(handle, None)
+                    self._release_slot(adapter_id, handle)
+                else:
+                    # Keep the slot isolated until disconnect is confirmed or adapter removed.
+                    self.quarantined[handle] = {
+                        "adapter_id": adapter_id,
+                        "address": address,
+                    }
+                if was_started:
+                    self._emit_control(
+                        "ble.connection",
+                        {
+                            "connection_handle": handle,
+                            "session_generation": c["generation"],
+                            "adapter_id": adapter_id,
+                            "connected": False,
+                            "mtu": c["mtu"],
+                            "services_changed": False,
+                        },
+                        adapter_id,
                     )
-                )
-        if disconnected:
-            self.quarantined.pop(handle, None)
-            self._release_slot(adapter_id, handle)
-        else:
-            # Keep the slot isolated until disconnect is confirmed or adapter removed.
-            self.quarantined[handle] = {"adapter_id": adapter_id, "address": address}
-        if was_started:
-            self._emit_control(
-                "ble.connection",
-                {
-                    "connection_handle": handle,
-                    "session_generation": c["generation"],
-                    "adapter_id": adapter_id,
-                    "connected": False,
-                    "mtu": c["mtu"],
-                    "services_changed": False,
-                },
-                adapter_id,
-            )
-        return disconnected
+                return disconnected
+            finally:
+                self.closing.pop(handle, None)
+
+        task = asyncio.create_task(_run_close())
+        self.closing[handle] = task
+        return await asyncio.shield(task)
 
     async def disconnect(self, handle: str, generation: int) -> dict:
         self._get_handle(handle, generation)
