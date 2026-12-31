@@ -505,7 +505,7 @@ M1–M5 검증 기록
 
 ## Bluetooth 장치 확장 (D1–D9, 계획)
 
-[설계](DESIGN.md)의 D1–D9와 [상대 작업표](../hass-bluadio/TASKS.md)의 같은 번호를 함께 진행한다. D1에서 계약을 먼저 맞추고 각 단계의 양쪽 구현 후 공동 검증한다. D4의 쓰기와 D9의 동일 헤드셋 전환은 검증 전까지 비활성화한다.
+[설계](DESIGN.md)의 D1–D9와 [상대 작업표](../hass-bluadio/TASKS.md)의 같은 번호를 함께 진행한다. D1에서 계약을 먼저 맞추고 각 단계의 양쪽 구현 후 공동 검증한다. D9는 장치별 동의와 요청별 일시정지 확인을 요구한다.
 
 - [ ] **S-D1 등록과 계약** — 일반 후보 검색, 페어링 취소, 공유 프로필 잠금, API와 이벤트 스트림을 구현한다. 공동 시험(H-D1) — 구버전 양방향 조합, 중복 등록, 재시작, 미확인 요청, 공유 연결 보호와 양쪽 v1 fixture 일치.
 - [ ] **S-D2 배터리** — Battery1 수명과 변경을 구독한다. 공동 시험(H-D2) — 0%, 100%, 미지원, 연결 해제·복구, 추가 연결 없음.
@@ -597,7 +597,7 @@ M1–M5 검증 기록
 ### S-D9 진행 기록 (PR 5, 독립 리뷰 `APPROVE` · 실기기/H-D9 미완료)
 
 - 브랜치 `feat/bluetooth-profile-recovery-d9` (PR #50 병합 후 `main` `0cb6812`에 리베이스). 구현: Gemini. 독립 리뷰: 구현에 참여하지 않은 별도 읽기 전용 검토자(`research` 서브에이전트)가 1차 `REQUEST_CHANGES`(P1 3건, P2 6건, P3 3건) → 2차 최종 확인 **`APPROVE`** 판정.
-- 변경 범위: 동일 헤드셋 A2DP ↔ HFP 전환 상태 머신·`PipeWireProfileBackend`([profile_switch.py](src/bluadio/profile_switch.py)), `ProfileBackend` 프로토콜([runtime.py](src/bluadio/runtime.py)), 스트림 시작/종료 훅([audio_input.py](src/bluadio/audio_input.py)), 기본 비활성 가드(`allow_same_headset_switching=False`, `same_headset_switching=False`)·`preparing` 선확보·유휴 해제 억제·`POST /v1/devices/{id}/restore-output`·재시작 조정·PR #50 `_active_link_users` 통합([devices.py](src/bluadio/devices.py), [api.py](src/bluadio/api.py), [cli.py](src/bluadio/cli.py)), `tests/fixtures/v1.json` 동기화, `tests/test_profile_recovery.py` 추가(`lag_exceeded` 큐 초과 직접 회귀 시험 포함). DB 스키마는 `user_version=7` 유지.
+- 변경 범위: 동일 헤드셋 A2DP ↔ HFP 전환 상태 머신·`PipeWireProfileBackend`([profile_switch.py](src/bluadio/profile_switch.py)), `ProfileBackend` 프로토콜([runtime.py](src/bluadio/runtime.py)), 스트림 시작/종료 훅([audio_input.py](src/bluadio/audio_input.py)), 장치별 동의(`same_headset_switching`)·`preparing` 선확보·유휴 해제 억제·`POST /v1/devices/{id}/restore-output`·재시작 조정·PR #50 `_active_link_users` 통합([devices.py](src/bluadio/devices.py), [api.py](src/bluadio/api.py), [cli.py](src/bluadio/cli.py)), `tests/fixtures/v1.json` 동기화, `tests/test_profile_recovery.py` 추가(`lag_exceeded` 큐 초과 직접 회귀 시험 포함). DB 스키마는 `user_version=7` 유지.
 - 독립 리뷰 주요 수정:
   - **P1 #1**: `sync()`가 진행 중인 전환(`preparing`/`capturing`/`restoring`, `_op_tasks`, `_restore_tasks`, `audio_input`)을 건너뛰고 `await current_profile()` 이후 `rec` 동일성 및 `state == before_ts`를 재검사하며, `reconcile_after_restart()`를 `was_needs_rec=True`일 때만 실행하도록 수정(P2 #9: 인프로세스 폴링의 `restore_failed` 자동 해제 차단 포함).
   - **P1 #2**: `_persist_transition()` 및 `_restore_after_transition()`/`restore_output()`의 모든 비동기 대기 후 `self._records.get(did) is not rec` 가드로 삭제 후 SQLite 부활 차단(`test_delete_during_restore_does_not_resurrect_device`), `delete()`에서 `_active_link_users(rec)` 검사 및 `_restore_tasks[did]` 취소 대기, `_op_tasks`/`_restore_tasks` 직렬화, `restore_output()`의 `finally` `fut` 정리, `create_audio_input_session()` `CancelledError` 시 추적 태스크 `_spawn_restore()` 실행.
@@ -618,3 +618,8 @@ M1–M5 검증 기록
 - [ ] D3 — 두 장치의 상태 변경과 버튼 명령 순서를 뒤바꾼다. 재생 중인 장치가 하나여도 발신 근거가 없으면 이벤트와 제어가 모두 0건이어야 한다. 마지막 등록 해제 전후의 절전 동작을 비교한다.
 - [ ] D4 — HA 볼륨 변경 직후 물리 버튼 조작, 음소거만 변경, 반향 지연과 순서 역전을 재현한다. 최종 표시가 장치와 일치하고 추가 쓰기가 없어야 한다.
 - [ ] D7–D9 — 프로필 전환 직전·직후 취소, 유휴 정리와의 경합, 캡처 중 단절, A2DP 복구 실패, 복구 요청 중복을 시험한다. 캡처 잔류·다른 장치 출력·사용자 정지 후 재생이 없어야 한다.
+
+### PR #52 동일 헤드셋 사용
+
+- 서비스 전역 차단을 제거했다. 등록 또는 설정에서 장치별 전환을 허용한 뒤 재생 임대를 반환하고 일시정지를 확인한 요청만 전환한다. 별도 마이크 사용에는 전환 동의가 필요 없다.
+- 실기기에서는 A2DP 복구, 사용자의 정지 의도 보존, 다른 장치로 출력되지 않는지 확인한다.

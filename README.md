@@ -39,6 +39,16 @@ Codes expire after ten minutes. Run `~/.local/bin/bluadio enroll` for a new one.
 
 [Playback and audio settings](https://github.com/eigger/hass-bluadio/blob/main/GUIDE.md) · [Host setup and CLI](INSTALL.md)
 
+## Listen and speak on one headset
+
+Use a headset with A2DP output and an HFP/HSP microphone. The host needs PipeWire and WirePlumber. The adapter is reserved during the transition and capture.
+
+1. Register the device or use `PUT /v1/devices/{id}/config` from an integration client. Keep the existing features, include `audio_output` and `audio_input`, and set `same_headset_switching` to `true`. For an update, send a fresh `request_id`, a higher `config_revision`, and the current `reconnect_policy`.
+2. Pause playback and release the output lease. Send a fresh `request_id`, `device_id`, `same_headset: true`, and `pause_confirmed: true` to `POST /v1/audio-input/sessions`. Confirming the pause alone does not release an active lease.
+3. After capture ends, check `output_ready`. If recovery fails, reconnect the original headset and send a fresh `request_id` to `POST /v1/devices/{id}/restore-output` while the state is `restore_failed`. The service never resumes playback automatically.
+
+To turn switching off, end capture and set `same_headset_switching` to `false` in the device configuration. Pairing is preserved.
+
 ## Recovery and removal
 
 - Run `~/.local/bin/bluadio status` and `~/.local/bin/bluadio doctor`. For startup failures run `~/.local/bin/bluadio logs`.

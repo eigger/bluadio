@@ -2186,7 +2186,7 @@
         "response": {
           "error_code": "same_headset_unsupported",
           "retryable": false,
-          "recovery": "Stop playback on this headset/adapter before starting microphone capture. Same-headset A2DP-to-HFP switching is not enabled in this build."
+          "recovery": "Stop playback on this headset/adapter before starting microphone capture. Release the playback lease before retrying."
         }
       },
       {

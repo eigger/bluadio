@@ -3,6 +3,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -57,6 +58,24 @@ async def local_request(socket: Path, action: str) -> None:
         finally:
             writer.close()
             await writer.wait_closed()
+
+
+def _headset_backends(
+    radio: BlueZ,
+) -> tuple[PipeWireCaptureBackend | None, PipeWireProfileBackend | None]:
+    if not shutil.which("pw-dump"):
+        return None, None
+    capture = (
+        PipeWireCaptureBackend(lambda a: radio.paths.get(a), radio.has_audio_gateway)
+        if shutil.which("pw-cat")
+        else None
+    )
+    recovery = (
+        PipeWireProfileBackend(lambda a: radio.paths.get(a))
+        if shutil.which("wpctl")
+        else None
+    )
+    return capture, recovery
 
 
 async def serve(
@@ -196,11 +215,7 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
             radio = BlueZ()
             ble_radio = BleBlueZ()
             hid_backend = LinuxHidEvdevBackend()
-            audio_input_backend = PipeWireCaptureBackend(
-                lambda a: radio.paths.get(a),
-                radio.has_audio_gateway,
-            )
-            profile_backend = PipeWireProfileBackend(lambda a: radio.paths.get(a))
+            audio_input_backend, profile_backend = _headset_backends(radio)
 
             def origins() -> list[str]:
                 session = store.session()
