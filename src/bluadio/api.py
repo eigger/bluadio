@@ -90,6 +90,7 @@ class Control:
                 self.proxy.ble_audio_allowed = self.ble.audio_allowed
                 self.proxy.ble_role = self.ble.adapter_role
                 self.proxy.on_adapters = self.ble.refresh_adapters
+                self.proxy.scans.audio_allowed = self.ble.audio_allowed
             if isinstance(runtime.bluetooth, BlueZ):
                 runtime.bluetooth.shared = self.ble.is_shared
 
@@ -367,10 +368,16 @@ class Control:
             if r.path == "/v1/ble/config":
                 if r.method == "GET":
                     return web.json_response(self.ble.public_config())
-                result = await self.ble.apply_config(
-                    b, authorized=lambda: self.authorized(r)
-                )
+                try:
+                    result = await self.ble.apply_config(
+                        b, authorized=lambda: self.authorized(r)
+                    )
+                except Fault:
+                    if self.proxy:
+                        self.proxy.sync_ble_roles()
+                    raise
                 if self.proxy:
+                    self.proxy.sync_ble_roles()
                     await self.proxy.refresh()
                 return web.json_response(result)
             if r.path == "/v1/ble/connections":

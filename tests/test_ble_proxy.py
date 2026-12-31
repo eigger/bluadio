@@ -4191,3 +4191,192 @@ async def test_r29_intersect_config_all_role_transitions_and_disabled_save_failu
         await client.close()
         await server.close()
         db.db.close()
+
+
+async def test_r31_disabled_role_save_failure_blocks_classic_scan_and_new_audio_lease_immediately(
+    tmp_path,
+):
+    db, ble_backend, service, server, client, pin, headers = await _setup_ble_service(
+        tmp_path
+    )
+    assert service.proxy is not None
+    assert service.session is not None
+    bridge_id = db.identity()
+    controller_id = service.session.controller
+    approved = "11:22:33:44:55:66"
+    scan_calls: list[str] = []
+
+    async def counting_scan(adapter_id, obs):
+        scan_calls.append(adapter_id)
+        await asyncio.Event().wait()
+
+    service.proxy.radio.scan = counting_scan
+
+    sid = str(uuid4())
+    route_id = str(uuid4())
+    dev_key = "cd" * 32
+    with db.db:
+        db.db.execute(
+            "INSERT INTO routes VALUES(?,?,?,?,1)",
+            (
+                sid,
+                dev_key,
+                json.dumps(
+                    {
+                        "speaker_id": sid,
+                        "device_key": dev_key,
+                        "adapter_id": "bt-adapter1",
+                        "route_id": route_id,
+                        "bond_state": "paired",
+                        "name_revision": 1,
+                        "device_name": "Speaker",
+                        "display_name": None,
+                        "name": "Speaker",
+                        "connection": "disconnected",
+                        "keep_connected": False,
+                        "playback": "idle",
+                        "volume": 0.5,
+                        "muted": False,
+                        "error_code": None,
+                        "lease_id": None,
+                        "generation": None,
+                        "command_seq": None,
+                    }
+                ),
+                "AA:BB:CC:DD:EE:31",
+            ),
+        )
+    try:
+        await service.proxy.refresh()
+        assert service.state()["adapters"][0]["available"] is True
+
+        # Enable dual mode first.
+        r_on = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "enabled": True,
+                "adapters": {
+                    "bt-adapter1": {
+                        "role": "dual",
+                        "scan_mode": "active",
+                        "connect_enabled": True,
+                        "max_slots": 1,
+                        "approved_devices": [
+                            {"address": approved, "address_type": "public"}
+                        ],
+                    }
+                },
+            },
+        )
+        assert r_on.status == 200
+
+        # Induce SQLite write failure and switch role to disabled.
+        db.db.execute("PRAGMA query_only=ON")
+        r_fail = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "enabled": True,
+                "adapters": {
+                    "bt-adapter1": {
+                        "role": "disabled",
+                        "scan_mode": "active",
+                        "connect_enabled": False,
+                        "max_slots": 1,
+                        "approved_devices": [],
+                    }
+                },
+            },
+        )
+        assert r_fail.status == 503
+        assert (await r_fail.json())["error_code"] == "storage_error"
+
+        # Restore DB writes ONLY so Ledger.acquire tests availability (no proxy.refresh!).
+        db.db.execute("PRAGMA query_only=OFF")
+        assert service.ble.audio_allowed("bt-adapter1") is False
+        adapter_state = service.state()["adapters"][0]
+        assert adapter_state["available"] is False
+        assert adapter_state["error_code"] == "disabled"
+
+        # Repro A: Classic scan MUST be refused immediately with 0 radio.scan calls.
+        r_scan = await client.post(
+            server.make_url("/v1/scans"),
+            headers=headers,
+            ssl=pin,
+            json={"adapter_id": "bt-adapter1"},
+        )
+        assert r_scan.status == 409
+        assert (await r_scan.json())["error_code"] == "adapter_unavailable"
+        assert scan_calls == []
+
+        # Repro B: New audio playback lease MUST be refused immediately with 0 active leases.
+        r_lease = await client.post(
+            server.make_url("/v1/leases"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "lease_id": str(uuid4()),
+                "speaker_id": sid,
+                "device_key": dev_key,
+                "generation": 1,
+                "adapter_id": "bt-adapter1",
+                "controller_id": controller_id,
+                "bridge_id": bridge_id,
+                "purpose": "playback",
+                "route_id": route_id,
+            },
+        )
+        assert r_lease.status == 409
+        assert (await r_lease.json())["error_code"] == "adapter_unavailable"
+        assert service.proxy.book.live() == []
+
+        # Turning BLE proxy OFF restores audio availability for Classic scan and playback lease.
+        r_off = await client.put(
+            server.make_url("/v1/ble/config"),
+            headers=headers,
+            ssl=pin,
+            json={"enabled": False, "adapters": {}},
+        )
+        assert r_off.status == 200
+        assert service.state()["adapters"][0]["available"] is True
+
+        r_scan_ok = await client.post(
+            server.make_url("/v1/scans"),
+            headers=headers,
+            ssl=pin,
+            json={"adapter_id": "bt-adapter1"},
+        )
+        assert r_scan_ok.status == 202
+        scan_id = (await r_scan_ok.json())["scan_id"]
+        await client.delete(
+            server.make_url(f"/v1/scans/{scan_id}"), headers=headers, ssl=pin
+        )
+
+        r_lease_ok = await client.post(
+            server.make_url("/v1/leases"),
+            headers=headers,
+            ssl=pin,
+            json={
+                "request_id": str(uuid4()),
+                "lease_id": str(uuid4()),
+                "speaker_id": sid,
+                "device_key": dev_key,
+                "generation": 2,
+                "adapter_id": "bt-adapter1",
+                "controller_id": controller_id,
+                "bridge_id": bridge_id,
+                "purpose": "playback",
+                "route_id": route_id,
+            },
+        )
+        assert r_lease_ok.status == 201
+        assert len(service.proxy.book.live()) == 1
+    finally:
+        db.db.execute("PRAGMA query_only=OFF")
+        await client.close()
+        await server.close()
+        db.db.close()

@@ -88,6 +88,19 @@ class Proxy:
         self.ble_role: Callable[[str], str] | None = None
         self.on_adapters: Callable[[dict[str, dict]], object] | None = None
 
+    def sync_ble_roles(self) -> None:
+        """Immediately reflect narrowed BLE roles in audio adapter availability."""
+        if not self.ble_audio_allowed:
+            return
+        for a, v in list(self.scans.adapters.items()):
+            if not a.startswith("pw-") and not self.ble_audio_allowed(a):
+                role = self.ble_role(a) if self.ble_role else "disabled"
+                updated = dict(v, available=False, error_code=role or "disabled")
+                if updated != v:
+                    self.scans.adapters[a] = updated
+                    self.emit("adapter.updated", updated)
+                self.scans.pause(a)
+
     def emit(self, kind: str, data: dict) -> None:
         if kind in ("speaker.added", "speaker.updated") and "connection" in data:
             self.told[data["speaker_id"]] = data["connection"]
@@ -306,6 +319,11 @@ class Proxy:
             a
             for a, v in self.scans.adapters.items()
             if v.get("error_code") == "powered_off"
+            and (
+                a.startswith("pw-")
+                or self.ble_audio_allowed is None
+                or self.ble_audio_allowed(a)
+            )
         }
 
     async def wake(self, adapters: set[str]) -> None:
