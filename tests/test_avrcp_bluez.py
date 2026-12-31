@@ -94,6 +94,15 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
                         )
                     )
                 return Message.new_method_return(msg, "a{oa{sa{sv}}}", [objects])
+            if msg.member == "Set":
+                assert (
+                    msg.path == t_path
+                    and msg.interface == "org.freedesktop.DBus.Properties"
+                )
+                assert msg.body[:2] == [MEDIA, "Volume"]
+                assert msg.body[2].signature == "q"
+                objects[t_path][MEDIA]["Volume"] = msg.body[2]
+                return Message.new_method_return(msg)
             if msg.member == "RegisterPlayer":
                 if unsupported_media[0]:
                     return Message.new_error(
@@ -114,6 +123,19 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
         assert (
             snap is not None and snap["raw_volume"] == 64 and snap["available"] is True
         )
+
+        assert not radio.can_write_device_volume(aid, d_addr)
+        objects[t_path][MEDIA]["State"] = Variant("s", "active")
+        await radio.adapters()
+        assert radio.can_write_device_volume(aid, d_addr)
+        assert (
+            await radio.write_device_volume(
+                aid, d_addr, 47, valid=lambda: True, before_write=lambda: None
+            )
+            == 47
+        )
+        assert calls.count("Set") == 1
+        assert radio.avrcp_volume_snapshot(aid, d_addr)["raw_volume"] == 47
 
         # RegisterPlayer / UnregisterPlayer.
         assert await radio.register_avrcp_player(aid) is True
@@ -603,3 +625,78 @@ async def test_bluez_media1_volume_review_regressions(monkeypatch):
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+async def test_volume_write_uses_unique_active_transport_and_reads_actual(monkeypatch):
+    from types import SimpleNamespace
+
+    from bluadio.ledger import Fault
+
+    radio = BlueZ()
+    radio.owner = ":1.20"
+    radio.bus = SimpleNamespace(connected=True)
+    radio.paths["adapter"] = "/adapter"
+    objects = {
+        "/device": {
+            DEVICE: {
+                "Adapter": Variant("o", "/adapter"),
+                "Address": Variant("s", "AA:BB"),
+                "Connected": Variant("b", True),
+            }
+        },
+        "/transport": {
+            MEDIA: {
+                "Device": Variant("o", "/device"),
+                "UUID": Variant("s", SOURCE),
+                "State": Variant("s", "active"),
+                "Volume": Variant("q", 42),
+            }
+        },
+    }
+    writes = []
+
+    async def snapshot():
+        return objects
+
+    async def call(path, interface, member, sig="", body=None, dest=BLUEZ, limit=None):
+        assert path == "/transport" and interface == "org.freedesktop.DBus.Properties"
+        assert member == "Set" and sig == "ssv" and dest == ":1.20"
+        writes.append(body[2].value)
+        objects["/transport"][MEDIA]["Volume"] = Variant("q", 51)
+        return []
+
+    radio.devices["/device"] = {
+        "Adapter": "/adapter",
+        "Address": "AA:BB",
+        "Connected": True,
+    }
+    radio._record_volume(
+        "/transport",
+        {"Device": "/device", "UUID": SOURCE, "State": "active", "Volume": 42},
+        from_added=True,
+    )
+    monkeypatch.setattr(radio, "objects", snapshot)
+    monkeypatch.setattr(radio, "call", call)
+    marks = []
+    actual = await radio.write_device_volume(
+        "adapter",
+        "aa:bb",
+        50,
+        valid=lambda: True,
+        before_write=lambda: marks.append("write"),
+    )
+    assert actual == 51 and writes == [50] and marks == ["write"]
+    assert radio.avrcp_volume_snapshot("adapter", "AA:BB")["raw_volume"] == 51
+    objects["/other"] = {MEDIA: dict(objects["/transport"][MEDIA])}
+    try:
+        await radio.write_device_volume(
+            "adapter",
+            "AA:BB",
+            40,
+            valid=lambda: True,
+            before_write=lambda: marks.append("write"),
+        )
+        assert False, "ambiguous transport must fail"
+    except Fault as exc:
+        assert exc.code == "avrcp_unavailable"
+    assert writes == [50] and marks == ["write"]

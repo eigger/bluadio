@@ -3,7 +3,7 @@
 import asyncio
 import json
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
@@ -85,6 +85,11 @@ class Proxy:
         self.missed = 0  # Refreshes in a row that BlueZ did not answer.
         self.ble_shared: Callable[[str, str], bool] | None = None
         self.bond_shared: Callable[[str, str], bool] | None = None
+        self.set_device_volume: (
+            Callable[[dict, str, dict, Callable[[], bool]], Awaitable[None]] | None
+        ) = None
+        self.mark_mpv_volume: Callable[[str, str], None] | None = None
+        self.device_volume_leases: set[str] = set()
         self.device_busy: Callable[[], set[str]] | None = None
         self.ble_audio_allowed: Callable[[str], bool] | None = None
         self.ble_role: Callable[[str], str] | None = None
@@ -493,6 +498,14 @@ class Proxy:
         )
 
     def released(self, lid: str) -> None:
+        if lid in self.device_volume_leases:
+            self.device_volume_leases.discard(lid)
+            lease = self.book.get(lid)
+            route = self.db.execute(
+                "SELECT address FROM routes WHERE sid=?", (lease["speaker_id"],)
+            ).fetchone()
+            if route and self.mark_mpv_volume:
+                self.mark_mpv_volume(lease["adapter_id"], route[0])
         self.book.released(lid)
         self.disconnecting.discard(lid)
         self.announcements.pop(lid, None)
@@ -930,6 +943,19 @@ class Proxy:
             position = args["position"]
             require(type(position) in (float, int) and 0 <= position)
         if cmd == "volume_set":
+            axis = args.get("volume_axis", "mpv")
+            require(axis in ("mpv", "device"))
+            if axis == "device":
+                require(
+                    isinstance(args.get("connection_epoch"), str)
+                    and bool(args["connection_epoch"])
+                )
+                require(
+                    self.set_device_volume is not None
+                    and not lease["adapter_id"].startswith("pw-"),
+                    "volume_axis_locked",
+                    409,
+                )
             require(type(args["volume"]) in (float, int) and 0 <= args["volume"] <= 1)
         if cmd == "mute_set":
             require(type(args["muted"]) is bool)
@@ -939,6 +965,8 @@ class Proxy:
             mode = args.get("sound_mode", "Flat" if cmd == "play_url" else None)
             require(isinstance(mode, str) and mode in FILTERS)
         if cmd == "play_url":
+            if lid in self.device_volume_leases and "volume" in args:
+                require(args["volume"] == s["volume"], "volume_axis_locked", 409)
             options = WIRED if lease["adapter_id"].startswith("pw-") else CODECS
             require(args.get("output_preference", "auto") in ("auto", *options))
             require(type(args.get("hold_at_end", False)) is bool)
@@ -1138,11 +1166,49 @@ class Proxy:
                 require(valid(), "lease_expired", 409)
                 self.speakers.setdefault(sid, {})["connection"] = "connected"
             state = self.speakers.setdefault(sid, {})
-            if cmd != "connect":
+            if cmd == "volume_set" and args.get("volume_axis") == "device":
+                # Leave MPV gain and mute untouched. Only the explicit target changes.
+                require(self.set_device_volume is not None, "volume_axis_locked", 409)
+                assert self.set_device_volume is not None
+
+                track = self.playing.get(lid)
+                gain = state.get("volume"), state.get("muted")
+
+                def current_track() -> bool:
+                    return (
+                        valid()
+                        and track is not None
+                        and self.playing.get(lid) == track
+                        and (state.get("volume"), state.get("muted")) == gain
+                        and state.get("playback") in ("playing", "paused")
+                        and state.get("lease_id") == lid
+                        and state.get("connection") == "connected"
+                    )
+
+                require(current_track(), "volume_axis_locked", 409)
+                await self.set_device_volume(lease, address, args, current_track)
+                self.device_volume_leases.add(lid)
+            elif cmd == "volume_set" and lid in self.device_volume_leases:
+                # Hand control back at the observed MPV level, without a gain write.
+                require(
+                    args["volume"] == self.speaker(sid)["volume"],
+                    "volume_axis_locked",
+                    409,
+                )
+                self.device_volume_leases.discard(lid)
+                if self.mark_mpv_volume:
+                    self.mark_mpv_volume(a, address)
+            elif cmd != "connect":
                 assert audio
                 require(valid(), "lease_expired", 409)
                 if cmd == "play_url":
                     before = self.speaker(sid)
+                    if lid in self.device_volume_leases:
+                        require(
+                            args.get("volume", before["volume"]) == before["volume"],
+                            "volume_axis_locked",
+                            409,
+                        )
                     args = {
                         "volume": before["volume"],
                         "muted": before["muted"],
@@ -1168,6 +1234,9 @@ class Proxy:
                         if k in ("volume", "muted", "playback")
                     }
                 )
+                if cmd in ("play_url", "volume_set") and self.mark_mpv_volume:
+                    self.device_volume_leases.discard(lid)
+                    self.mark_mpv_volume(a, address)
             state.update(current())
             self.emit("speaker.updated", self.speaker(sid))
             self.finish_command(b, sid, None)
@@ -1189,6 +1258,13 @@ class Proxy:
             if (
                 (
                     cmd == "announce"
+                    or (
+                        cmd == "volume_set"
+                        and (
+                            args.get("volume_axis") == "device"
+                            or code == "volume_axis_locked"
+                        )
+                    )
                     or (cmd == "seek" and code in ("seek_range", "seek_failed"))
                 )
                 and valid()

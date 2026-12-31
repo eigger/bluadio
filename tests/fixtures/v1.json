@@ -1189,9 +1189,28 @@
       "avrcp",
       "hid_input",
       "audio_input",
-      "output_recovery"
+      "output_recovery",
+      "device_volume"
     ],
     "http": {
+      "POST /v1/speakers/{speaker_id}/commands (device volume)": {
+        "body": {
+          "lease_id": "00000000-0000-4000-8000-000000000005",
+          "generation": 2,
+          "command_seq": 2,
+          "request_id": "00000000-0000-4000-8000-000000000108",
+          "command": "volume_set",
+          "args": {
+            "volume_axis": "device",
+            "connection_epoch": "00000000-0000-4000-8000-000000000010",
+            "volume": 0.25
+          }
+        },
+        "status": 202,
+        "response": {
+          "request_id": "00000000-0000-4000-8000-000000000108"
+        }
+      },
       "POST /v1/scans (devices)": {
         "body": {
           "adapter_id": "adapter-demo",
@@ -2147,7 +2166,7 @@
         "response": {
           "error_code": "volume_axis_locked",
           "retryable": false,
-          "recovery": "Absolute volume write is disabled until verified on hardware and effective volume preservation is confirmed."
+          "recovery": "Use an active Bluetooth output with AVRCP volume support or select MPV."
         }
       },
       {

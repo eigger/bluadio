@@ -1,8 +1,7 @@
 """AVRCP command attribution (D3) and MediaTransport1 volume tracking (D4).
 
 Pure-Python state machine with zero direct radio or MPV execution.
-Absolute volume writes remain disabled by default until real-hardware
-verification confirms safe single-axis behavior.
+Each volume command adjusts only the selected gain.
 """
 
 import math
@@ -84,8 +83,6 @@ class AvrcpManager:
         )
         prev = self._volumes.get(device_id)
         last_seq = prev.last_seq if prev else 0
-        write_enabled = prev.write_enabled if prev else False
-        volume_axis = prev.volume_axis if prev else "mpv"
         self._volumes[device_id] = _VolumeState(
             raw_volume=None,
             volume=None,
@@ -93,8 +90,6 @@ class AvrcpManager:
             available=False,
             connection_epoch=connection_epoch,
             last_seq=last_seq,
-            write_enabled=write_enabled,
-            volume_axis=volume_axis,
         )
 
     def on_disconnected(self, device_id: str) -> dict | None:
@@ -113,6 +108,8 @@ class AvrcpManager:
         state.muted = None
         state.available = False
         state.connection_epoch = None
+        state.write_enabled = False
+        state.volume_axis = "mpv"
         state.target_raw = None
         state.target_muted = None
         state.pending_echo = False
@@ -137,6 +134,8 @@ class AvrcpManager:
             state.muted = None
             state.available = False
             state.connection_epoch = None
+            state.write_enabled = False
+            state.volume_axis = "mpv"
             state.target_raw = None
             state.target_muted = None
             state.pending_echo = False
@@ -362,6 +361,34 @@ class AvrcpManager:
             False,
         )
 
+    def set_write_support(self, device_id: str, supported: bool) -> None:
+        state = self._volumes.get(device_id)
+        if state is not None:
+            state.write_enabled = (
+                supported and state.available and state.raw_volume is not None
+            )
+            if not state.write_enabled:
+                state.volume_axis = "mpv"
+
+    def mark_mpv(self, device_id: str) -> None:
+        state = self._volumes.get(device_id)
+        if state is not None:
+            state.volume_axis = "mpv"
+
+    def finish_write(self, device_id: str, epoch: str, actual: int | None) -> None:
+        """Settle a single write, without replacing a newer physical report."""
+        state = self._volumes.get(device_id)
+        if state is None or state.connection_epoch != epoch:
+            return
+        if actual is not None and state.available:
+            if state.pending_echo:
+                state.raw_volume = actual
+                state.volume = normalize_volume(actual)
+            state.volume_axis = "device"
+        state.pending_echo = False
+        state.target_raw = None
+        state.target_muted = None
+
     def can_switch_axis(
         self,
         device_id: str,
@@ -380,7 +407,6 @@ class AvrcpManager:
                 "volume_axis_locked",
                 409,
                 recovery=(
-                    "Absolute volume write is disabled until verified on hardware "
-                    "and effective volume preservation is confirmed."
+                    "Use an active Bluetooth output with AVRCP volume support or select MPV."
                 ),
             )
