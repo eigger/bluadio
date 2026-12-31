@@ -1203,6 +1203,12 @@ class Proxy:
                 require(valid(), "lease_expired", 409)
                 if cmd == "play_url":
                     before = self.speaker(sid)
+                    if lid in self.device_volume_leases:
+                        require(
+                            args.get("volume", before["volume"]) == before["volume"],
+                            "volume_axis_locked",
+                            409,
+                        )
                     args = {
                         "volume": before["volume"],
                         "muted": before["muted"],

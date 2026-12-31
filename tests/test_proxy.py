@@ -1838,6 +1838,10 @@ async def test_device_volume_command_is_scoped_and_never_falls_back(lab):
     status = manager.get_device(did)["avrcp_volume"]
     assert status["write_enabled"] and status["volume_axis"] == "device"
     assert status["raw_volume"] == 64
+    different_gain = command(grant, 5)
+    different_gain["args"]["volume"] = 0.9
+    with pytest.raises(Fault, match="volume_axis_locked"):
+        p.command(sid, different_gain)
     assert (await send(5, 0.5, uid()))["error_code"] == "route_mismatch"
     assert (await send(6, 1))["error_code"] == "outcome_unknown"
     rec.enabled_features = []
@@ -1859,3 +1863,26 @@ async def test_device_volume_command_is_scoped_and_never_falls_back(lab):
     assert p.speaker(sid)["volume"] == 0.3
     assert manager.get_device(did)["avrcp_volume"]["volume_axis"] == "mpv"
     await manager.stop()
+
+
+async def test_new_play_supersedes_queued_device_volume_selection(lab):
+    x = await lab()
+    p = x.p
+    grant = await register(x)
+    p.acquire(grant, x.controller)
+    sid, lid = grant["speaker_id"], grant["lease_id"]
+    p.command(sid, command(grant))
+    await p.work[lid]
+    p.set_device_volume = AsyncMock()
+    select = command(grant, 2, "volume_set")
+    select["args"] = {"volume_axis": "device", "volume": 0.2, "connection_epoch": uid()}
+    play = command(grant, 3)
+    play["args"]["volume"] = 0.4
+    async with p.locks[lid]:
+        p.command(sid, select)
+        p.command(sid, play)
+    await p.work[lid]
+    p.set_device_volume.assert_not_awaited()
+    assert lid not in p.device_volume_leases
+    assert p.book.request(select["request_id"])["error_code"] == "cancelled"
+    assert p.book.request(play["request_id"])["status"] == "succeeded"
