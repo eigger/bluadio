@@ -45,7 +45,7 @@ Use a headset with A2DP output and an HFP/HSP microphone. The host needs PipeWir
 
 1. Register the device or use `PUT /v1/devices/{id}/config` from an integration client. Keep the existing features, include `audio_output` and `audio_input`, and set `same_headset_switching` to `true`. For an update, send a fresh `request_id`, a higher `config_revision`, and the current `reconnect_policy`.
 2. Pause playback and release the output lease. Send a fresh `request_id`, `device_id`, `same_headset: true`, and `pause_confirmed: true` to `POST /v1/audio-input/sessions`. Confirming the pause alone does not release an active lease.
-3. After capture ends, check `output_ready`. If recovery fails, reconnect the original headset and send a fresh `request_id` to `POST /v1/devices/{id}/restore-output` while the state is `restore_failed`. The service never resumes playback automatically.
+3. After capture ends, check `output_ready`. If recovery fails, reconnect the original headset and send a fresh `request_id` to `POST /v1/devices/{id}/restore-output` while the state is `restore_failed`. This lease-release procedure requires manual playback.
 
 To turn switching off, end capture and set `same_headset_switching` to `false` in the device configuration. Pairing is preserved.
 
@@ -76,3 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 `~/.local/bin/bluadio uninstall` does the same. Add `--keep-data` to either to retain device identity and discovery settings across reinstall. Credentials are removed. Shared packages, bonds and linger settings remain.
 
 [Development and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [Third-party software](THIRD_PARTY.md) · [MIT License](LICENSE)
+
+## Assist during playback
+
+Use hass-bluadio 0.12.0 with Bluadio 0.14.0 for same-headset Assist during playback. Allow microphone capture and profile switching only on an approved headset. The controller can suspend a fully received, seekable track up to 8 MiB when the service reports `finite_headset_resume` and the track is ready. Only a previously playing track can resume after confirmed output recovery and a successful response. Pause, stop or a changed connection cancels automatic resumption. For other sources, stop playback first. On failure check `bluadio doctor`, reconnect the original headset and check its state before requesting recovery. Never repeat an unconfirmed command.

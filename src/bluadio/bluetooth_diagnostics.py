@@ -88,6 +88,12 @@ async def bluetooth_diagnostics(manager, radio) -> dict:
                     in ("idle", "preparing", "capturing", "restoring", "restore_failed")
                     else "unknown",
                     "recovery_required": transition == "restore_failed",
+                    "recovery_hint": (
+                        "Reconnect the original headset and check its status before "
+                        "requesting output recovery. Do not repeat an unconfirmed request."
+                        if transition == "restore_failed"
+                        else None
+                    ),
                     "capture_state": capture
                     if capture in ("idle", "waiting", "capturing", "stopping")
                     else "unknown",

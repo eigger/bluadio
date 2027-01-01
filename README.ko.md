@@ -45,7 +45,7 @@ A2DP 출력과 HFP/HSP 마이크를 모두 지원하는 헤드셋에서 사용�
 
 1. 연동 클라이언트에서 장치를 등록하거나 `PUT /v1/devices/{id}/config`로 설정합니다. 기존 기능을 유지하면서 `audio_output`과 `audio_input`을 포함하고 `same_headset_switching`을 `true`로 지정합니다. 설정 변경에는 새 `request_id`, 증가한 `config_revision`, 현재 `reconnect_policy`를 보냅니다.
 2. 재생을 일시정지하고 출력 임대를 반환한 뒤 `POST /v1/audio-input/sessions`에 새 `request_id`, `device_id`, `same_headset: true`, `pause_confirmed: true`를 보냅니다. 일시정지 확인만으로 활성 임대가 해제되지는 않습니다.
-3. 캡처를 종료한 뒤 `output_ready`를 확인합니다. 복구에 실패하면 원래 헤드셋을 다시 연결하고 `restore_failed` 상태에서 `POST /v1/devices/{id}/restore-output`에 새 `request_id`를 보냅니다. 서비스는 재생을 자동으로 다시 시작하지 않습니다.
+3. 캡처를 종료한 뒤 `output_ready`를 확인합니다. 복구에 실패하면 원래 헤드셋을 다시 연결하고 `restore_failed` 상태에서 `POST /v1/devices/{id}/restore-output`에 새 `request_id`를 보냅니다. 임대를 반환한 경우 직접 재생해야 합니다.
 
 자동 전환을 끄려면 캡처를 종료하고 장치 설정의 `same_headset_switching`을 `false`로 변경합니다. 페어링은 유지됩니다.
 
@@ -76,3 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 `~/.local/bin/bluadio uninstall`도 같은 작업을 합니다. 기기 ID와 검색 설정을 유지하려면 어느 쪽이든 `--keep-data`를 붙입니다. 인증 정보는 삭제되고 공유 패키지, 페어링, 로그인 전 시작 설정은 남습니다.
 
 [개발과 테스트](CONTRIBUTING.md) · [보안](SECURITY.md) · [변경 내역](CHANGELOG.md) · [제3자 소프트웨어](THIRD_PARTY.md) · [MIT 라이선스](LICENSE)
+
+## 재생 중 Assist
+
+재생 중 같은 헤드셋에서 Assist를 사용하려면 서비스 0.14.0과 hass-bluadio 0.12.0을 함께 사용하세요. 승인한 장치에서만 마이크와 프로필 전환을 허용하세요. 서비스가 `finite_headset_resume`을 제공하고 준비가 확인된 경우 완전히 수신된 8 MiB 이하의 탐색 가능한 곡을 보존합니다. 출력 복구와 응답 성공을 확인한 뒤 원래 재생 중이던 곡만 재개합니다. 일시정지·정지 또는 연결 변경 시 자동 재개하지 않습니다. 나머지 음원은 먼저 정지하세요. 실패하면 `bluadio doctor`로 상태를 확인하고 원래 헤드셋을 다시 연결하세요. 복구를 요청하기 전에 상태를 확인하고 결과가 불명확한 명령은 반복하지 마세요.

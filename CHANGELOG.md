@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0 · 2027-01-01 · API v1
+
+Use hass-bluadio 0.12.0 with 0.14.0 · 2027-01-01 for same-headset Assist during playback. Allow microphone capture and profile switching only on an approved headset. The controller can suspend a fully received, seekable track up to 8 MiB when the service reports `finite_headset_resume` and the track is ready. Only a previously playing track can resume after confirmed output recovery and a successful response. Pause, stop or a changed connection cancels automatic resumption. For other sources, stop playback first. On failure check `bluadio doctor`, reconnect the original headset and check its state before requesting recovery. Never repeat an unconfirmed command.
+
+Back up service data before updating. For managed installations use `~/.local/bin/bluadio rollback` to revert. Ethernet improved playback with BLE scanning in a user report. Long sessions and physical headset switching remain unverified.
+
 ## 0.13.0 · 2027-01-01 · API v1
 
 - Register Bluetooth devices, monitor battery levels, receive AVRCP and HID events, and learn button gestures.
