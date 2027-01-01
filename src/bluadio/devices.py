@@ -1898,9 +1898,11 @@ class DeviceManager:
             candidates = [
                 r
                 for r in self._records.values()
-                if r.connected and "avrcp" in r.enabled_features
+                if r.connected
+                and "avrcp" in r.enabled_features
+                and (not isinstance(adapter_id, str) or r.adapter_id == adapter_id)
             ]
-            multiple = len(candidates) > 1
+            multiple = payload.get("multiple_candidates") is True or len(candidates) > 1
             for cand in candidates:
                 _, changed = self.avrcp.handle_command(
                     cand.device_id,

@@ -892,3 +892,203 @@ async def test_scans_observe_marks_hid_hint_capability():
     assert cand["capability"] == "bluetooth_device"
     assert "hid_input" in cand["detected_capabilities"]
     await scans.close()
+
+
+async def test_scan_filter_race_ordering_and_error_retry():
+    from bluadio.ledger import Fault
+
+    radio = BlueZ()
+    radio.paths = {"bt-a": "/a"}
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    seen: list[str] = []
+    first_call = [True]
+    fail_once = [False]
+
+    async def call(path, interface, member, sig="", body=None):
+        if member == "SetDiscoveryFilter":
+            transport = body[0]["Transport"].value
+            seen.append(transport)
+            if first_call[0]:
+                first_call[0] = False
+                entered.set()
+                await release.wait()
+            elif fail_once[0]:
+                fail_once[0] = False
+                raise Fault("adapter_unavailable", 409)
+            else:
+                await asyncio.sleep(0)
+        return []
+
+    radio.call = call
+    # Join scope=devices while initial SetDiscoveryFilter(bredr) is in flight.
+    task = asyncio.create_task(radio.scan("bt-a", lambda obs: None, include_all=False))
+    await entered.wait()
+    radio.set_scan_include_all("bt-a", True)
+    release.set()
+    await asyncio.sleep(0.02)
+    assert seen == ["bredr", "auto"]
+    assert radio._applied_include_all["/a"] is True
+
+    # Rapid toggle False -> True -> False stays serialized and lands on bredr.
+    seen.clear()
+    radio.set_scan_include_all("bt-a", False)
+    radio.set_scan_include_all("bt-a", True)
+    radio.set_scan_include_all("bt-a", False)
+    await asyncio.sleep(0.02)
+    assert seen == ["bredr"]
+    assert radio._applied_include_all["/a"] is False
+
+    # Transient error leaves _applied_include_all unchanged so retry runs.
+    seen.clear()
+    fail_once[0] = True
+    radio.set_scan_include_all("bt-a", True)
+    await asyncio.sleep(0.02)
+    assert seen == ["auto"]
+    assert radio._applied_include_all["/a"] is False
+    radio.set_scan_include_all("bt-a", True)
+    await asyncio.sleep(0.02)
+    assert seen == ["auto", "auto"]
+    assert radio._applied_include_all["/a"] is True
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "/a" not in radio.observers
+    assert "/a" not in radio.scan_include_all
+    assert "/a" not in radio._applied_include_all
+    assert "/a" not in radio._filter_tasks
+
+
+def test_device_scan_invalidated_rssi_and_hid_boundaries():
+    from bluadio.bluez import _is_hid_hint, _is_static_random_address
+
+    assert _is_static_random_address("C0:11:22:33:44:55") is True
+    assert _is_static_random_address("FF:11:22:33:44:55") is True
+    assert _is_static_random_address("C:11:22:33:44:55") is False
+    assert _is_static_random_address("C23:11:22:33:44:55") is False
+    assert _is_static_random_address("-1:11:22:33:44:55") is False
+    assert _is_static_random_address("7F:11:22:33:44:55") is False
+
+    assert _is_hid_hint({"Appearance": 0x03BF}, []) is False
+    assert _is_hid_hint({"Appearance": 0x03C0}, []) is True
+    assert _is_hid_hint({"Appearance": 0x03FF}, []) is True
+    assert _is_hid_hint({"Appearance": 0x0400}, []) is False
+    assert _is_hid_hint({"Appearance": True}, []) is False
+    assert _is_hid_hint({"Class": 0x500}, []) is True
+
+    radio = BlueZ()
+    radio.owner = ":1.3"
+    found = []
+    radio.observers["/a"] = found.append
+    radio.scan_include_all["/a"] = True
+
+    # SCAN_RSP metadata arriving before RSSI waits until RSSI is present.
+    radio.update(
+        "/early",
+        {
+            "Adapter": "/a",
+            "Address": "52:AA:BB:CC:DD:01",
+            "AddressType": "random",
+            "Name": "Early Mouse",
+            "Appearance": 0x03C2,
+        },
+    )
+    assert not found
+    radio.update("/early", {"RSSI": -55})
+    assert len(found) == 1
+    assert found[0]["name"] == "Early Mouse" and found[0]["hid"] is True
+
+    # Paired BLE device with RSSI emits; without RSSI does not emit.
+    found.clear()
+    radio.update(
+        "/paired_no_rssi",
+        {
+            "Adapter": "/a",
+            "Address": "52:AA:BB:CC:DD:02",
+            "AddressType": "random",
+            "Name": "Paired No RSSI",
+            "Paired": True,
+        },
+    )
+    assert not found
+    radio.update("/paired_no_rssi", {"RSSI": -61})
+    assert len(found) == 1 and found[0]["paired"] is True
+
+    # Classic Peripheral Class=0x500 marks hid=True.
+    found.clear()
+    radio.update(
+        "/classic_hid",
+        {
+            "Adapter": "/a",
+            "Address": "02:AA:BB:CC:DD:03",
+            "AddressType": "public",
+            "Name": "Classic KB",
+            "Class": 0x500,
+            "RSSI": -50,
+        },
+    )
+    assert len(found) == 1 and found[0]["hid"] is True
+
+    # Invalidated RSSI clears cached value so subsequent metadata-only updates do not emit.
+    found.clear()
+    radio.handle(
+        Message(
+            message_type=MessageType.SIGNAL,
+            path="/classic_hid",
+            interface="org.freedesktop.DBus.Properties",
+            member="PropertiesChanged",
+            signature="sa{sv}as",
+            body=[DEVICE, {}, ["RSSI"]],
+            sender=":1.3",
+        )
+    )
+    radio.handle(
+        Message(
+            message_type=MessageType.SIGNAL,
+            path="/classic_hid",
+            interface="org.freedesktop.DBus.Properties",
+            member="PropertiesChanged",
+            signature="sa{sv}as",
+            body=[DEVICE, {"Name": Variant("s", "Classic KB 2")}, []],
+            sender=":1.3",
+        )
+    )
+    assert not found
+
+
+async def test_bonded_devices_sets_hid_hint_without_uuids():
+    radio = BlueZ()
+    radio.open = AsyncMock()
+    radio.objects = AsyncMock(
+        return_value={
+            "/a": {
+                ADAPTER: {
+                    "Address": Variant("s", "02:00:00:00:00:01"),
+                    "Powered": Variant("b", True),
+                }
+            },
+            "/mouse_appearance": {
+                DEVICE: {
+                    "Address": Variant("s", "52:00:00:00:00:04"),
+                    "AddressType": Variant("s", "random"),
+                    "Name": Variant("s", "BT Mouse"),
+                    "Appearance": Variant("q", 0x03C2),
+                    "Adapter": Variant("o", "/a"),
+                    "Paired": Variant("b", True),
+                }
+            },
+            "/other": {
+                DEVICE: {
+                    "Address": Variant("s", "02:00:00:00:00:05"),
+                    "AddressType": Variant("s", "public"),
+                    "Name": Variant("s", "Other"),
+                    "Adapter": Variant("o", "/a"),
+                    "Paired": Variant("b", True),
+                }
+            },
+        }
+    )
+    bonded = {item["address"]: item for item in await radio.bonded_devices()}
+    assert bonded["52:00:00:00:00:04"]["hid"] is True
+    assert bonded["02:00:00:00:00:05"]["hid"] is False

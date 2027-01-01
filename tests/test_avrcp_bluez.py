@@ -12,6 +12,7 @@ from bluadio.bluez import (
     BLUEZ,
     DEVICE,
     MEDIA,
+    MEDIA_CONTROL,
     MPRIS_PATH,
     MPRIS_PLAYER,
     SINK,
@@ -35,6 +36,7 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
     radio = BlueZ()
     server = None
     server2 = None
+    other = None
     events: list[dict] = []
     radio.set_device_observer(events.append)
     try:
@@ -42,11 +44,15 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
         monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
         server = await MessageBus(bus_address=address).connect()
         await server.request_name(BLUEZ)
+        other = await MessageBus(bus_address=address).connect()
         a_path = "/org/bluez/hci10"
+        mpris_path = f"{MPRIS_PATH}/hci10"
         a_addr = "02:00:00:00:00:50"
         aid = _adapter_id(a_addr)
         d_path = a_path + "/dev_02_55_66_77_88_01"
         d_addr = "02:55:66:77:88:01"
+        d2_path = a_path + "/dev_02_55_66_77_88_99"
+        d2_addr = "02:55:66:77:88:99"
         t_path = d_path + "/fd1"
         objects = {
             a_path: {
@@ -75,6 +81,7 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
             },
         }
         calls: list[str] = []
+        reg_props: list[dict] = []
         unsupported_media = [False]
         inject_remove = [False]
 
@@ -108,10 +115,11 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
                     return Message.new_error(
                         msg, "org.freedesktop.DBus.Error.UnknownInterface", ""
                     )
-                assert msg.body[0] == MPRIS_PATH
+                assert msg.body[0] == mpris_path
+                reg_props.append({k: v.value for k, v in msg.body[1].items()})
                 return Message.new_method_return(msg)
             if msg.member == "UnregisterPlayer":
-                assert msg.body[0] == MPRIS_PATH
+                assert msg.body[0] == mpris_path
                 return Message.new_method_return(msg)
             return Message.new_method_return(msg)
 
@@ -137,8 +145,17 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
         assert calls.count("Set") == 1
         assert radio.avrcp_volume_snapshot(aid, d_addr)["raw_volume"] == 47
 
-        # RegisterPlayer / UnregisterPlayer.
+        # RegisterPlayer / UnregisterPlayer with full capability flags.
         assert await radio.register_avrcp_player(aid) is True
+        assert reg_props[-1] == {
+            "CanPlay": True,
+            "CanPause": True,
+            "CanGoNext": True,
+            "CanGoPrevious": True,
+            "CanControl": True,
+            "PlaybackStatus": "Stopped",
+            "Identity": "Bluadio",
+        }
         assert await radio.register_avrcp_player(aid) is True
         assert calls.count("RegisterPlayer") == 1
         await radio.unregister_avrcp_player(aid)
@@ -155,19 +172,20 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
         inactive_reply = await server.call(
             Message(
                 destination=client_name,
-                path=MPRIS_PATH,
+                path=mpris_path,
                 interface=MPRIS_PLAYER,
                 member="Play",
             )
         )
         assert inactive_reply.message_type == MessageType.ERROR
+        assert inactive_reply.error_name == "org.freedesktop.DBus.Error.ServiceUnknown"
 
-        # Incoming MPRIS Play call while active replies and emits verified_source=False.
+        # Register player and verify Properties + non-BlueZ AccessDenied.
         assert await radio.register_avrcp_player(aid) is True
         props_reply = await server.call(
             Message(
                 destination=client_name,
-                path=MPRIS_PATH,
+                path=mpris_path,
                 interface="org.freedesktop.DBus.Properties",
                 member="GetAll",
                 signature="s",
@@ -175,10 +193,25 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
             )
         )
         assert props_reply.message_type == MessageType.METHOD_RETURN
+        assert props_reply.body[0]["PlaybackStatus"].value == "Stopped"
+
+        denied_reply = await other.call(
+            Message(
+                destination=client_name,
+                path=mpris_path,
+                interface=MPRIS_PLAYER,
+                member="Play",
+            )
+        )
+        assert denied_reply.message_type == MessageType.ERROR
+        assert denied_reply.error_name == "org.freedesktop.DBus.Error.AccessDenied"
+
+        # 0 active MediaControl1 devices -> verified_source=False.
+        events.clear()
         reply = await server.call(
             Message(
                 destination=client_name,
-                path=MPRIS_PATH,
+                path=mpris_path,
                 interface=MPRIS_PLAYER,
                 member="Play",
             )
@@ -187,6 +220,135 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
         cmd_events = [e for e in events if e["type"] == "avrcp_command"]
         assert cmd_events[-1]["command"] == "play"
         assert cmd_events[-1]["verified_source"] is False
+        assert cmd_events[-1]["multiple_candidates"] is False
+        assert cmd_events[-1]["adapter_id"] == aid
+
+        # 1 active MediaControl1 device -> all 6 commands emit verified_source=True.
+        server.send(
+            Message.new_signal(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesAdded",
+                "oa{sa{sv}}",
+                [d_path, {MEDIA_CONTROL: {"Connected": Variant("b", True)}}],
+            )
+        )
+        await asyncio.sleep(0.05)
+        events.clear()
+        for member, expected_cmd in (
+            ("Play", "play"),
+            ("Pause", "pause"),
+            ("PlayPause", "play_pause"),
+            ("Stop", "stop"),
+            ("Next", "next"),
+            ("Previous", "previous"),
+        ):
+            r = await server.call(
+                Message(
+                    destination=client_name,
+                    path=mpris_path,
+                    interface=MPRIS_PLAYER,
+                    member=member,
+                )
+            )
+            assert r.message_type == MessageType.METHOD_RETURN
+            cmd = [e for e in events if e["type"] == "avrcp_command"][-1]
+            assert cmd["command"] == expected_cmd
+            assert cmd["verified_source"] is True
+            assert cmd["device_path"] == d_path
+            assert cmd["adapter_id"] == aid
+            assert cmd["address"] == d_addr
+
+        # 2 active MediaControl1 devices -> verified_source=False, multiple_candidates=True.
+        server.send(
+            Message.new_signal(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesAdded",
+                "oa{sa{sv}}",
+                [
+                    d2_path,
+                    {
+                        DEVICE: {
+                            "Adapter": Variant("o", a_path),
+                            "Address": Variant("s", d2_addr),
+                            "Connected": Variant("b", True),
+                        },
+                        MEDIA_CONTROL: {"Connected": Variant("b", True)},
+                    },
+                ],
+            )
+        )
+        await asyncio.sleep(0.05)
+        events.clear()
+        r = await server.call(
+            Message(
+                destination=client_name,
+                path=mpris_path,
+                interface=MPRIS_PLAYER,
+                member="Next",
+            )
+        )
+        assert r.message_type == MessageType.METHOD_RETURN
+        cmd = [e for e in events if e["type"] == "avrcp_command"][-1]
+        assert cmd["verified_source"] is False
+        assert cmd["multiple_candidates"] is True
+        assert cmd["adapter_id"] == aid
+
+        # PlaybackStatus updates broadcast PropertiesChanged and reflect in GetAll.
+        status_signals: list[str] = []
+
+        def catch_signal(msg):
+            if (
+                msg.message_type == MessageType.SIGNAL
+                and msg.path == mpris_path
+                and msg.member == "PropertiesChanged"
+                and msg.body[0] == MPRIS_PLAYER
+            ):
+                status_signals.append(msg.body[1]["PlaybackStatus"].value)
+            return None
+
+        server.add_message_handler(catch_signal)
+        await server.call(
+            Message(
+                destination="org.freedesktop.DBus",
+                path="/org/freedesktop/DBus",
+                interface="org.freedesktop.DBus",
+                member="AddMatch",
+                signature="s",
+                body=[f"type='signal',path='{mpris_path}'"],
+            )
+        )
+        radio.set_avrcp_playback_status(aid, "playing")
+        radio.set_avrcp_playback_status(aid, "playing")
+        radio.set_avrcp_playback_status(aid, "paused")
+        radio.set_avrcp_playback_status(aid, "idle")
+        await asyncio.sleep(0.05)
+        assert status_signals == ["Playing", "Paused", "Stopped"]
+        radio.set_avrcp_playback_status(aid, "playing")
+        props_reply = await server.call(
+            Message(
+                destination=client_name,
+                path=mpris_path,
+                interface="org.freedesktop.DBus.Properties",
+                member="GetAll",
+                signature="s",
+                body=[MPRIS_PLAYER],
+            )
+        )
+        assert props_reply.body[0]["PlaybackStatus"].value == "Playing"
+
+        # Clean up second MediaControl1 device before volume tests.
+        server.send(
+            Message.new_signal(
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                "oas",
+                [d2_path, [DEVICE, MEDIA_CONTROL]],
+            )
+        )
+        await asyncio.sleep(0.05)
 
         # Live Volume change to 0 preserved.
         server.send(
@@ -354,6 +516,8 @@ async def test_bluez_media1_player_and_volume_signals(monkeypatch):
         assert not any(r["device"] == d_path for r in radio.volumes.values())
     finally:
         await radio.close()
+        if other:
+            other.disconnect()
         if server:
             server.disconnect()
         if server2:
