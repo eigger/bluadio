@@ -679,4 +679,6 @@ M1–M5 검증 기록
 - [x] `scope="devices"`(`include_all=True`) 검색 시 공용(public)·랜덤(random) 주소 모두 오디오 힌트(`_is_audio_hint`), HID 힌트(`_is_hid_hint`), 또는 `Paired=True` 조건 중 하나를 만족할 때만 관측하도록 `BlueZ.update()`를 강화하고, 힌트 없는 이름 있는 Static Random 허용(`_is_static_random_address`)을 제거했다.
 - [x] `tests/test_bluez.py`에 공용 주소 BLE 광고·무힌트 Static Random·비오디오/비입력 클래식 장치 차단, 오디오 힌트(`Class`, `SINK`, `HFP`, `AVRCP`, `Icon`, `Appearance`) 및 경계값 시험, `scope="audio"` 공용 BLE 광고 차단 시험을 추가했다.
 - [ ] 미검증 범위: 실물 Raspberry Pi에서의 BLE 마우스/스피커 검색 및 주변 광고 필터링 확인.
-- [ ] 독립 리뷰 대기(GOV-05).
+- [x] 독립 리뷰(GOV-05): 대상 SHA `23f812a` (기준 `6277448`), 독립 검토자(`gov05_reviewer`) **`APPROVE`** (blocking 0, non-blocking 3).
+  - 후속(non-blocking): (1) 동시 `scope="audio"`+`scope="devices"` 실행 시 `"audio": is_audio` 유지 검토, (2) BLE Wearable Audio Appearance(`0x0940..0x097F`) 및 힌트 없는 미페어링 BLE 마우스 실측 후 지원 검토, (3) 대문자 UUID·비정수 `Class`(`None`/`True`)·동시 검색 단위 시험 보강.
+  - 검증 근거: 비루트 Linux Docker(`python:3.14-slim`, `tester`, `dbus-daemon`, `openssl`, `curl`) `ruff check .`·`ruff format --check .`(93개)·`mypy src`(32개)·`uv pip check`·`pytest -q` **580 passed in 35.82s**.
