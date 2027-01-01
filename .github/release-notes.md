@@ -1,11 +1,19 @@
-## What’s new · 변경 사항
+## Bluadio 0.13.0 · API v1
 
-- Update both Bluadio v0.12.0 and hass-bluadio 0.11.0 for the new BLE settings. Automatic scanning listens passively when supported and briefly switches to active scanning on Home Assistant requests. Otherwise it uses active scanning.
-- Choose 1–8 BLE connection slots per adapter (default 1). Allowing connections to all BLE devices requires an explicit choice. Updating preserves existing address restrictions.
-- The BLE proxy stays off by default. Multiple connections are experimental. Use Ethernet for the proxy. Wi-Fi with built-in Bluetooth on Raspberry Pi can interrupt playback. If playback stalls, disable the BLE proxy and restart playback.
+- Register Bluetooth devices, monitor battery levels, receive AVRCP and HID events, and learn button gestures.
+- Control device volume on the active Bluetooth route. MPV remains the default. Selecting a different control leaves both gains unchanged.
+- Capture audio from an approved HFP/HSP headset. Using the same headset for playback and capture requires device consent and a confirmed pause. Playback never resumes automatically.
+- Check readiness with `bluadio doctor`. New Home Assistant controls require a compatible integration. Physical headset and end-to-end HA testing remain outstanding.
 
-- 새 BLE 설정을 사용하려면 Bluadio v0.12.0과 hass-bluadio 0.11.0을 함께 업데이트하세요. 자동 스캔은 수동 스캔이 지원되면 평소에는 광고만 듣고 Home Assistant 요청 시 잠시 활성 스캔합니다. 수동 스캔이 지원되지 않으면 활성 스캔합니다.
-- 어댑터별 BLE 연결 슬롯을 1~8개로 설정할 수 있습니다. 기본값은 1개입니다. 모든 BLE 기기 연결은 직접 허용해야 하며 업데이트해도 기존 주소 제한은 유지됩니다.
-- BLE 프록시는 기본 꺼짐이며 다중 연결은 실험적입니다. 프록시는 유선랜을 권장합니다. 라즈베리 파이에서 Wi-Fi와 내장 Bluetooth를 함께 쓰면 재생이 끊길 수 있습니다. 끊기면 BLE 프록시를 끄고 다시 재생하세요.
+**Upgrade and rollback** — The database moves from schema 6 to 7. Back up service data before updating. For managed updates use `~/.local/bin/bluadio rollback` to return to the previous version. Replacing only the binary leaves an incompatible database. Older versions cannot retain the new device records.
 
-[Installation](https://github.com/eigger/bluadio#first-run) · [설치 안내](https://github.com/eigger/bluadio/blob/main/README.ko.md#첫-실행)
+## 변경 사항
+
+- Bluetooth 장치 등록, 배터리 조회, AVRCP·HID 이벤트와 버튼 학습을 지원합니다.
+- 재생 중인 Bluetooth 장치의 음량을 조절할 수 있습니다. 기본 제어는 MPV이며 제어 대상을 바꾸는 순간에는 음량이 변하지 않습니다.
+- 승인한 HFP/HSP 헤드셋의 마이크를 사용할 수 있습니다. 같은 헤드셋에서 재생과 수음을 전환하려면 장치별 동의와 일시정지 확인이 필요합니다. 재생은 자동으로 재개되지 않습니다.
+- `bluadio doctor`로 준비 상태를 확인하세요. HA에서 새 기능을 사용하려면 이를 지원하는 통합 버전이 필요합니다. 실기기 및 HA 연동 검증은 남아 있습니다.
+
+**업데이트와 복구** — DB 스키마가 6에서 7로 변경됩니다. 업데이트 전에 서비스 데이터를 백업하세요. 내장 업데이트로 설치했다면 `~/.local/bin/bluadio rollback`으로 이전 버전으로 돌아가세요. 실행 파일만 교체하면 구버전에서 DB를 열 수 없습니다. 구버전에는 신규 장치 등록 정보가 유지되지 않습니다.
+
+[Host guide](https://github.com/eigger/bluadio/blob/v0.13.0/INSTALL.md) · [설치 및 진단 안내](https://github.com/eigger/bluadio/blob/v0.13.0/INSTALL.ko.md)
