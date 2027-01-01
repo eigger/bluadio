@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.1 · 2027-01-01 · API v1
+
+Fix repeated Bluetooth proxy scan failures on BlueZ. When active discovery returns `InProgress`, Bluadio tries once to release its own discovery session. If release cannot be confirmed, it blocks further starts. Other applications keep their discovery sessions. No Home Assistant integration update or re-pairing is required.
+
+Back up service data and stop playback before updating. If the proxy still reports `outcome_unknown` after the next refresh, restart the service. Managed installations can revert with `~/.local/bin/bluadio rollback`. Tested with simulated D-Bus responses. Raspberry Pi verification is pending.
+
 ## 0.14.0 · 2027-01-01 · API v1
 
 Use hass-bluadio 0.12.0 with 0.14.0 · 2027-01-01 for same-headset Assist during playback. Allow microphone capture and profile switching only on an approved headset. The controller can suspend a fully received, seekable track up to 8 MiB when the service reports `finite_headset_resume` and the track is ready. Only a previously playing track can resume after confirmed output recovery and a successful response. Pause, stop or a changed connection cancels automatic resumption. For other sources, stop playback first. On failure check `bluadio doctor`, reconnect the original headset and check its state before requesting recovery. Never repeat an unconfirmed command.
