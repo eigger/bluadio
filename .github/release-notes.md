@@ -1,19 +1,11 @@
-## Bluadio 0.13.0 · API v1
+## Bluadio 0.14.0 · API v1
 
-- Register Bluetooth devices, monitor battery levels, receive AVRCP and HID events, and learn button gestures.
-- Control device volume on the active Bluetooth route. MPV remains the default. Selecting a different control leaves both gains unchanged.
-- Capture audio from an approved HFP/HSP headset. Using the same headset for playback and capture requires device consent and a confirmed pause. Playback never resumes automatically.
-- Check readiness with `bluadio doctor`. New Home Assistant controls require a compatible integration. Physical headset and end-to-end HA testing remain outstanding.
+Use hass-bluadio 0.12.0 with Bluadio 0.14.0 for same-headset Assist during playback. Allow microphone capture and profile switching only on an approved headset. The controller can suspend a fully received, seekable track up to 8 MiB when the service reports `finite_headset_resume` and the track is ready. Only a previously playing track can resume after confirmed output recovery and a successful response. Pause, stop or a changed connection cancels automatic resumption. For other sources, stop playback first. On failure check `bluadio doctor`, reconnect the original headset and check its state before requesting recovery. Never repeat an unconfirmed command.
 
-**Upgrade and rollback** — The database moves from schema 6 to 7. Back up service data before updating. For managed updates use `~/.local/bin/bluadio rollback` to return to the previous version. Replacing only the binary leaves an incompatible database. Older versions cannot retain the new device records.
+Back up service data before updating. For managed installations use `~/.local/bin/bluadio rollback` to revert. Ethernet improved playback with BLE scanning in a user report. Long sessions and physical headset switching remain unverified.
 
-## 변경 사항
+재생 중 같은 헤드셋에서 Assist를 사용하려면 서비스 0.14.0과 hass-bluadio 0.12.0을 함께 사용하세요. 승인한 장치에서만 마이크와 프로필 전환을 허용하세요. 서비스가 `finite_headset_resume`을 제공하고 준비가 확인된 경우 완전히 수신된 8 MiB 이하의 탐색 가능한 곡을 보존합니다. 출력 복구와 응답 성공을 확인한 뒤 원래 재생 중이던 곡만 재개합니다. 일시정지·정지 또는 연결 변경 시 자동 재개하지 않습니다. 나머지 음원은 먼저 정지하세요. 실패하면 `bluadio doctor`로 상태를 확인하고 원래 헤드셋을 다시 연결하세요. 복구를 요청하기 전에 상태를 확인하고 결과가 불명확한 명령은 반복하지 마세요.
 
-- Bluetooth 장치 등록, 배터리 조회, AVRCP·HID 이벤트와 버튼 학습을 지원합니다.
-- 재생 중인 Bluetooth 장치의 음량을 조절할 수 있습니다. 기본 제어는 MPV이며 제어 대상을 바꾸는 순간에는 음량이 변하지 않습니다.
-- 승인한 HFP/HSP 헤드셋의 마이크를 사용할 수 있습니다. 같은 헤드셋에서 재생과 수음을 전환하려면 장치별 동의와 일시정지 확인이 필요합니다. 재생은 자동으로 재개되지 않습니다.
-- `bluadio doctor`로 준비 상태를 확인하세요. HA에서 새 기능을 사용하려면 이를 지원하는 통합 버전이 필요합니다. 실기기 및 HA 연동 검증은 남아 있습니다.
+업데이트 전 데이터를 백업하세요. 관리형 설치에서는 `~/.local/bin/bluadio rollback`으로 되돌립니다. LAN 전환 후 BLE 검색 병행 재생이 크게 개선됐다는 사용자 관찰이 있습니다. 장시간 동작과 실제 헤드셋 전환은 미검증입니다.
 
-**업데이트와 복구** — DB 스키마가 6에서 7로 변경됩니다. 업데이트 전에 서비스 데이터를 백업하세요. 내장 업데이트로 설치했다면 `~/.local/bin/bluadio rollback`으로 이전 버전으로 돌아가세요. 실행 파일만 교체하면 구버전에서 DB를 열 수 없습니다. 구버전에는 신규 장치 등록 정보가 유지되지 않습니다.
-
-[Host guide](https://github.com/eigger/bluadio/blob/v0.13.0/INSTALL.md) · [설치 및 진단 안내](https://github.com/eigger/bluadio/blob/v0.13.0/INSTALL.ko.md)
+[Host guide](https://github.com/eigger/bluadio/blob/v0.14.0/INSTALL.md) · [설치 안내](https://github.com/eigger/bluadio/blob/v0.14.0/INSTALL.ko.md)

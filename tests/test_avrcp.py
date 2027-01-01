@@ -504,3 +504,33 @@ async def test_avrcp_ws_events_swapped_order_and_player_refcount(tmp_path):
     finally:
         await server.close()
         db.db.close()
+
+
+def test_physical_change_wins_over_delayed_echo_and_previous_connection():
+    mgr = AvrcpManager()
+    mgr.on_connected("a", "first")
+    mgr.on_connected("b", "other")
+
+    def report(raw, seq, muted=False):
+        return mgr.observe_volume(
+            "a",
+            connection_epoch="first",
+            raw_volume=raw,
+            muted=muted,
+            available=True,
+            signal_seq=seq,
+        )
+
+    report(30, 1)
+    mgr.record_outgoing_target("a", connection_epoch="first", volume=60 / 127)
+    event, _ = report(42, 3, True)
+    assert event and event["muted"] is True
+    mgr.finish_write("a", "first", 60)
+    assert report(60, 2)[0] is None
+    assert mgr.get_volume("a")["raw_volume"] == 42
+    assert mgr.get_volume("a")["muted"] is True
+    assert not mgr.get_volume("b")["available"]
+    mgr.on_connected("a", "second")
+    mgr.finish_write("a", "first", 60)
+    assert report(60, 4)[0] is None
+    assert not mgr.get_volume("a")["available"]

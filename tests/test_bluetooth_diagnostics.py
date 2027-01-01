@@ -90,3 +90,8 @@ async def test_doctor_bounds_devices(monkeypatch):
     assert result["device_count"] == 70
     assert result["devices_truncated"] is True
     assert len(result["devices"]) == 64
+    assert result["devices"][0]["headset"]["recovery_hint"] is None
+    manager.profiles.get = lambda _: SimpleNamespace(state="restore_failed")
+    report = await diagnostic.bluetooth_diagnostics(manager, None)
+    assert "original headset" in report["devices"][0]["headset"]["recovery_hint"]
+    assert "private" not in json.dumps(report)

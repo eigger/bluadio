@@ -359,3 +359,22 @@ async def test_previously_paused_track_stays_paused(finite):
     assert x.p.book.request(finish["request_id"])["status"] == "succeeded"
     assert calls[-2:] == ["restore", "announce"]
     assert "resume" not in calls
+
+
+async def test_reconnected_headset_cannot_finish_previous_capture(finite):
+    x, grant, manager, did, epoch, calls = finite
+    _, capture = await suspend_and_capture(finite)
+    await manager.stop_audio_input_session(capture["session_id"])
+    async with asyncio.timeout(3):
+        while manager.profiles.get(did).state != "idle":
+            await asyncio.sleep(0.01)
+    manager._records[did].connection_epoch = uid()
+    finish = command(grant, 3, "finite_finish")
+    finish["args"] = {
+        "suspend_seq": 2,
+        "url": "https://ha.example/response",
+        "resume": True,
+    }
+    with pytest.raises(Fault):
+        x.p.command(grant["speaker_id"], finish)
+    assert not {"restore", "announce", "resume"}.intersection(calls)
