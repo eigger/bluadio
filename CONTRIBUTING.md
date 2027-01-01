@@ -37,3 +37,9 @@ The owner runs `sh tools/new-key.sh` once to create the signing key and commits 
 Edit the one-line installer in `tools/install.sh`. Run `shellcheck install.sh tools/*.sh` and `python -m pytest tests/test_install_script.py`. The tests serve a throwaway signed release over local HTTPS. `tools/combine.py` writes a filled copy for a beta or stable version. Never commit it. The root `install.sh` is the fixed public address. It only finds the newest release and applies to new installations as soon as it reaches main, so keep checks out of it.
 
 With an active user systemd session run `.venv/bin/python tools/install_smoke.py dist/bluadio` to check installation in a temporary home. Record missing coverage and independently review sensitive changes as described in TASKS.md.
+
+## Selecting CI tests
+
+The test_scope action follows the test selection rules in hass-repo-standards v1.4.0. A PR changing only Markdown documentation, documentation images or the paired Bluadio version in pyproject.toml and uv.lock skips full tests. Documentation still runs the API example and public installer checks. Lint continues. Uncovered examples, dependency changes, missing comparisons and manual or scheduled runs use full tests.
+
+A main push needs proof of a successful test step for the same job and workflow. A merged PR must have the same tree and contain its base. Documentation and version pushes can trace back up to ten first parents across non-code changes. Cross tests must also match the other checkout revision. Failure to verify runs the tests. Release packaging, installation, signature checks and publication are independent.

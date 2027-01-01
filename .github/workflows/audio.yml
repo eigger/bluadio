@@ -16,12 +16,27 @@ jobs:
     steps:
       - run: |
           apt-get update
-          apt-get install -y --no-install-recommends git dbus-daemon pipewire pipewire-bin wireplumber mpv ffmpeg
+          apt-get install -y --no-install-recommends git ca-certificates
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+          fetch-depth: 12
+      - name: Select tests
+        id: scope
+        uses: ./.github/actions/test_scope
+        with:
+          check-id: ${{ job.check_run_id }}
+          test-step: Virtual playback
+      - if: steps.scope.outputs.full != 'false'
+        run: apt-get install -y --no-install-recommends dbus-daemon pipewire pipewire-bin wireplumber mpv ffmpeg
+      - if: steps.scope.outputs.full != 'false'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: '3.14'
           enable-cache: false
-      - run: uv run --locked python tools/audio_smoke.py
+      - name: Virtual playback
+        if: steps.scope.outputs.full != 'false'
+        run: uv run --locked python tools/audio_smoke.py
+      - name: PR ${{ github.event.number }} on ${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'
+        run: echo "Full checks passed on this pull request base."
