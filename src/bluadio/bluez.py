@@ -34,6 +34,7 @@ AVRCP_UUIDS = (
 HID_CLASSIC = "00001124-0000-1000-8000-00805f9b34fb"
 HID_HOGP = "00001812-0000-1000-8000-00805f9b34fb"
 HID_UUIDS = (HID_CLASSIC, HID_HOGP)
+HID_ICONS = frozenset({"input-mouse", "input-keyboard", "input-gaming", "input-tablet"})
 HSP_HS = "00001108-0000-1000-8000-00805f9b34fb"
 HSP_AG = "00001112-0000-1000-8000-00805f9b34fb"
 HFP_HF = "0000111e-0000-1000-8000-00805f9b34fb"
@@ -81,6 +82,37 @@ def transport(path: str) -> str:
     return "onboard" if "platform" in parts else "unknown"
 
 
+def _is_static_random_address(address: str) -> bool:
+    """BLE static random addresses have the two most-significant bits set (0b11)."""
+    try:
+        return (int(address.split(":", 1)[0], 16) & 0xC0) == 0xC0
+    except ValueError:
+        return False
+
+
+def _is_hid_hint(d: dict, uuids: list[str]) -> bool:
+    """Detect HID capability from UUIDs, BLE Appearance, Icon, or Classic CoD."""
+    if any(str(u).lower() in HID_UUIDS for u in uuids):
+        return True
+    appearance = d.get("Appearance")
+    if type(appearance) is int and (appearance & 0xFFC0) == 0x03C0:
+        return True
+    icon = d.get("Icon")
+    if isinstance(icon, str) and icon in HID_ICONS:
+        return True
+    device_class = d.get("Class")
+    return type(device_class) is int and (device_class & 0x1F00) == 0x500
+
+
+def _discovery_filter(include_all: bool) -> dict[str, Variant]:
+    if include_all:
+        return {
+            "Transport": Variant("s", "auto"),
+            "DuplicateData": Variant("b", True),
+        }
+    return {"Transport": Variant("s", "bredr")}
+
+
 async def settle(operation: asyncio.Task) -> None:
     try:
         await asyncio.shield(operation)
@@ -111,6 +143,7 @@ class BlueZ:
         self._device_observer: Callable[[dict], None] | None = None
         self.observers: dict[str, Callable[[dict], None]] = {}
         self.scan_include_all: dict[str, bool] = {}
+        self._filter_tasks: set[asyncio.Task[None]] = set()
         self.delays: dict[str, dict] = {}
         self.delay_devices: dict[str, str] = {}
         self.closed_delays: deque[dict] = deque(maxlen=4)
@@ -979,17 +1012,33 @@ class BlueZ:
             self.tell("device", device=ending(path), **noted)
         adapter_path = d.get("Adapter", "")
         observe = self.observers.get(adapter_path)
-        if (
-            not observe
-            or "RSSI" not in delta
-            or not d.get("Address")
-            or d.get("AddressType") == "random"
-        ):
+        if not observe or not d.get("Address"):
+            return
+        include_all = bool(self.scan_include_all.get(adapter_path))
+        if include_all:
+            has_rssi = "RSSI" in delta
+            has_meta = d.get("RSSI") is not None and any(
+                k in delta for k in ("Name", "UUIDs", "Appearance", "Icon", "Class")
+            )
+            if not has_rssi and not has_meta:
+                return
+        elif "RSSI" not in delta or d.get("AddressType") == "random":
             return
         uuids = list(d.get("UUIDs", []))
         is_sink = SINK in uuids
         is_audio = (d.get("Class", 0) & 0x1F00) == 0x400
-        if self.scan_include_all.get(adapter_path):
+        if include_all:
+            is_hid = _is_hid_hint(d, uuids)
+            if d.get("AddressType") == "random" and not (
+                is_hid
+                or bool(d.get("Paired"))
+                or (
+                    _is_static_random_address(str(d["Address"]))
+                    and bool(d.get("Name"))
+                    and not d.get("ServiceData")
+                )
+            ):
+                return
             has_battery = path in self.batteries or any(
                 str(u).lower() == BATTERY_SERVICE for u in uuids
             )
@@ -999,10 +1048,11 @@ class BlueZ:
                     "name": d.get("Name"),
                     "sink": is_sink,
                     "audio": is_audio,
+                    "hid": is_hid,
                     "uuids": uuids,
                     "battery": has_battery,
                     "paired": bool(d.get("Paired")),
-                    "rssi": delta["RSSI"],
+                    "rssi": delta.get("RSSI", d["RSSI"]),
                 }
             )
             return
@@ -1159,7 +1209,7 @@ class BlueZ:
         return result
 
     async def bonded_devices(self) -> list[dict]:
-        """All paired non-random devices across known adapters with battery state."""
+        """All paired devices across known adapters with battery state."""
         await self.adapters()
         names = {path: adapter for adapter, path in self.paths.items()}
         items: list[dict] = []
@@ -1167,7 +1217,6 @@ class BlueZ:
             if (
                 not d.get("Paired")
                 or not d.get("Address")
-                or d.get("AddressType") == "random"
                 or d.get("Adapter") not in names
             ):
                 continue
@@ -1350,9 +1399,30 @@ class BlueZ:
                     )
                 await asyncio.sleep(0.5)
 
+    async def _apply_discovery_filter(self, path: str, include_all: bool) -> None:
+        if path not in self.observers or self.scan_include_all.get(path) != include_all:
+            return
+        with suppress(Fault, TimeoutError, OSError):
+            await self.call(
+                path,
+                ADAPTER,
+                "SetDiscoveryFilter",
+                "a{sv}",
+                [_discovery_filter(include_all)],
+            )
+
     def set_scan_include_all(self, adapter: str, include_all: bool) -> None:
         if path := self.paths.get(adapter):
+            prev = self.scan_include_all.get(path)
             self.scan_include_all[path] = include_all
+            if path in self.observers and prev != include_all:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                task = loop.create_task(self._apply_discovery_filter(path, include_all))
+                self._filter_tasks.add(task)
+                task.add_done_callback(self._filter_tasks.discard)
 
     async def scan(
         self,
@@ -1367,7 +1437,7 @@ class BlueZ:
             ADAPTER,
             "SetDiscoveryFilter",
             "a{sv}",
-            [{"Transport": Variant("s", "bredr")}],
+            [_discovery_filter(include_all)],
         )
         self.observers[path] = observe
         self.scan_include_all[path] = include_all

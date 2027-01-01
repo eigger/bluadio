@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.14.2 · 2027-01-01 · API v1
+
+Fix Bluetooth device discovery for BLE HID mice, keyboards and similar peripherals when scanning with `scope="devices"`. Device scans now use `Transport="auto"` with duplicate reports enabled (speaker-only `scope="audio"` scans keep `Transport="bredr"`), allow HID-hinted BLE devices (including Static Random and RPA addresses during pairing) and named Static Random devices without `ServiceData`, process follow-up `SCAN_RSP` metadata updates (`Name`, `UUIDs`, `Appearance`, `Icon`, `Class`), dynamically upgrade active scan filters when a device scan joins an audio scan, detect `hid_input` from BlueZ `Appearance`/`Icon`/Classic Peripheral class, and include paired BLE devices in `bonded_devices()` (A2DP speaker `bonded()` remains unchanged). No Home Assistant integration update or re-pairing is required.
+
+Back up service data before updating. Managed installations can revert with `~/.local/bin/bluadio rollback`. Tested with simulated D-Bus responses; physical BLE mouse verification on Raspberry Pi is pending.
+
+**변경 사항**
+
+- `scope="devices"` 장치 검색 시 BLE HID 마우스·키보드 등 주변기기가 발견되지 않던 문제를 수정했습니다. 장치 검색은 `Transport="auto"`(`DuplicateData=true`)를 사용하고(스피커 전용 `scope="audio"`는 기존 `Transport="bredr"` 유지), HID 힌트가 있는 BLE 장치(페어링 중 RPA 포함)와 `ServiceData`가 없는 이름 있는 Static Random 장치를 허용합니다.
+- `RSSI` 이후 도착하는 `SCAN_RSP` 메타데이터(`Name`, `UUIDs`, `Appearance`, `Icon`, `Class`) 변경을 반영하고, 진행 중인 오디오 검색에 장치 검색이 합류할 때 실시간으로 `SetDiscoveryFilter`를 전환하며, BlueZ `Appearance`/`Icon`/Classic Peripheral 클래스로도 `hid_input`을 감지합니다. `bonded_devices()`에 페어링된 BLE 장치를 포함합니다(`bonded()` 스피커 목록은 그대로 유지).
+- HA 통합 업데이트나 기존 기기 재페어링은 필요 없습니다. 업데이트 전에 서비스 데이터를 백업하고, 필요 시 `~/.local/bin/bluadio rollback`으로 복구하세요. 모의 D-Bus로 검증했으며 실물 BLE 마우스·Raspberry Pi 확인은 남아 있습니다.
+
 ## 0.14.1 · 2027-01-01 · API v1
 
 Fix repeated Bluetooth proxy scan failures on BlueZ. When active discovery returns `InProgress`, Bluadio tries once to release its own discovery session. If release cannot be confirmed, it blocks further starts. Other applications keep their discovery sessions. No Home Assistant integration update or re-pairing is required.
