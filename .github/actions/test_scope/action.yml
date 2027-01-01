@@ -1,0 +1,33 @@
+name: Select Bluadio tests
+description: Keep each check and skip expensive steps only with sufficient evidence
+inputs:
+  directory:
+    description: Checkout to compare
+    default: .
+  test-step:
+    description: Step that proves the full test ran
+    required: true
+  check-id:
+    description: Caller job check identifier
+    required: true
+outputs:
+  full:
+    description: Run all tests
+    value: ${{ steps.scope.outputs.full }}
+  docs:
+    description: Run documentation contracts
+    value: ${{ steps.scope.outputs.docs }}
+runs:
+  using: composite
+  steps:
+    - id: scope
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BEFORE: ${{ github.event.before }}
+        FORCED: ${{ github.event.forced }}
+        TEST_STEP: ${{ inputs.test-step }}
+        CHECK_RUN_ID: ${{ inputs.check-id }}
+        GH_TOKEN: ${{ github.token }}
+      run: python3 "$GITHUB_ACTION_PATH/scope.py"

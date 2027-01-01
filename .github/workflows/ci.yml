@@ -24,18 +24,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+          fetch-depth: 12
+      - name: Select tests
+        id: scope
+        uses: ./.github/actions/test_scope
+        with:
+          check-id: ${{ job.check_run_id }}
+          test-step: Test
+      - if: steps.scope.outputs.full != 'false' || matrix.python == '3.14'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
           enable-cache: false
-      - run: sudo apt-get update && sudo apt-get install -y dbus-daemon openssl
+      - if: steps.scope.outputs.full != 'false'
+        run: sudo apt-get update && sudo apt-get install -y dbus-daemon openssl
       - name: Install dependencies
+        if: steps.scope.outputs.full != 'false' || matrix.python == '3.14'
         run: |
           uv sync --locked
           if [ "${{ matrix.deps }}" = minimum ]; then
             uv pip install --upgrade --resolution lowest-direct -r pyproject.toml
           fi
-          uv pip install pip build
+          if [ "${{ steps.scope.outputs.full }}" != false ]; then
+            uv pip install pip build
+          fi
       - name: Static checks
         if: matrix.python == '3.14'
         run: |
@@ -43,13 +55,19 @@ jobs:
           .venv/bin/ruff format --check .
           .venv/bin/mypy src
           shellcheck install.sh tools/*.sh
+      - name: Documentation contracts
+        if: steps.scope.outputs.docs == 'true' && matrix.python == '3.14'
+        run: |
+          .venv/bin/python -m pytest -q tests/test_runtime.py::test_examples \
+            tests/test_install_script.py::test_documents_use_the_address_that_never_changes
       - name: Test
+        if: steps.scope.outputs.full != 'false'
         run: |
           .venv/bin/python -m pip check
           export PATH="$PWD/.venv/bin:$PATH"
           .venv/bin/python -m pytest -q
       - name: Install wheel outside the source tree
-        if: matrix.deps == 'locked'
+        if: matrix.deps == 'locked' && steps.scope.outputs.full != 'false'
         run: |
           .venv/bin/python -m build
           uv venv --seed "$RUNNER_TEMP/wheel"
