@@ -18,6 +18,7 @@ from aiohttp import web
 from .api import Control
 from .audio_capture import PipeWireCaptureBackend
 from .ble_bluez import BleBlueZ
+from .bluetooth_diagnostics import bluetooth_diagnostics
 from .bluez import BlueZ
 from .discovery import addresses, advertise
 from .graph import Graph, snapshot, wired_outputs
@@ -138,6 +139,10 @@ async def serve(
                 if action == b"doctor\n" and isinstance(runtime.bluetooth, BlueZ):
                     radio = runtime.bluetooth
                     data["a2dp_delay"] = [*radio.delays.values(), *radio.closed_delays]
+                if action == b"doctor\n":
+                    data["bluetooth_diagnostics"] = await bluetooth_diagnostics(
+                        api.devices, runtime.bluetooth
+                    )
                 if action == b"health\n":
                     data.update(
                         bridge_id=store.identity(),

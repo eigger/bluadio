@@ -102,6 +102,23 @@ def _find_profile_index(info: dict, target_profile: str) -> int | None:
     return None
 
 
+def profile_status(graph: Graph, root: str, address: str) -> dict:
+    sink = graph.sink(root, address)
+    source = graph.source(root, address)
+    card = _find_card(graph, root, address)
+    prof = _active_profile_name(card[1]) if card is not None else None
+    if prof is None and source is not None:
+        prof = source.profile
+    return {
+        "profile": prof,
+        "output_ready": is_a2dp_profile(prof)
+        and sink is not None
+        and card is not None
+        and sink.device == card[0],
+        "input_ready": source is not None,
+    }
+
+
 class PipeWireProfileBackend:
     """Switches a single approved BlueZ PipeWire card profile via wpctl."""
 
@@ -117,20 +134,7 @@ class PipeWireProfileBackend:
                 graph = await snapshot()
         except Exception:
             return {"profile": None, "output_ready": False, "input_ready": False}
-        sink = graph.sink(root, address)
-        source = graph.source(root, address)
-        card = _find_card(graph, root, address)
-        prof = _active_profile_name(card[1]) if card is not None else None
-        if prof is None and source is not None:
-            prof = source.profile
-        return {
-            "profile": prof,
-            "output_ready": is_a2dp_profile(prof)
-            and sink is not None
-            and card is not None
-            and sink.device == card[0],
-            "input_ready": source is not None,
-        }
+        return profile_status(graph, root, address)
 
     async def switch_profile(
         self,

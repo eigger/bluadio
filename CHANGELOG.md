@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased · API v1
+
+- Use an approved headset for playback and microphone capture, with an explicit pause and output recovery. Control Bluetooth device volume on the active route and inspect the route with `bluadio doctor`. See the [host guide](INSTALL.md#check-the-headset-and-device-volume).
+- 장치별 동의와 일시정지 확인을 거쳐 한 헤드셋에서 재생과 마이크를 전환하고 원래 출력을 복구할 수 있습니다. 활성 경로에서 Bluetooth 장치 음량을 조절하고 `bluadio doctor`로 상태를 확인할 수 있습니다. [호스트 가이드](INSTALL.ko.md#헤드셋과-장치-음량-확인)를 참고하세요.
+
 ## 0.12.0 · 2026-12-31 · API v1
 
 - Update both Bluadio v0.12.0 and hass-bluadio 0.11.0 for the new BLE settings. Automatic scanning listens passively when supported and briefly switches to active scanning on Home Assistant requests. Otherwise it uses active scanning.

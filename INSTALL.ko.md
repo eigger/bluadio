@@ -71,6 +71,33 @@ Linux에서 uv, binutils와 Python 빌드 환경을 준비하고 저장소 루�
 
 스피커로 재생하는 동안 `bluadio doctor`의 `a2dp_delay`를 확인하세요. `available`은 BlueZ에서 Delay 값을 관측했다는 뜻입니다. `unknown`은 지원 여부 미확인, 빈 목록은 관측된 출력 연결이 없다는 뜻입니다. `initial_ms`와 `current_ms`는 최초 관측값과 현재 보고값입니다. `null`은 값 없음이며 0과 다릅니다. `changes`에는 최근 16회 변경 시각(Unix 초), 지연(ms), 전송 상태가 남습니다. 종료된 연결은 최근 4개까지 보관하며 서비스 재시작 시 이력이 사라집니다. `bluadio monitor`에서는 새 `bluetooth.delay` 이벤트를 볼 수 있습니다. 실제 음향 지연을 측정하거나 출력을 보정하지 않습니다.
 
+### 헤드셋과 장치 음량 확인
+
+설치한 서비스와 같은 사용자로 아래 명령을 실행하세요. 실행 중인 서비스의 상태를 읽습니다. 장치를 연결하거나 음량을 바꾸거나 마이크를 열지 않습니다. 전체 진단에는 서버 주소도 포함되므로 공유할 때는 아래처럼 필요한 부분만 추출하세요.
+
+```sh
+~/.local/bin/bluadio doctor | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("bluetooth_diagnostics"), indent=2))'
+```
+
+- 결과가 `null`이면 `bluadio status`로 실행 중인 서비스 버전을 확인하세요. 이 항목이 포함된 버전으로 업데이트한 뒤 다시 확인합니다.
+- `tools`에서 `pw_dump`는 경로 조회, `wpctl`은 프로필 변경, `pw_cat`은 캡처에 필요합니다. 빠진 도구가 있으면 호스트의 PipeWire 및 WirePlumber 설치와 서비스 실행 경로를 확인하세요. `graph_available: false`이면 같은 사용자로 `systemctl --user status pipewire wireplumber`를 확인합니다. 이때 경로의 `null`은 미확인입니다.
+- `device_count`는 등록된 장치 수입니다. `devices`는 익명 목록이며 순서를 장치 식별자로 사용하지 마세요. `devices_truncated`가 참이면 일부만 표시됩니다. 한 번에 한 대상에서 상태를 바꿔 비교하세요. 제어할 대상은 인증된 클라이언트의 `GET /v1/devices`에서 확인합니다.
+
+#### 음량 확인
+
+1. [장치 음량 설정](README.ko.md#bluetooth-장치-음량-조절)을 확인하고 승인한 스피커로 낮은 음량에서 재생하세요. `volume.enabled`는 장치의 AVRCP 설정입니다. `transport_eligible`이 거짓이면 하나의 활성 A2DP 전송에서 음량을 확인할 수 있는지 점검하세요. 재생 전이나 일시정지 중에는 장치에서 이 정보를 제공하지 않을 수 있습니다.
+2. `observed_volume_available`이 참일 때 물리 버튼을 한 단계 조절하고 다시 조회합니다. `observed_raw_volume`은 0~127이며 0은 유효한 값입니다. 보고값이 없으면 MPV를 계속 사용하세요.
+3. 서비스가 `device_volume`을 제공하고 장치의 `avrcp_volume.write_enabled`가 참이면 현재 장치 음량으로 제어 대상을 선택합니다. `volume_axis`가 `device`로 바뀌고 소리 크기는 그대로여야 합니다. 다음 요청에서 한 단계 낮추고 실제 보고값을 확인합니다. 각 요청은 새 요청 ID와 증가한 명령 순번을 사용합니다. 반향을 새 명령으로 보내지 마세요.
+4. `volume_axis_locked`이면 양쪽 현재 값을 다시 읽습니다. `volume_changed` 또는 `outcome_unknown`이면 장치의 최신 상태를 확인하고 자동 재시도하지 마세요. MPV로 돌아갈 때도 현재 MPV 값으로 먼저 선택합니다.
+
+#### 마이크와 복구 확인
+
+1. [헤드셋 전환 설정](README.ko.md#한-헤드셋으로-듣고-말하기)을 마치고 `headset.switching_enabled`, `input_enabled`와 `connected`를 확인합니다. 전환 전에는 `profile`이 `a2dp`이고 `output_ready`가 참이어야 합니다. `input_ready`는 HFP 전환 후 확인합니다.
+2. 소유 클라이언트에서 재생을 멈추고 임대 반환이 완료될 때까지 기다립니다. 사용자가 동의한 곳에서만 5초 캡처를 요청합니다. `busy`이면 기존 재생이나 수음이 끝날 때까지 기다리세요. 다른 클라이언트의 연결을 강제로 끊지 마세요.
+3. 발급 후 10초 안에 `/v1/audio-input/sessions/{session_id}/stream`을 WSS로 엽니다. 기존 인증 헤더와 `X-Bluadio-Stream-Token` 헤더를 사용하세요. 토큰을 URL에 넣지 마세요. `headset.profile`이 `hfp`이고 `input_ready`가 참인지 확인합니다. `capture_state`와 실제 수신을 구분하세요. 정상 프레임은 20ms당 640바이트입니다. 길이만 확인하고 원음이나 인증값을 저장하지 마세요.
+4. `DELETE /v1/audio-input/sessions/{session_id}`로 종료하거나 만료를 기다립니다. `capture_state`가 `idle`로 돌아오고 `transition`이 복구를 거쳐 `idle`이 되며 원래 출력이 준비되는지 확인하세요. 사용자가 멈춘 음악이 다시 시작되거나 다른 출력으로 소리가 나면 시험을 중단하세요.
+5. `recovery_required`가 참이면 원래 헤드셋을 다시 연결하고 수음 종료를 확인합니다. `restore_failed` 상태에서만 새 요청 ID로 출력 복구를 요청하세요. 응답을 잃었다면 상태를 먼저 조회합니다. [API 예시](tests/fixtures/v1.json)의 식별자는 예시이므로 실제 요청에는 현재 연결 값을 사용하세요.
+
 ## 선택 기능: BLE 프록시
 
 선택 기능 `ble_proxy`(API v1)는 신규·기존 설치 모두 기본 꺼짐입니다. Home Assistant의 **설정 → 기기 및 서비스 → Bluadio → 구성**에서 설정합니다.
