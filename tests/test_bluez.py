@@ -696,7 +696,7 @@ async def test_scan_include_all_uses_auto_transport_and_upgrades_live():
 
 
 def test_device_scan_discovers_ble_hid_and_filters_noise():
-    from bluadio.bluez import HID_HOGP
+    from bluadio.bluez import AVRCP_UUIDS, HFP_HF, HID_HOGP
 
     radio = BlueZ()
     found = []
@@ -749,55 +749,135 @@ def test_device_scan_discovers_ble_hid_and_filters_noise():
     )
     assert len(found) == 1 and found[0]["hid"] is True
 
-    # 4. Named Static Random mouse without ServiceData or HID hint
+    # 4. Audio devices detected by Class, Sink, HFP, AVRCP, Icon, and BLE Appearance
+    audio_cases = [
+        ("/aud_class", {"Address": "02:10:00:00:00:01", "Class": 0x400}),
+        ("/aud_sink", {"Address": "02:10:00:00:00:02", "UUIDs": [SINK]}),
+        ("/aud_hfp", {"Address": "02:10:00:00:00:03", "UUIDs": [HFP_HF]}),
+        ("/aud_avrcp", {"Address": "02:10:00:00:00:04", "UUIDs": [AVRCP_UUIDS[0]]}),
+        (
+            "/aud_icon",
+            {"Address": "02:10:00:00:00:05", "Icon": "audio-headphones"},
+        ),
+        (
+            "/aud_app",
+            {
+                "Address": "C2:10:00:00:00:06",
+                "AddressType": "random",
+                "Appearance": 0x0841,
+            },
+        ),
+    ]
     found.clear()
-    radio.update(
-        "/mouse_static",
-        {
-            "Adapter": "/a",
-            "Address": "D4:11:22:33:44:88",
-            "AddressType": "random",
-            "Name": "Office Mouse",
-            "RSSI": -58,
-        },
-    )
-    assert len(found) == 1 and found[0]["hid"] is False
+    for path, extra in audio_cases:
+        radio.update(
+            path,
+            {"Adapter": "/a", "Name": "Audio", "RSSI": -50, **extra},
+        )
+    assert len(found) == len(audio_cases)
+    assert all(item["audio"] is True for item in found)
 
-    # 5. Noise excluded: smartphone RPA, unnamed beacon, BLE sensor with ServiceData
+    # 5. Noise excluded for BOTH random and public addresses without Audio/HID/Paired hints
     found.clear()
-    radio.update(
-        "/phone",
-        {
-            "Adapter": "/a",
-            "Address": "5A:22:33:44:55:66",
-            "AddressType": "random",
-            "Name": "Phone",
-            "RSSI": -40,
-        },
-    )
-    radio.update(
-        "/beacon",
-        {
-            "Adapter": "/a",
-            "Address": "C8:22:33:44:55:66",
-            "AddressType": "random",
-            "RSSI": -40,
-        },
-    )
-    radio.update(
-        "/sensor",
-        {
-            "Adapter": "/a",
-            "Address": "C9:22:33:44:55:66",
-            "AddressType": "random",
-            "Name": "Temp Sensor",
-            "ServiceData": {"0000fcd2-0000-1000-8000-00805f9b34fb": b"\x40"},
-            "RSSI": -40,
-        },
-    )
+    noise_cases = [
+        (
+            "/mouse_static_no_hint",
+            {
+                "Address": "D4:11:22:33:44:88",
+                "AddressType": "random",
+                "Name": "Unnamed Hintless",
+            },
+        ),
+        (
+            "/static_mfr",
+            {
+                "Address": "D5:11:22:33:44:88",
+                "AddressType": "random",
+                "Name": "Watch",
+                "ManufacturerData": {76: b"\x01\x02"},
+            },
+        ),
+        (
+            "/phone_rpa",
+            {
+                "Address": "5A:22:33:44:55:66",
+                "AddressType": "random",
+                "Name": "Phone",
+            },
+        ),
+        (
+            "/beacon",
+            {
+                "Address": "C8:22:33:44:55:66",
+                "AddressType": "random",
+            },
+        ),
+        (
+            "/sensor_random",
+            {
+                "Address": "C9:22:33:44:55:66",
+                "AddressType": "random",
+                "Name": "Temp Sensor",
+                "ServiceData": {"0000fcd2-0000-1000-8000-00805f9b34fb": b"\x40"},
+            },
+        ),
+        (
+            "/sensor_public_named",
+            {
+                "Address": "02:33:44:55:66:01",
+                "AddressType": "public",
+                "Name": "BLE Sensor",
+                "ServiceData": {"0000fcd2-0000-1000-8000-00805f9b34fb": b"\x40"},
+            },
+        ),
+        (
+            "/tv_public_mfr",
+            {
+                "Address": "02:33:44:55:66:02",
+                "AddressType": "public",
+                "ManufacturerData": {117: b"\x42\x04"},
+            },
+        ),
+        (
+            "/classic_phone",
+            {
+                "Address": "02:33:44:55:66:03",
+                "AddressType": "public",
+                "Name": "Classic Phone",
+                "Class": 0x0200,
+            },
+        ),
+        (
+            "/classic_computer",
+            {
+                "Address": "02:33:44:55:66:04",
+                "AddressType": "public",
+                "Name": "Laptop",
+                "Class": 0x0100,
+            },
+        ),
+    ]
+    for path, extra in noise_cases:
+        radio.update(path, {"Adapter": "/a", "RSSI": -40, **extra})
     assert not found
 
-    # 6. Classic audio scan still ignores random-address devices
+    # Paired non-Audio/non-HID device is still included in scope=devices.
+    radio.update(
+        "/paired_classic_phone",
+        {
+            "Adapter": "/a",
+            "Address": "02:33:44:55:66:05",
+            "AddressType": "public",
+            "Name": "Paired Phone",
+            "Class": 0x0200,
+            "Paired": True,
+            "RSSI": -45,
+        },
+    )
+    assert len(found) == 1 and found[0]["paired"] is True
+
+    # 6. Classic audio scan still ignores random-address and public pure BLE ads
+    found.clear()
     radio.scan_include_all["/a"] = False
     radio.update(
         "/random_audio",
@@ -807,6 +887,17 @@ def test_device_scan_discovers_ble_hid_and_filters_noise():
             "AddressType": "random",
             "Name": "BLE Speaker",
             "UUIDs": [SINK],
+            "RSSI": -45,
+        },
+    )
+    radio.update(
+        "/public_ble_ad",
+        {
+            "Adapter": "/a",
+            "Address": "02:99:88:77:66:55",
+            "AddressType": "public",
+            "Name": "BLE Tag",
+            "ManufacturerData": {76: b"\x02\x15"},
             "RSSI": -45,
         },
     )
@@ -961,14 +1052,23 @@ async def test_scan_filter_race_ordering_and_error_retry():
 
 
 def test_device_scan_invalidated_rssi_and_hid_boundaries():
-    from bluadio.bluez import _is_hid_hint, _is_static_random_address
+    from bluadio.bluez import (
+        AUDIO_ICONS,
+        AVRCP_UUIDS,
+        HFP_HF,
+        _is_audio_hint,
+        _is_hid_hint,
+    )
 
-    assert _is_static_random_address("C0:11:22:33:44:55") is True
-    assert _is_static_random_address("FF:11:22:33:44:55") is True
-    assert _is_static_random_address("C:11:22:33:44:55") is False
-    assert _is_static_random_address("C23:11:22:33:44:55") is False
-    assert _is_static_random_address("-1:11:22:33:44:55") is False
-    assert _is_static_random_address("7F:11:22:33:44:55") is False
+    assert _is_audio_hint({"Appearance": 0x083F}, []) is False
+    assert _is_audio_hint({"Appearance": 0x0840}, []) is True
+    assert _is_audio_hint({"Appearance": 0x087F}, []) is True
+    assert _is_audio_hint({"Appearance": 0x0880}, []) is False
+    assert _is_audio_hint({"Appearance": True}, []) is False
+    assert all(_is_audio_hint({"Icon": icon}, []) is True for icon in AUDIO_ICONS)
+    assert _is_audio_hint({}, [HFP_HF]) is True
+    assert _is_audio_hint({}, [AVRCP_UUIDS[0]]) is True
+    assert _is_audio_hint({"Class": 0x400}, []) is True
 
     assert _is_hid_hint({"Appearance": 0x03BF}, []) is False
     assert _is_hid_hint({"Appearance": 0x03C0}, []) is True
