@@ -47,6 +47,33 @@ Playback ends when the terminal closes. While Home Assistant uses the adapter th
 
 During playback, check `a2dp_delay` in `bluadio doctor`. Reporting is `available` if BlueZ exposed a Delay value and `unknown` if unconfirmed. An empty list means no output transport was observed. `initial_ms` and `current_ms` show the first observed and current reported values. A missing value is `null`, distinct from zero. Each transport retains its last 16 `changes` with Unix time in seconds, delay in ms and transport state. The last four closed transports remain available until service restart. Watch new `bluetooth.delay` events with `bluadio monitor`. This neither measures acoustic latency nor adjusts playback.
 
+### Check the headset and device volume
+
+Run this as the service user. The command reads state without connecting a device, changing gain or opening the microphone. The full report includes server addresses. Extract only the Bluetooth section before sharing it.
+
+```sh
+~/.local/bin/bluadio doctor | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("bluetooth_diagnostics"), indent=2))'
+```
+
+- If the result is `null`, check the running version with `bluadio status` and update to a build that includes these checks.
+- In `tools`, `pw_dump` is needed to inspect routes, `wpctl` to change profiles and `pw_cat` to capture audio. Check PipeWire, WirePlumber and the service search path for missing tools. If `graph_available` is false, run `systemctl --user status pipewire wireplumber` as the same user. A `null` readiness value means unknown.
+- `device_count` counts registrations. The `devices` list is anonymous. Its order does not identify a device. If `devices_truncated` is true, only a subset is shown. Change one device at a time to compare results. Use the authenticated client's `GET /v1/devices` to choose the actual target.
+
+#### Volume check
+
+1. Follow [Bluetooth device volume](README.md#bluetooth-device-volume). Play quietly through the approved speaker. Check `volume.enabled` for AVRCP consent. If `transport_eligible` is false, check for one active A2DP transport reporting volume. It may be unavailable before playback or while paused.
+2. When `observed_volume_available` is true, press a physical volume button once and check again. `observed_raw_volume` ranges from 0 to 127, including zero. Keep using MPV if no reading is available.
+3. With the `device_volume` capability and `avrcp_volume.write_enabled` on the device, select device control at its current level. Verify that `volume_axis` changes to `device` without changing loudness. Lower it one step in the next command and check the actual reading. Use a new request ID and increasing sequence for each command. Never turn an echo into a new command.
+4. On `volume_axis_locked`, read both levels again. For `volume_changed` or `outcome_unknown`, refresh device state and avoid automatic retries. Use the current MPV level to select MPV again.
+
+#### Microphone and recovery check
+
+1. Follow [Listen and speak on one headset](README.md#listen-and-speak-on-one-headset). Check `connected`, `headset.switching_enabled` and `input_enabled`. Before switching, expect `profile` to be `a2dp` with `output_ready` true. Check `input_ready` after switching to HFP.
+2. Pause playback in the owning client and wait for lease release. With consent, request a five-second capture. On `busy`, wait for playback or capture to finish. Leave other clients connected.
+3. Within ten seconds, open `/v1/audio-input/sessions/{session_id}/stream` over WSS using the existing authorization header and `X-Bluadio-Stream-Token`. Keep tokens out of URLs. Check for `headset.profile` of `hfp` and `input_ready` true. Verify receipt separately from `capture_state`. Expect 640 bytes per 20 ms frame. Check length only and discard audio. Keep credentials out of logs.
+4. Send `DELETE /v1/audio-input/sessions/{session_id}` or wait for expiry. Check that `capture_state` and `transition` return to `idle` and the original output is ready. Stop testing if playback resumes by itself or audio reaches a different output.
+5. If `recovery_required` is true, reconnect the original headset and confirm capture has ended. Request output recovery with a new request ID only in `restore_failed`. If the response is lost, read the state first. Replace the identifiers in the [API examples](tests/fixtures/v1.json) with the current connection values.
+
 ## Optional BLE proxy
 
 The optional `ble_proxy` capability (API v1) is disabled by default for new and existing installations. Configure it from Home Assistant under **Settings → Devices & services → Bluadio → Configure**:

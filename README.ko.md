@@ -55,6 +55,8 @@ A2DP 출력과 HFP/HSP 마이크를 모두 지원하는 헤드셋에서 사용�
 
 연동 클라이언트는 기존 재생 임대의 `volume_set` 명령에 `args`로 `{"volume_axis":"device","volume":0.1,"connection_epoch":"현재 연결 값"}`을 보냅니다. 처음에는 예시 값 대신 현재 `avrcp_volume.volume`을 보내 장치를 선택합니다. 이때 양쪽 음량은 그대로 유지됩니다. 성공 후 같은 제어 대상과 연결 값으로 원하는 음량을 보냅니다. MPV로 돌아갈 때는 `volume_axis`를 생략하고 현재 `speaker.volume`을 보낸 뒤 다음 명령에서 조절하세요. 선택과 동시에 음량을 바꾸면 `volume_axis_locked`로 거절합니다. 음소거는 유지됩니다. `202` 응답 후 `command.finished`와 장치 상태를 확인하세요. 결과가 불명확하면 명령을 반복하지 말고 상태를 새로 읽으세요.
 
+[헤드셋과 장치 음량 확인](INSTALL.ko.md#헤드셋과-장치-음량-확인)
+
 ## 복구와 제거
 
 - `~/.local/bin/bluadio status`와 `~/.local/bin/bluadio doctor`로 진단합니다. 시작 실패 시 `~/.local/bin/bluadio logs`를 확인합니다.

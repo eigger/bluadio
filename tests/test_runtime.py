@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from bluadio.api import Control
+from bluadio.cli import ask
 from bluadio.runtime import Database, Runtime
 
 
@@ -52,6 +53,12 @@ async def test_cli(tmp_path):
         try:
             assert proc.stdout and b"ready" in await asyncio.wait_for(
                 proc.stdout.readline(), 5
+            )
+            report = await ask(path / "control.sock", "doctor")
+            assert report["address"][0][1] > 0 and report["sqlite"] and report["tls"]
+            assert report["bluetooth_diagnostics"]["devices"] == []
+            assert "bluetooth_diagnostics" not in await ask(
+                path / "control.sock", "health"
             )
         finally:
             if proc.returncode is None:
