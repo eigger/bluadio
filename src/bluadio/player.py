@@ -145,7 +145,7 @@ class Playback:
         self.sequence = 0
         self.stage = "starting the player"
         self.position_revision = 0
-        self.observed_position = None
+        self.observed_position: float | None = None
         self.values: dict = {
             "pause": True,
             "paused-for-cache": False,
@@ -262,9 +262,9 @@ class Playback:
             if not reply.done():
                 reply.set_result({"error": "success"})
 
-    async def call(self, *command: object, limit: float = 3) -> object:
+    async def call(self, *command: object, limit: float = 3) -> object | None:
         if self.ended:
-            return
+            return None
         require(self.writer, "playback_failed")
         assert self.writer
         self.sequence += 1
@@ -305,7 +305,9 @@ class Playback:
                     self.values[name] = data
                     if name == "time-pos":
                         self.position_revision += 1
-                        self.observed_position = data
+                        self.observed_position = (
+                            float(data) if type(data) in (int, float) else None
+                        )
                 if name == "duration":
                     self.lengths += 1
                 if name == "core-idle" and not data:
@@ -401,10 +403,11 @@ class Playback:
                 while self.position_revision <= revision:
                     require(self.valid() and not self.ended, "playback_failed")
                     await asyncio.sleep(0.05)
+            observed = self.observed_position
             require(
-                type(self.observed_position) in (int, float)
-                and math.isfinite(self.observed_position)
-                and abs(self.observed_position - resume_position) <= 0.1,
+                observed is not None
+                and math.isfinite(observed)
+                and abs(observed - resume_position) <= 0.1,
                 "seek_failed",
             )
             require(
@@ -675,6 +678,9 @@ class Player:
         paused = await playback.call("get_property", "pause")
         position = await playback.call("get_property", "time-pos")
         seekable = playback.seekable
+        if type(position) not in (int, float):
+            raise Fault("playback_failed")
+        assert isinstance(position, (int, float))
         require(
             valid()
             and not playback.ended
@@ -684,14 +690,15 @@ class Player:
             and playback.finite_source_complete
             and playback.finite_source is not None
             and bool(playback.finite_source)
-            and type(position) in (int, float)
             and math.isfinite(position)
             and seekable is not None
             and seekable[0] <= position <= seekable[1],
             "playback_failed",
         )
+        assert playback.finite_source is not None
         source = bytes(playback.finite_source)
         args = dict(playback.args)
+        args.pop("feed", None)
         args.update(
             volume=playback.values["volume"] / 100, muted=playback.values["mute"]
         )
@@ -719,12 +726,17 @@ class Player:
         source, args, position = self.suspended_finite.pop(sid)
 
         async def feed(write):
-            for offset in range(0, len(source), 65536):
-                require(valid(), "lease_expired")
-                await write(source[offset : offset + 65536])
+            nonlocal source
+            try:
+                for offset in range(0, len(source), 65536):
+                    require(valid(), "lease_expired")
+                    await write(source[offset : offset + 65536])
+            finally:
+                source = b""
 
         path = adapter if adapter.startswith("pw-") else self.locate(adapter)
         require(path and valid(), "sink_missing")
+        assert path
         current = self.active[sid] = Playback(
             path,
             address,

@@ -472,3 +472,5 @@ D9를 지원하는 양쪽에서만 `/v1/devices/{id}/restore-output` 경로에 P
 같은 활성 임대의 `finite_suspend`는 `device_id`, `connection_epoch`, `expected_command_seq`, `play_request_id`, `resume_after`를 받는다. 같은 곡과 최신 명령을 확인하고 MPV의 pause·위치·사본을 확인해 디코더를 닫은 뒤에만 성공한다. 캡처 요청은 이 명령의 임대 ID·세대·순번을 `playback_lease`로 전달하며, 서비스는 연결 세대와 유일한 점유 임대를 함께 검증한다. 새 제어·임대 종료가 들어오면 증명을 철회하고 캡처를 즉시 중단한다. 증명당 캡처는 한 번만 허용한다.
 
 캡처가 실제 종료되고 원래 출력이 복구된 뒤 `finite_finish`는 `suspend_seq`, 응답 `url`, 기존 `resume_after`와 같은 `resume` 값을 받는다. 동일 소유권과 명령 순번 아래 사본을 일시정지 복원하고 응답을 끝까지 재생한 다음에만 지정된 경우 원곡을 재개한다. 응답·복원 실패나 중간 사용자 제어 시 재개하지 않는다. 명령 접수는 완료가 아니므로 기존 요청 조회에서 성공을 확인하고, 불명확한 요청은 다시 보내지 않는다.
+
+보존 요청 이후 장치가 아직 준비되지 않았으면 일반 재생을 계속하고 사본만 만들지 않는다. 이 경우 후속 `finite_suspend`는 디코더를 닫기 전에 실패한다. 캡처 증명에는 `playback_lease`의 `lease_id`, `generation`, `command_seq`만 넣고 `finite_suspend`의 `resume_after`와 `finite_finish`의 `resume`은 일치해야 한다.

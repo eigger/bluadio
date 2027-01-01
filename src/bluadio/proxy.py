@@ -919,6 +919,8 @@ class Proxy:
     ) -> bool:
         """A proof is valid only for the sole, unchanged playback lease and device."""
         lid = proof.get("lease_id")
+        if not isinstance(lid, str):
+            return False
         hold = self.finite_holds.get(lid)
         if not hold or not self.book.valid(lid) or not self.finite_device_valid:
             return False
@@ -951,13 +953,15 @@ class Proxy:
         )
 
     def finite_capture_admit(self, proof: dict, device: dict) -> bool:
-        hold = self.finite_holds.get(proof.get("lease_id"))
+        lid = proof.get("lease_id")
+        hold = self.finite_holds.get(lid) if isinstance(lid, str) else None
         return bool(
             hold and "capture_session" not in hold and self.finite_valid(proof, device)
         )
 
     def finite_capture_created(self, proof: dict, session_id: str) -> None:
-        hold = self.finite_holds.get(proof.get("lease_id"))
+        lid = proof.get("lease_id")
+        hold = self.finite_holds.get(lid) if isinstance(lid, str) else None
         if hold and hold["command_seq"] == proof.get("command_seq"):
             hold["capture_session"] = session_id
             hold["capture_stopped"] = False
@@ -965,7 +969,8 @@ class Proxy:
     def finite_capture_finalized(
         self, proof: dict, session_id: str, reason: str
     ) -> None:
-        hold = self.finite_holds.get(proof.get("lease_id"))
+        lid = proof.get("lease_id")
+        hold = self.finite_holds.get(lid) if isinstance(lid, str) else None
         if (
             hold
             and hold["command_seq"] == proof.get("command_seq")
@@ -1026,6 +1031,7 @@ class Proxy:
                 "unsupported_feature",
                 409,
             )
+            assert self.finite_device_valid is not None
             did = uuid(args.get("device_id"))
             epoch = args.get("connection_epoch")
             require(isinstance(epoch, str) and bool(epoch))
@@ -1053,6 +1059,7 @@ class Proxy:
         if cmd == "finite_finish":
             hold = self.finite_holds.get(lid)
             require(hold is not None, "invalid_state", 409)
+            assert hold is not None
             integer(args.get("suspend_seq"))
             proof = {
                 "lease_id": lid,
@@ -1112,10 +1119,7 @@ class Proxy:
             require(type(finite) is bool)
             if finite:
                 require(
-                    self.finite_device_for_lease is not None
-                    and self.finite_device_for_lease(lease),
-                    "unsupported_feature",
-                    409,
+                    self.finite_device_for_lease is not None, "unsupported_feature", 409
                 )
             if lid in self.device_volume_leases and "volume" in args:
                 require(args["volume"] == s["volume"], "volume_axis_locked", 409)
@@ -1322,6 +1326,8 @@ class Proxy:
             state = self.speakers.setdefault(sid, {})
             if cmd == "finite_suspend":
                 assert audio and self.finite_device_valid
+                device_valid = self.finite_device_valid
+                assert device_valid is not None
                 did, epoch = args["device_id"], args["connection_epoch"]
                 track_id = self.playing.get(lid)
 
@@ -1342,9 +1348,7 @@ class Proxy:
                             ]
                         )
                         == 1
-                        and self.finite_device_valid(
-                            lease, did, epoch, output_ready=True
-                        )
+                        and device_valid(lease, did, epoch, output_ready=True)
                     )
 
                 require(suspend_valid(), "route_mismatch", 412)
@@ -1365,6 +1369,7 @@ class Proxy:
                 assert audio
                 hold = self.finite_holds.get(lid)
                 require(hold is not None, "invalid_state", 409)
+                assert hold is not None
                 proof = {
                     "lease_id": lid,
                     "generation": lease["generation"],
@@ -1475,7 +1480,11 @@ class Proxy:
                         "muted": before["muted"],
                         **args,
                     }
-                    if args.pop("finite_headset", False):
+                    if (
+                        args.pop("finite_headset", False)
+                        and self.finite_device_for_lease
+                        and self.finite_device_for_lease(lease)
+                    ):
                         args["retain_finite_source"] = True
                     state.pop("completed_request_id", None)
                     state.update(current(), playback="buffering", error_code=None)

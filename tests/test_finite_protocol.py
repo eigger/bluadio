@@ -90,13 +90,13 @@ async def finite(lab):
     await manager.stop()
 
 
-async def suspend_and_capture(finite):
+async def suspend_and_capture(finite, *, resume_after=True):
     x, grant, manager, did, epoch, calls = finite
     body = command(grant, 2, "finite_suspend")
     body["args"] = {
         "device_id": did,
         "connection_epoch": epoch,
-        "resume_after": True,
+        "resume_after": resume_after,
         "expected_command_seq": 1,
         "play_request_id": x.p.playing[grant["lease_id"]],
     }
@@ -287,4 +287,69 @@ async def test_failed_announcement_never_resumes(finite):
     task = x.p.work[grant["lease_id"]]
     await task
     assert x.p.book.request(finish["request_id"])["status"] == "failed"
+    assert "resume" not in calls
+
+
+async def test_opt_in_does_not_block_playback_when_device_is_not_ready(finite):
+    x, grant, manager, did, epoch, calls = finite
+    manager.profiles.reset_idle(did, output_ready=False)
+    observed = []
+    prior = x.radio.command
+
+    async def observe(sid, adapter, address, name, args, valid, report):
+        if name == "play_url":
+            observed.append(dict(args))
+        return await prior(sid, adapter, address, name, args, valid, report)
+
+    x.radio.command = observe
+    body = command(grant, 2, "play_url")
+    body["args"]["finite_headset"] = True
+    x.p.command(grant["speaker_id"], body)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.book.request(body["request_id"])["status"] == "succeeded"
+    assert len(observed) == 1 and "retain_finite_source" not in observed[0]
+
+
+async def test_capability_requires_capture_profile_and_player_backends(
+    finite, monkeypatch
+):
+    from dataclasses import replace
+
+    from bluadio.api import Control
+
+    x, grant, manager, did, epoch, calls = finite
+    monkeypatch.setattr("bluadio.api.version", lambda _: "0.13.0")
+    runtime = replace(
+        x.p.runtime,
+        devices=manager.backend,
+        audio_input=manager.audio_input_backend,
+        profile_switch=manager.profile_backend,
+    )
+    supported = Control(runtime)
+    assert "finite_headset_resume" in supported.state()["capabilities"]
+    missing = Control(replace(runtime, audio_input=None))
+    assert "finite_headset_resume" not in missing.state()["capabilities"]
+    await supported.devices.stop()
+    await missing.devices.stop()
+    await supported.proxy.stop()
+    await missing.proxy.stop()
+
+
+async def test_previously_paused_track_stays_paused(finite):
+    x, grant, manager, did, epoch, calls = finite
+    _, capture = await suspend_and_capture(finite, resume_after=False)
+    await manager.stop_audio_input_session(capture["session_id"])
+    async with asyncio.timeout(3):
+        while manager.profiles.get(did).state != "idle":
+            await asyncio.sleep(0.01)
+    finish = command(grant, 3, "finite_finish")
+    finish["args"] = {
+        "suspend_seq": 2,
+        "url": "https://ha.example/response",
+        "resume": False,
+    }
+    x.p.command(grant["speaker_id"], finish)
+    await x.p.work[grant["lease_id"]]
+    assert x.p.book.request(finish["request_id"])["status"] == "succeeded"
+    assert calls[-2:] == ["restore", "announce"]
     assert "resume" not in calls
