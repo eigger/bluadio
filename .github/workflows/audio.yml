@@ -37,3 +37,6 @@ jobs:
       - name: Virtual playback
         if: steps.scope.outputs.full != 'false'
         run: uv run --locked python tools/audio_smoke.py
+      - name: PR ${{ github.event.number }} on ${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'
+        run: echo "Full checks passed on this pull request base."

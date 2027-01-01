@@ -77,3 +77,6 @@ jobs:
           wheel/bin/python -m pip check
           test "$(wheel/bin/bluadio --version)" = "$expected"
           wheel/bin/bluadio --help
+      - name: PR ${{ github.event.number }} on ${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'
+        run: echo "Full checks passed on this pull request base."

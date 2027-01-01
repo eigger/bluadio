@@ -48,3 +48,6 @@ jobs:
           export PYTHONPATH="$PWD/integration:$PWD/service/src"
           cd integration
           python -m pytest -q tests/components/bluadio/*_live.py
+      - name: PR ${{ github.event.number }} on ${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request' && steps.scope.outputs.full == 'true'
+        run: echo "Full checks passed on this pull request base."

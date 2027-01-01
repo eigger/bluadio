@@ -158,7 +158,7 @@ def workflow_runs(commit, query=""):
     ]
 
 
-def really_tested(run):
+def really_tested(run, marker=None):
     # A successful run proves nothing for a job that skipped its test step.
     if run["status"] != "completed" or run["conclusion"] != "success":
         return False
@@ -166,6 +166,13 @@ def really_tested(run):
     same = [j for j in jobs(run["id"]) if j["name"] == name]
     return len(same) >= count and all(
         j["conclusion"] == "success"
+        and (
+            marker is None
+            or any(
+                step["name"] == marker and step["conclusion"] == "success"
+                for step in j["steps"]
+            )
+        )
         and any(
             s["name"] == os.environ["TEST_STEP"] and s["conclusion"] == "success"
             for s in j["steps"]
@@ -198,7 +205,10 @@ def pull_request_proof(commit):
         return None
     runs = workflow_runs(head, "&event=pull_request")
     run = max(runs, key=lambda r: r["id"]) if runs else None
-    if run is None or not really_tested(run):
+    # GitHub can clear run.pull_requests after deleting a merged branch.
+    # The successful job must identify this PR and the exact tested base.
+    marker = f"PR {pulls[0]['number']} on {merged['parents'][0]['sha']}"
+    if run is None or not really_tested(run, marker):
         return None
     return (
         "tree "

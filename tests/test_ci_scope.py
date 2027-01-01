@@ -132,3 +132,59 @@ def test_push_needs_verified_prior_code(scope, monkeypatch):
     assert scope.decide()[:2] == (False, True)
     monkeypatch.setattr(scope, "pull_request_proof", lambda _: "same tree")
     assert scope.decide()[:2] == (False, False)
+
+
+@pytest.mark.parametrize(
+    "marker,proven",
+    [
+        ("PR 58 on base", True),
+        ("PR 58 on old", False),
+        ("PR 57 on base", False),
+        ("", False),
+    ],
+)
+def test_merge_requires_tested_pull_and_base(scope, monkeypatch, marker, proven):
+    monkeypatch.setenv("TEST_STEP", "Test")
+    monkeypatch.setattr(scope, "this_job", lambda: (1, "test", 1))
+    monkeypatch.setattr(
+        scope,
+        "jobs",
+        lambda _: [
+            {
+                "name": "test",
+                "conclusion": "success",
+                "steps": [
+                    {"name": "Test", "conclusion": "success"},
+                    {"name": marker, "conclusion": "success"},
+                ],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        scope,
+        "workflow_runs",
+        lambda *_: [
+            {
+                "status": "completed",
+                "conclusion": "success",
+                "id": 7,
+                "html_url": "test",
+            }
+        ],
+    )
+    responses = {
+        "/commits/merged/pulls?per_page=100": [
+            {
+                "merged_at": "now",
+                "merge_commit_sha": "merged",
+                "head": {"sha": "head"},
+                "base": {"ref": "main", "repo": {"full_name": "eigger/bluadio"}},
+                "number": 58,
+            }
+        ],
+        "/git/commits/merged": {"tree": {"sha": "same"}, "parents": [{"sha": "base"}]},
+        "/git/commits/head": {"tree": {"sha": "same"}},
+        "/compare/base...head": {"status": "ahead"},
+    }
+    monkeypatch.setattr(scope, "api", responses.__getitem__)
+    assert bool(scope.pull_request_proof("merged")) is proven
