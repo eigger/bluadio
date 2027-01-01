@@ -141,6 +141,27 @@ class Control:
                 self.proxy.device_busy = self.devices.busy_adapters
                 self.proxy.set_device_volume = self.devices.set_device_volume
                 self.proxy.mark_mpv_volume = self.devices.mark_mpv_volume
+                if (
+                    self.devices.profile_backend is not None
+                    and self.devices.audio_input_backend is not None
+                    and self.runtime.audio is not None
+                    and callable(getattr(self.runtime.audio, "suspend_finite", None))
+                    and callable(getattr(self.runtime.audio, "restore_finite", None))
+                    and callable(getattr(self.runtime.audio, "finite_ready", None))
+                ):
+                    self.proxy.finite_device_valid = self.devices.finite_device_valid
+                    self.proxy.finite_device_for_lease = (
+                        self.devices.finite_device_for_lease
+                    )
+                    self.proxy.finite_revoke = self.devices.revoke_finite_capture
+                    self.devices.finite_capture_valid = self.proxy.finite_valid
+                    self.devices.finite_capture_admit = self.proxy.finite_capture_admit
+                    self.devices.finite_capture_created = (
+                        self.proxy.finite_capture_created
+                    )
+                    self.devices.finite_capture_finalized = (
+                        self.proxy.finite_capture_finalized
+                    )
             if self.ble:
                 self.proxy.ble_audio_allowed = self.ble.audio_allowed
                 self.proxy.ble_role = self.ble.adapter_role
@@ -373,6 +394,8 @@ class Control:
                 capabilities.append("audio_input")
             if self.devices.profile_backend is not None:
                 capabilities.append("output_recovery")
+            if self.proxy and self.proxy.finite_device_valid:
+                capabilities.append("finite_headset_resume")
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import socket
 import sys
 from collections.abc import Callable
@@ -109,6 +110,9 @@ def protected(token: str) -> dict[str, str]:
     return env
 
 
+FINITE_SOURCE_LIMIT = 8 * 1024 * 1024
+
+
 class Playback:
     def __init__(
         self,
@@ -140,6 +144,8 @@ class Playback:
         self.replies: dict[int, asyncio.Future] = {}
         self.sequence = 0
         self.stage = "starting the player"
+        self.position_revision = 0
+        self.observed_position: float | None = None
         self.values: dict = {
             "pause": True,
             "paused-for-cache": False,
@@ -160,6 +166,10 @@ class Playback:
         self.restarted = asyncio.Event()
         self.ended = False
         self.closed = False
+        self.finite_source: bytearray | None = (
+            bytearray() if args.get("retain_finite_source") is True else None
+        )
+        self.finite_source_complete = False
         self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
         self.task = asyncio.create_task(self.run())
 
@@ -250,11 +260,11 @@ class Playback:
         self.restarted.set()
         for reply in self.replies.values():
             if not reply.done():
-                reply.set_result("success")
+                reply.set_result({"error": "success"})
 
-    async def call(self, *command: object, limit: float = 3) -> None:
+    async def call(self, *command: object, limit: float = 3) -> object | None:
         if self.ended:
-            return
+            return None
         require(self.writer, "playback_failed")
         assert self.writer
         self.sequence += 1
@@ -265,7 +275,9 @@ class Playback:
                 json.dumps({"command": command, "request_id": rid}).encode() + b"\n"
             )
             async with asyncio.timeout(limit):
-                require(await reply == "success", "playback_failed")
+                response = await reply
+                require(response.get("error") == "success", "playback_failed")
+                return response.get("data")
         except ConnectionError:
             raise Fault("playback_failed") from None
         finally:
@@ -277,7 +289,7 @@ class Playback:
             if "error" in message:
                 reply = self.replies.get(message.get("request_id"))
                 if reply and not reply.done():
-                    reply.set_result(message["error"])
+                    reply.set_result(message)
                 continue
             event = message.get("event")
             if event == "file-loaded":
@@ -291,6 +303,11 @@ class Playback:
                     self.received(data.get("seekable-ranges") or [])
                 else:
                     self.values[name] = data
+                    if name == "time-pos":
+                        self.position_revision += 1
+                        self.observed_position = (
+                            float(data) if type(data) in (int, float) else None
+                        )
                 if name == "duration":
                     self.lengths += 1
                 if name == "core-idle" and not data:
@@ -335,6 +352,11 @@ class Playback:
         pipe = self.process.stdin
 
         async def write(chunk: bytes) -> None:
+            if self.finite_source is not None:
+                if len(self.finite_source) + len(chunk) <= FINITE_SOURCE_LIMIT:
+                    self.finite_source.extend(chunk)
+                else:
+                    self.finite_source = None
             try:
                 pipe.write(chunk)
                 await pipe.drain()
@@ -347,6 +369,7 @@ class Playback:
             await feed(write)
         else:
             await fetch(self.args["url"], self.origins, write)
+        self.finite_source_complete = self.finite_source is not None
         pipe.close()
 
     async def conduct(self) -> None:
@@ -365,6 +388,42 @@ class Playback:
         except TimeoutError:
             raise Fault("sink_missing") from None
         require(self.valid(), "lease_expired")
+        resume_position = self.args.get("resume_paused_position")
+        if resume_position is not None:
+            async with asyncio.timeout(10):
+                while (
+                    not self.seekable
+                    or not self.seekable[0] <= resume_position <= self.seekable[1]
+                ):
+                    require(self.valid() and not self.ended, "playback_failed")
+                    await asyncio.sleep(0.05)
+            revision = self.position_revision
+            await self.seek(resume_position)
+            async with asyncio.timeout(3):
+                while self.position_revision <= revision:
+                    require(self.valid() and not self.ended, "playback_failed")
+                    await asyncio.sleep(0.05)
+            observed = self.observed_position
+            require(
+                observed is not None
+                and math.isfinite(observed)
+                and abs(observed - resume_position) <= 0.1,
+                "seek_failed",
+            )
+            require(
+                self.valid()
+                and self.values.get("pause") is True
+                and self.sink is not None
+                and self.graph.present(self.sink)
+                and self.graph.linked(self.token, self.sink)
+                and not self.unlinked.is_set(),
+                "playback_failed",
+            )
+            self.start()
+            while True:
+                await self.unlinked.wait()
+                await asyncio.sleep(1)
+                require(not self.unlinked.is_set() or self.ended, "sink_missing")
         self.stage = "sending sound to the speaker"
         await self.call("set_property", "pause", False)
         async with asyncio.timeout(10):
@@ -609,6 +668,98 @@ class Player:
         self.active: dict[str, Playback] = {}
         self.interrupted: set[str] = set()
         self.overlays: dict[str, Playback] = {}
+        self.suspended_finite: dict[str, tuple[bytes, dict, float]] = {}
+
+    async def suspend_finite(self, sid: str, valid: Callable[[], bool]) -> float:
+        """Close only a paused, fully buffered track with a verified position."""
+        playback = self.active.get(sid)
+        require(playback is not None and sid not in self.overlays, "playback_failed")
+        assert playback
+        paused = await playback.call("get_property", "pause")
+        position = await playback.call("get_property", "time-pos")
+        seekable = playback.seekable
+        if type(position) not in (int, float):
+            raise Fault("playback_failed")
+        assert isinstance(position, (int, float))
+        require(
+            valid()
+            and not playback.ended
+            and paused is True
+            and playback.values.get("pause") is True
+            and self.active.get(sid) is playback
+            and playback.finite_source_complete
+            and playback.finite_source is not None
+            and bool(playback.finite_source)
+            and math.isfinite(position)
+            and seekable is not None
+            and seekable[0] <= position <= seekable[1],
+            "playback_failed",
+        )
+        assert playback.finite_source is not None
+        source = bytes(playback.finite_source)
+        args = dict(playback.args)
+        args.pop("feed", None)
+        args.update(
+            volume=playback.values["volume"] / 100, muted=playback.values["mute"]
+        )
+        await playback.close()
+        current = self.active.get(sid) is playback
+        if current:
+            self.active.pop(sid)
+        require(valid() and current, "playback_failed")
+        self.suspended_finite[sid] = (source, args, position)
+        return position
+
+    async def restore_finite(
+        self,
+        sid: str,
+        adapter: str,
+        address: str,
+        valid: Callable[[], bool],
+        report: Report,
+    ) -> dict:
+        """Consume a retained source once and restore it paused on the chosen sink."""
+        require(
+            valid() and sid not in self.active and sid in self.suspended_finite,
+            "playback_failed",
+        )
+        source, args, position = self.suspended_finite.pop(sid)
+
+        async def feed(write):
+            nonlocal source
+            try:
+                for offset in range(0, len(source), 65536):
+                    require(valid(), "lease_expired")
+                    await write(source[offset : offset + 65536])
+            finally:
+                source = b""
+
+        path = adapter if adapter.startswith("pw-") else self.locate(adapter)
+        require(path and valid(), "sink_missing")
+        assert path
+        current = self.active[sid] = Playback(
+            path,
+            address,
+            {
+                **args,
+                "feed": feed,
+                "retain_finite_source": True,
+                "resume_paused_position": position,
+            },
+            self.origins,
+            valid,
+            report,
+        )
+        try:
+            result = await current.ready
+            require(
+                valid() and not current.ended and current.values.get("pause") is True,
+                "playback_failed",
+            )
+            return result
+        except BaseException:
+            await self.stop(sid)
+            raise
 
     async def announce(
         self, sid: str, original: Playback, url: str, valid: Callable[[], bool]
@@ -715,6 +866,23 @@ class Player:
                 changes["playback"] = "playing"
         return changes
 
+    def finite_ready(self, speaker_id: str) -> bool:
+        """A conservative preflight; suspension rechecks the current MPV state."""
+        playback = self.active.get(speaker_id)
+        if (
+            not playback
+            or playback.ended
+            or not playback.finite_source_complete
+            or not playback.finite_source
+        ):
+            return False
+        position = playback.values.get("time-pos")
+        span = playback.seekable
+        if type(position) not in (int, float) or span is None:
+            return False
+        assert isinstance(position, (int, float))
+        return bool(math.isfinite(position) and span[0] <= position <= span[1])
+
     def progress(self, speaker_id: str) -> dict:
         playback = self.active.get(speaker_id)
         return playback.progress() if playback else {}
@@ -722,6 +890,7 @@ class Player:
     async def stop(self, speaker_id: str) -> None:
         """Returns only after the process has gone. Otherwise the lease stays."""
         self.interrupted.discard(speaker_id)
+        self.suspended_finite.pop(speaker_id, None)
         overlay = self.overlays.get(speaker_id)
         if overlay:
             await overlay.close()

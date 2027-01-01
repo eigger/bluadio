@@ -257,6 +257,11 @@ class DeviceManager:
         self._avrcp_lock = asyncio.Lock()
         self._avrcp_tasks: set[asyncio.Task] = set()
         self._records: dict[str, _DeviceRecord] = {}
+        self.finite_capture_valid: Callable[[dict, dict], bool] | None = None
+        self.finite_capture_admit: Callable[[dict, dict], bool] | None = None
+        self.finite_capture_created: Callable[[dict, str], None] | None = None
+        self.finite_capture_finalized: Callable[[dict, str, str], None] | None = None
+        self._finite_capture_proofs: dict[str, dict] = {}
         self._by_key: dict[str, str] = {}
         self._reg_tasks: dict[str, asyncio.Task] = {}
         self._reg_targets: dict[str, tuple[str, str, str]] = {}
@@ -2176,6 +2181,50 @@ class DeviceManager:
 
     # HFP/HSP audio input capture sessions (S-D7, S-D8, S-D9)
 
+    def finite_device_valid(
+        self, lease: dict, device_id: str, epoch: str, *, output_ready: bool
+    ) -> bool:
+        """Verify an approved headset is still the lease's exact device."""
+        rec = self._records.get(device_id)
+        if not (
+            rec
+            and self.has_session()
+            and not self.is_maintenance()
+            and rec.connected
+            and rec.connection_epoch == epoch
+            and rec.device_key == lease.get("device_key")
+            and rec.adapter_id == lease.get("adapter_id")
+            and rec.speaker_id == lease.get("speaker_id")
+            and rec.same_headset_switching
+            and "audio_input" in rec.enabled_features
+            and "audio_input" in rec.capabilities
+        ):
+            return False
+        transition = self.profiles.get(device_id)
+        if transition.state == "restore_failed":
+            return False
+        if output_ready:
+            return bool(
+                transition.state == "idle"
+                and transition.output_ready
+                and device_id not in self.audio_input.active_device_ids()
+            )
+        return True
+
+    def finite_device_for_lease(self, lease: dict) -> bool:
+        return any(
+            rec.connection_epoch
+            and self.finite_device_valid(
+                lease, rec.device_id, rec.connection_epoch, output_ready=True
+            )
+            for rec in self._records.values()
+        )
+
+    def revoke_finite_capture(self, device_id: str) -> None:
+        """Stop delivery immediately when the playback proof is superseded."""
+        if device_id in self._finite_capture_proofs:
+            self.audio_input.on_device_disconnected(device_id, "owner_changed")
+
     def _persist_transition(self, rec: _DeviceRecord) -> None:
         if self._records.get(rec.device_id) is not rec:
             return
@@ -2210,6 +2259,9 @@ class DeviceManager:
     def _on_audio_input_finalized(
         self, device_id: str, session_id: str, _reason: str
     ) -> None:
+        proof = self._finite_capture_proofs.pop(device_id, None)
+        if proof and self.finite_capture_finalized:
+            self.finite_capture_finalized(proof, session_id, _reason)
         rec = self._records.get(device_id)
         if rec is None:
             return
@@ -2445,6 +2497,15 @@ class DeviceManager:
             and rec.connected
             and rec.connection_epoch == connection_epoch
             and "audio_input" in rec.enabled_features
+            and (
+                device_id not in self._finite_capture_proofs
+                or bool(
+                    self.finite_capture_valid
+                    and self.finite_capture_valid(
+                        self._finite_capture_proofs[device_id], self._public(rec)
+                    )
+                )
+            )
         )
 
     async def create_audio_input_session(self, body: dict) -> dict:
@@ -2456,7 +2517,14 @@ class DeviceManager:
         max_duration_s = float(max_raw)
         same_headset = body.get("same_headset", False)
         pause_confirmed = body.get("pause_confirmed", False)
+        proof = body.get("playback_lease")
         require(type(same_headset) is bool and type(pause_confirmed) is bool)
+        if proof is not None:
+            require(same_headset and isinstance(proof, dict))
+            require(set(proof) == {"lease_id", "generation", "command_seq"})
+            uuid(proof["lease_id"])
+            integer(proof["generation"])
+            integer(proof["command_seq"])
         fp = signature({"audio_input_session": did, "body": body})
         existing = self.request(rid, fp)
         if existing is not None:
@@ -2499,8 +2567,16 @@ class DeviceManager:
         epoch = rec.connection_epoch
 
         def capture_valid() -> bool:
-            return self._is_audio_input_valid(did, epoch) and (
-                not same_headset or rec.same_headset_switching
+            return (
+                self._is_audio_input_valid(did, epoch)
+                and (not same_headset or rec.same_headset_switching)
+                and (
+                    proof is None
+                    or bool(
+                        self.finite_capture_valid
+                        and self.finite_capture_valid(proof, self._public(rec))
+                    )
+                )
             )
 
         prepared = False
@@ -2522,7 +2598,15 @@ class DeviceManager:
                         409,
                         recovery="Confirm playback pause before switching the headset to HFP.",
                     )
-                if (
+                if proof is not None:
+                    require(
+                        capture_valid()
+                        and self.finite_capture_admit is not None
+                        and self.finite_capture_admit(proof, self._public(rec)),
+                        "busy",
+                        409,
+                    )
+                elif (
                     rec.speaker_id is not None
                     and self.is_speaker_playing(rec.speaker_id)
                 ) or self.is_adapter_busy(rec.adapter_id):
@@ -2606,6 +2690,8 @@ class DeviceManager:
                         "Release the playback lease before retrying."
                     ),
                 )
+            if proof is not None:
+                self._finite_capture_proofs[did] = dict(proof)
             if prepared:
                 self.profiles.bind_session(did, res["session_id"])
                 self._persist_transition(rec)
@@ -2625,11 +2711,15 @@ class DeviceManager:
                         session_id=res["session_id"],
                     )
             except sqlite3.IntegrityError as exc:
+                self._finite_capture_proofs.pop(did, None)
                 self.audio_input.abort_waiting(res["session_id"])
                 raise Fault("request_conflict", 409) from exc
             except (sqlite3.Error, OSError) as exc:
+                self._finite_capture_proofs.pop(did, None)
                 self.audio_input.abort_waiting(res["session_id"])
                 raise _storage_fault(exc) from exc
+            if proof is not None and self.finite_capture_created:
+                self.finite_capture_created(proof, res["session_id"])
             prepared = False
             return res
         except BaseException as exc:
