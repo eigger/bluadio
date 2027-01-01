@@ -682,3 +682,9 @@ M1–M5 검증 기록
 - [x] 독립 리뷰(GOV-05): 대상 SHA `23f812a` (기준 `6277448`), 독립 검토자(`gov05_reviewer`) **`APPROVE`** (blocking 0, non-blocking 3).
   - 후속(non-blocking): (1) 동시 `scope="audio"`+`scope="devices"` 실행 시 `"audio": is_audio` 유지 검토, (2) BLE Wearable Audio Appearance(`0x0940..0x097F`) 및 힌트 없는 미페어링 BLE 마우스 실측 후 지원 검토, (3) 대문자 UUID·비정수 `Class`(`None`/`True`)·동시 검색 단위 시험 보강.
   - 검증 근거: 비루트 Linux Docker(`python:3.14-slim`, `tester`, `dbus-daemon`, `openssl`, `curl`) `ruff check .`·`ruff format --check .`(93개)·`mypy src`(32개)·`uv pip check`·`pytest -q` **580 passed in 35.82s**.
+
+### 0.15.0 · 선택형 마우스·트랙볼 상대 이동
+
+- `rel_motion` 기본 제외, 검증된 마우스 노드와 허용 목록 일치 시에만 상대 이동 합산. 100~5000ms 정수 검증, 기본 250ms. 절대 포인터 좌표와 개별 이동 기록은 전달하지 않는다.
+- 독립 리뷰에서 지적한 큐 초과 다중 장치 초기화와 새 구독 이전 이동량 폐기를 수정하고 회귀 시험을 추가했다.
+- Linux 컨테이너 Python 3.14에서 `pytest -q tests/test_hid*.py tests/test_devices.py` 32건 및 `mypy src` 32개 파일 통과. macOS에서는 D-Bus·procfs 부재와 기존 listxattr 타입 오류로 해당 검증을 Linux에서 수행했다. 컨테이너에 DESIGN.md가 없어 예제 시험은 로컬 `pytest -q tests/test_runtime.py::test_examples`로 통과했다. Ruff 검사·포맷, uv lock --check 통과. 모의 입력·WebSocket 검증이며 실물 장치는 미검증.

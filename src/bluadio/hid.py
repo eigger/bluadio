@@ -66,6 +66,13 @@ class _DeviceHidState:
     axes: dict[str, _AxisState] = field(default_factory=dict)
     learn: _LearnSession | None = None
     suppress_release_key: str | None = None
+    motion_deadline: float | None = None
+    dx: int = 0
+    dy: int = 0
+
+    def clear_motion(self) -> None:
+        self.motion_deadline = None
+        self.dx = self.dy = 0
 
 
 def _normalize_axis(value: int, code: int, abs_range: tuple[int, int] | None) -> float:
@@ -129,12 +136,18 @@ class HidManager:
         if st is not None:
             self._clear_runtime(st, cancel_learn_reason="removed", device_id=device_id)
 
+    def clear_motion_windows(self) -> None:
+        """Keep movement before subscription out of a new client's stream."""
+        for st in self._states.values():
+            st.clear_motion()
+
     def clear_all_pressed(self) -> None:
         """Reset transient pressed states and pending gesture timers on stream drop."""
         for st in self._states.values():
             st.gestures.clear()
             st.pressed_plain.clear()
             st.axes.clear()
+            st.clear_motion()
 
     def _clear_runtime(
         self,
@@ -146,6 +159,7 @@ class HidManager:
         st.gestures.clear()
         st.pressed_plain.clear()
         st.axes.clear()
+        st.clear_motion()
         st.suppress_release_key = None
         if cancel_learn_reason is not None and st.learn is not None:
             session = st.learn
@@ -177,6 +191,7 @@ class HidManager:
         if not enabled:
             self._clear_runtime(st, cancel_learn_reason="disabled", device_id=device_id)
             return
+        st.clear_motion()
         allow = set(input_allowlist)
         gset = set(gesture_controls)
         for ctrl in list(st.pressed_plain):
@@ -250,6 +265,12 @@ class HidManager:
     def _next_deadline(self) -> float | None:
         earliest: float | None = None
         for st in self._states.values():
+            if st.motion_deadline is not None:
+                earliest = (
+                    st.motion_deadline
+                    if earliest is None
+                    else min(earliest, st.motion_deadline)
+                )
             if st.learn is not None:
                 earliest = (
                     st.learn.expires_at
@@ -308,6 +329,20 @@ class HidManager:
     def tick(self) -> None:
         now = self.clock()
         for did, st in list(self._states.items()):
+            if st.motion_deadline is not None and now >= st.motion_deadline:
+                dx, dy = st.dx, st.dy
+                st.clear_motion()
+                if (dx or dy) and st.learn is None and st.connection_epoch:
+                    self._emit_input(
+                        did,
+                        {
+                            "control": "rel_motion",
+                            "action": "move",
+                            "value": {"dx": dx, "dy": dy},
+                            "connection_epoch": st.connection_epoch,
+                            "source": "hid",
+                        },
+                    )
             if st.learn is not None and now >= st.learn.expires_at:
                 session = st.learn
                 st.learn = None
@@ -392,6 +427,7 @@ class HidManager:
         gesture_controls: list[str],
         media_input_source: str = "avrcp",
         avrcp_enabled: bool = False,
+        pointer_interval_ms: int = 250,
     ) -> None:
         if not enabled:
             return
@@ -404,8 +440,25 @@ class HidManager:
         ):
             return
 
-        # Pointer coordinates are always discarded.
         if event_type == EV_REL and code in POINTER_REL_CODES:
+            if (
+                not value
+                or st.learn is not None
+                or "rel_motion" not in input_allowlist
+                or type(pointer_interval_ms) is not int
+                or not 100 <= pointer_interval_ms <= 5000
+            ):
+                return
+            now = self.clock()
+            if st.motion_deadline is not None and now >= st.motion_deadline:
+                self.tick()
+            if st.motion_deadline is None:
+                st.motion_deadline = now + pointer_interval_ms / 1000
+                self._schedule_wake()
+            if code == 0:
+                st.dx += value
+            else:
+                st.dy += value
             return
 
         now = self.clock()

@@ -191,6 +191,23 @@ def test_backend_reads_events_drops_pointer_and_detects_node_reuse(tmp_path: Pat
             (EV_KEY, 164, 1),
         ]
 
+        backend.sync_approved(
+            [
+                {
+                    "device_id": "dev-1",
+                    "adapter_id": "bt-adp1",
+                    "adapter_address": ADP_ADDR,
+                    "address": DEV_ADDR,
+                    "enabled": True,
+                    "motion": True,
+                }
+            ]
+        )
+        events.clear()
+        os.write(wfd, _pack(EV_REL, 0, 4) + _pack(EV_REL, 1, -3))
+        assert backend.read_now(str(fifo)) == 2
+        assert [ev["value"] for ev in events if ev["type"] == "hid_raw"] == [4, -3]
+
         # Node number reused by a USB device: next read drops node and emits no event
         _write_sysfs(sysfs_root, "event0", bustype="0003")
         os.write(wfd, _pack(EV_KEY, 28, 1))

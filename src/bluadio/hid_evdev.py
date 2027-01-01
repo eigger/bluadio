@@ -382,6 +382,7 @@ class LinuxHidEvdevBackend:
         self._observer: Callable[[dict], None] | None = None
         self._approved_pairs: dict[tuple[str, str], tuple[str, str]] = {}
         self._approved_ids: set[str] = set()
+        self._motion_ids: set[str] = set()
         self._nodes: dict[str, _OpenNode] = {}
         self._denied: dict[str, tuple[str, str]] = {}  # event_path -> (device_id, node)
         self._device_subtypes: dict[str, str] = {}
@@ -414,6 +415,11 @@ class LinuxHidEvdevBackend:
                     pairs[(adp_mac, dev_mac)] = (did, aid)
                     ids.add(did)
         self._approved_pairs = pairs
+        self._motion_ids = {
+            dev["device_id"]
+            for dev in devices
+            if dev.get("device_id") in ids and dev.get("motion") is True
+        }
         self._approved_ids = ids
         if not self._closed:
             self.rescan()
@@ -580,8 +586,11 @@ class LinuxHidEvdevBackend:
                 if ev_type == EV_SYN:
                     continue
                 if ev_type == EV_REL and code in POINTER_REL_CODES:
-                    # Drop pointer coordinates immediately at the boundary.
-                    continue
+                    if (
+                        node.verified.subtype != "mouse"
+                        or node.verified.device_id not in self._motion_ids
+                    ):
+                        continue
                 if ev_type == EV_ABS and node.verified.subtype != "gamepad":
                     continue
                 abs_range = (

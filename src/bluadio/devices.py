@@ -162,6 +162,7 @@ class _DeviceRecord:
     input_allowlist: list[str]
     media_input_source: str = "avrcp"
     gesture_controls: list[str] = field(default_factory=list)
+    pointer_interval_ms: int = 250
     same_headset_switching: bool = False
     paired: bool | None = True
     connected: bool = False
@@ -309,6 +310,7 @@ class DeviceManager:
                 input_allowlist=list(body.get("input_allowlist", [])),
                 media_input_source=body.get("media_input_source", "avrcp"),
                 gesture_controls=list(body.get("gesture_controls", [])),
+                pointer_interval_ms=body.get("pointer_interval_ms", 250),
                 same_headset_switching=bool(body.get("same_headset_switching", False)),
                 capabilities=list(body.get("capabilities", [])),
                 uuids=list(body.get("uuids", [])),
@@ -327,6 +329,7 @@ class DeviceManager:
             "input_allowlist": rec.input_allowlist,
             "media_input_source": rec.media_input_source,
             "gesture_controls": rec.gesture_controls,
+            "pointer_interval_ms": rec.pointer_interval_ms,
             "same_headset_switching": rec.same_headset_switching,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
@@ -613,6 +616,7 @@ class DeviceManager:
             "reconnect_state": rec.reconnect_state,
             "input_allowlist": list(rec.input_allowlist),
             "gesture_controls": list(rec.gesture_controls),
+            "pointer_interval_ms": rec.pointer_interval_ms,
             "media_input_source": rec.media_input_source,
             "input_attribution": attr_status,
             "input_attribution_reason": attr_reason,
@@ -1530,12 +1534,15 @@ class DeviceManager:
         rec = self._records.get(did)
         if rec is None:
             raise Fault("not_found", 404)
+        interval = body.get("pointer_interval_ms", rec.pointer_interval_ms)
+        require(type(interval) is int and 100 <= interval <= 5000)
         if rev == rec.config_revision:
             if (
                 enabled_features == rec.enabled_features
                 and reconnect_policy == rec.reconnect_policy
                 and input_allowlist == rec.input_allowlist
                 and gesture_controls == rec.gesture_controls
+                and interval == rec.pointer_interval_ms
                 and media_input_source == rec.media_input_source
                 and same_headset_switching == rec.same_headset_switching
             ):
@@ -1558,6 +1565,7 @@ class DeviceManager:
             "reconnect_policy": reconnect_policy,
             "input_allowlist": input_allowlist,
             "gesture_controls": gesture_controls,
+            "pointer_interval_ms": interval,
             "media_input_source": media_input_source,
             "same_headset_switching": same_headset_switching,
             "capabilities": rec.capabilities,
@@ -1595,6 +1603,10 @@ class DeviceManager:
         rec.config_revision = rev
         rec.enabled_features = enabled_features
         rec.reconnect_policy = reconnect_policy
+        hid_changed |= ("rel_motion" in rec.input_allowlist) != (
+            "rel_motion" in input_allowlist
+        )
+        rec.pointer_interval_ms = interval
         rec.input_allowlist = input_allowlist
         rec.gesture_controls = gesture_controls
         rec.media_input_source = media_input_source
@@ -2062,6 +2074,7 @@ class DeviceManager:
                         "adapter_address": adp_addr,
                         "address": rec.address,
                         "enabled": True,
+                        "motion": "rel_motion" in rec.input_allowlist,
                     }
                 )
         self.hid_backend.sync_approved(approved)
@@ -2125,6 +2138,7 @@ class DeviceManager:
             gesture_controls=rec.gesture_controls,
             media_input_source=rec.media_input_source,
             avrcp_enabled=("avrcp" in rec.enabled_features),
+            pointer_interval_ms=rec.pointer_interval_ms,
         )
 
     def learn(self, device_id: str, body: dict) -> dict:
@@ -3193,6 +3207,7 @@ class DeviceManager:
             }
         )
         client.wakeup.set()
+        self.hid.clear_motion_windows()
         self._clients[ws] = client
         client.sender = asyncio.create_task(self._send_loop(ws, client))
         try:
