@@ -204,6 +204,7 @@ class BleBlueZ:
         self.monitors: dict[str, tuple[str, PassiveMonitor]] = {}
         self.scanning: set[str] = set()
         self.scan_uncertain: set[str] = set()
+        self.busy_recovery: set[str] = set()
         self.allowed_agent: dict[str, Callable[[], bool]] = {}
         self.disconnect_cbs: dict[tuple[str, str], Callable[[], None]] = {}
         self.services_changed_cbs: dict[tuple[str, str], Callable[[], None]] = {}
@@ -259,6 +260,7 @@ class BleBlueZ:
                 self.passive_failed.clear()
                 self.scanning.clear()
                 self.scan_uncertain.clear()
+                self.busy_recovery.clear()
                 self.observers.clear()
                 await self.call(
                     "/org/freedesktop/DBus",
@@ -294,6 +296,7 @@ class BleBlueZ:
                 self.passive_failed.clear()
                 self.scanning.clear()
                 self.scan_uncertain.clear()
+                self.busy_recovery.clear()
                 self.observers.clear()
                 self.owner = owner
             if bus_reconnected or owner_changed:
@@ -330,6 +333,8 @@ class BleBlueZ:
             raise TimeoutError
         if reply.message_type != MessageType.METHOD_RETURN:
             err_name = str(reply.error_name or "")
+            if member == "StartDiscovery" and err_name == "org.bluez.Error.InProgress":
+                raise Fault("discovery_busy", 409)
             if member == "Connect" and err_name == "org.bluez.Error.AlreadyConnected":
                 raise Fault("busy", 409)
             if (
@@ -468,6 +473,7 @@ class BleBlueZ:
                 self.passive_failed.clear()
                 self.scanning.clear()
                 self.scan_uncertain.clear()
+                self.busy_recovery.clear()
                 self.observers.clear()
                 self.owner = str(new_owner or "")
                 self._session_id += 1
@@ -736,6 +742,17 @@ class BleBlueZ:
         self.observers[adapter_id] = observe
         try:
             await self.call(path, ADAPTER, "StartDiscovery")
+        except Fault as err:
+            self.observers.pop(adapter_id, None)
+            if err.code != "discovery_busy":
+                raise
+            # BlueZ tracks discovery by D-Bus sender even when Discovering
+            # is false. Release only this BLE connection's session once.
+            self.scan_uncertain.add(adapter_id)
+            if adapter_id not in self.busy_recovery:
+                self.busy_recovery.add(adapter_id)
+                await self.stop_scan(adapter_id)
+            raise Fault("outcome_unknown", 409) from err
         except (TimeoutError, asyncio.CancelledError):
             self.observers.pop(adapter_id, None)
             self.scan_uncertain.add(adapter_id)
@@ -743,6 +760,7 @@ class BleBlueZ:
         except BaseException:
             self.observers.pop(adapter_id, None)
             raise
+        self.busy_recovery.discard(adapter_id)
         self.scan_uncertain.discard(adapter_id)
         self.scanning.add(adapter_id)
 
@@ -805,6 +823,10 @@ class BleBlueZ:
             self._drop_monitor(adapter_id)
             self.scanning.discard(adapter_id)
             return False
+        if adapter_id in self.busy_recovery and adapter_id not in self.scanning:
+            # Global Discovering may belong to another sender. Only our
+            # StopDiscovery reply establishes release after InProgress.
+            return None if adapter_id in self.scan_uncertain else False
         active = bool(a.get("Powered")) and bool(a.get("Discovering"))
         if not active:
             self.scanning.discard(adapter_id)

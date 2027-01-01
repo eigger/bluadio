@@ -834,6 +834,7 @@ async def test_r19_bluez_scan_uncertain_start_stop_and_external_protection(
         objects = {adapter_path: {ADAPTER: adapter_props}}
         start_calls: list[str] = []
         stop_calls: list[str] = []
+        fail_start_busy = [False]
         fail_start_noreply = [False]
         fail_stop_mode = ["none"]  # "none" | "noreply" | "not_discovering"
 
@@ -847,6 +848,9 @@ async def test_r19_bluez_scan_uncertain_start_stop_and_external_protection(
             if msg.member == "StartDiscovery":
                 start_calls.append(msg.sender or "")
                 adapter_props["Discovering"] = Variant("b", True)
+                if fail_start_busy[0]:
+                    adapter_props["Discovering"] = Variant("b", False)
+                    return Message.new_error(msg, "org.bluez.Error.InProgress", "Busy")
                 if fail_start_noreply[0]:
                     return Message.new_error(
                         msg, "org.freedesktop.DBus.Error.NoReply", "Reply lost"
@@ -935,6 +939,30 @@ async def test_r19_bluez_scan_uncertain_start_stop_and_external_protection(
         adapter_props["Discovering"] = Variant("b", True)
         assert await ble.stop_scan(aid) is True
         assert len(stop_calls) == stop_before
+
+        # Same sender still owns a session despite Discovering=False.
+        fail_stop_mode[0] = "none"
+        fail_start_busy[0] = True
+        with pytest.raises(Fault, match="outcome_unknown"):
+            await ble.start_scan(aid, "active", obs.append)
+        assert len(stop_calls) == stop_before + 1
+        assert stop_calls[-1] == start_calls[-1]
+        adapter_props["Discovering"] = Variant("b", True)  # Another sender.
+        assert await ble.is_discovering(aid) is False
+        fail_start_busy[0] = False
+        await ble.start_scan(aid, "active", obs.append)
+        assert aid in ble.scanning
+        assert await ble.stop_scan(aid)
+
+        fail_start_busy[0] = True
+        fail_stop_mode[0] = "noreply"
+        with pytest.raises(Fault, match="outcome_unknown"):
+            await ble.start_scan(aid, "active", obs.append)
+        assert await ble.is_discovering(aid) is None
+        before = len(start_calls)
+        with pytest.raises(Fault, match="outcome_unknown"):
+            await ble.start_scan(aid, "active", obs.append)
+        assert len(start_calls) == before
     finally:
         await ble.close()
         if server:
