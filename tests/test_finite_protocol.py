@@ -78,6 +78,7 @@ async def finite(lab):
 
     radio_audio.suspend_finite = suspend
     radio_audio.restore_finite = restore
+    radio_audio.finite_ready = lambda _sid: True
     radio_audio.command = audio_command
     radio_audio.suspended_finite = {}
     radio_audio.active = {grant["speaker_id"]: object()}
@@ -329,6 +330,11 @@ async def test_capability_requires_capture_profile_and_player_backends(
     assert "finite_headset_resume" in supported.state()["capabilities"]
     missing = Control(replace(runtime, audio_input=None))
     assert "finite_headset_resume" not in missing.state()["capabilities"]
+    monkeypatch.setattr(x.radio, "finite_ready", None)
+    missing_ready = Control(runtime)
+    assert "finite_headset_resume" not in missing_ready.state()["capabilities"]
+    await missing_ready.devices.stop()
+    await missing_ready.proxy.stop()
     await supported.devices.stop()
     await missing.devices.stop()
     await supported.proxy.stop()

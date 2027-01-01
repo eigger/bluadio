@@ -474,3 +474,5 @@ D9를 지원하는 양쪽에서만 `/v1/devices/{id}/restore-output` 경로에 P
 캡처가 실제 종료되고 원래 출력이 복구된 뒤 `finite_finish`는 `suspend_seq`, 응답 `url`, 기존 `resume_after`와 같은 `resume` 값을 받는다. 동일 소유권과 명령 순번 아래 사본을 일시정지 복원하고 응답을 끝까지 재생한 다음에만 지정된 경우 원곡을 재개한다. 응답·복원 실패나 중간 사용자 제어 시 재개하지 않는다. 명령 접수는 완료가 아니므로 기존 요청 조회에서 성공을 확인하고, 불명확한 요청은 다시 보내지 않는다.
 
 보존 요청 이후 장치가 아직 준비되지 않았으면 일반 재생을 계속하고 사본만 만들지 않는다. 이 경우 후속 `finite_suspend`는 디코더를 닫기 전에 실패한다. 캡처 증명에는 `playback_lease`의 `lease_id`, `generation`, `command_seq`만 넣고 `finite_suspend`의 `resume_after`와 `finite_finish`의 `resume`은 일치해야 한다.
+
+`finite_headset_resume` 지원 서비스는 활성 플레이어 상태에 `finite_headset_ready`를 제공한다. 완전 수신된 사본과 현재 위치의 탐색 범위가 확인된 경우에만 true다. 이는 전환 전 예비 확인이며, 상태 조회와 실제 일시정지 사이에 조건이 바뀔 수 있으므로 `finite_suspend`에서 MPV와 소유권을 다시 확인한다. 사본으로 복원한 곡도 같은 원본을 제한 안에서 다시 보존해 후속 전환에 사용할 수 있다.

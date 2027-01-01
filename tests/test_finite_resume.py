@@ -105,3 +105,20 @@ async def test_inexact_pause_and_failed_output_are_not_retried():
         await player.restore_finite(
             "sid", "adapter", "address", lambda: True, lambda _: None
         )
+
+
+def test_finite_preflight_requires_complete_current_seekable_source():
+    player = Player(lambda _: "adapter", lambda: [])
+    current = playback()
+    player.active["sid"] = current
+    current.values["time-pos"] = 3.0
+    assert player.finite_ready("sid")
+    current.finite_source_complete = False
+    assert not player.finite_ready("sid")
+    current.finite_source_complete = True
+    current.values["time-pos"] = 9.0
+    assert not player.finite_ready("sid")
+    current.values["time-pos"] = float("nan")
+    assert not player.finite_ready("sid")
+    current.values["time-pos"] = True
+    assert not player.finite_ready("sid")

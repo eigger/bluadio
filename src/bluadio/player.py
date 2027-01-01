@@ -743,7 +743,7 @@ class Player:
             {
                 **args,
                 "feed": feed,
-                "retain_finite_source": False,
+                "retain_finite_source": True,
                 "resume_paused_position": position,
             },
             self.origins,
@@ -865,6 +865,23 @@ class Player:
                 await playback.call("set_property", "pause", False)
                 changes["playback"] = "playing"
         return changes
+
+    def finite_ready(self, speaker_id: str) -> bool:
+        """A conservative preflight; suspension rechecks the current MPV state."""
+        playback = self.active.get(speaker_id)
+        if (
+            not playback
+            or playback.ended
+            or not playback.finite_source_complete
+            or not playback.finite_source
+        ):
+            return False
+        position = playback.values.get("time-pos")
+        span = playback.seekable
+        if type(position) not in (int, float) or span is None:
+            return False
+        assert isinstance(position, (int, float))
+        return bool(math.isfinite(position) and span[0] <= position <= span[1])
 
     def progress(self, speaker_id: str) -> dict:
         playback = self.active.get(speaker_id)

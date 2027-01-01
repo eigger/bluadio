@@ -147,6 +147,7 @@ class Control:
                     and self.runtime.audio is not None
                     and callable(getattr(self.runtime.audio, "suspend_finite", None))
                     and callable(getattr(self.runtime.audio, "restore_finite", None))
+                    and callable(getattr(self.runtime.audio, "finite_ready", None))
                 ):
                     self.proxy.finite_device_valid = self.devices.finite_device_valid
                     self.proxy.finite_device_for_lease = (

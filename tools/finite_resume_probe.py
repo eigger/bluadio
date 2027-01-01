@@ -35,32 +35,40 @@ async def scenario(lab):
         lambda: True,
         lambda e: lab.ends.append(("A", e)),
     )
-    await asyncio.sleep(2)
-    p = player.active["A"]
-    await player.command("A", "", "", "pause", {}, lambda: True, None)
-    await lab.until(lambda: p.finite_source_complete, seconds=10)
-    pos = await player.suspend_finite("A", lambda: True)
-    print("saved", pos, flush=True)
-    lab.nodes["A"].kill()
-    await lab.nodes["A"].wait()
-    await lab.until(lambda: lab.id("bluez_output.A.1") is None)
-    await lab.sink("A", 0, **{"priority.session": 2000})
-    await asyncio.sleep(0.5)
     try:
-        out = await player.restore_finite(
-            "A",
-            "adapter",
-            mod.SPEAKERS["A"],
-            lambda: True,
-            lambda e: lab.ends.append(("A", e)),
-        )
-        p = player.active["A"]
-        print("restored", out, p.progress()["position"], lab.targets(mark), flush=True)
-        assert out["playback"] == "paused" and abs(p.progress()["position"] - pos) < 0.1
-        await player.command("A", "", "", "resume", {}, lambda: True, None)
-        await asyncio.sleep(0.5)
-        print("resumed", p.progress()["position"], lab.targets(mark), flush=True)
-        assert lab.targets(mark) == {"bluez_output.A.1"}
+        for cycle in range(2):
+            await asyncio.sleep(1)
+            p = player.active["A"]
+            await lab.until(lambda: player.finite_ready("A"), seconds=10)
+            await player.command("A", "", "", "pause", {}, lambda: True, None)
+            pos = await player.suspend_finite("A", lambda: True)
+            print("saved", cycle + 1, pos, flush=True)
+            lab.nodes["A"].kill()
+            await lab.nodes["A"].wait()
+            await lab.until(lambda: lab.id("bluez_output.A.1") is None)
+            await lab.sink("A", 0, **{"priority.session": 2000})
+            await asyncio.sleep(0.5)
+            out = await player.restore_finite(
+                "A",
+                "adapter",
+                mod.SPEAKERS["A"],
+                lambda: True,
+                lambda e: lab.ends.append(("A", e)),
+            )
+            p = player.active["A"]
+            print(
+                "restored",
+                cycle + 1,
+                p.progress()["position"],
+                lab.targets(mark),
+                flush=True,
+            )
+            assert (
+                out["playback"] == "paused"
+                and abs(p.progress()["position"] - pos) < 0.1
+            )
+            await player.command("A", "", "", "resume", {}, lambda: True, None)
+            assert lab.targets(mark) == {"bluez_output.A.1"}
     finally:
         await player.stop("A")
 

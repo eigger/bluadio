@@ -464,6 +464,9 @@ class Proxy:
         )
         if self.runtime.audio and state["playback"] != "idle":
             state.update(self.runtime.audio.progress(sid))
+            finite_ready = getattr(self.runtime.audio, "finite_ready", None)
+            if self.finite_device_valid and callable(finite_ready):
+                state["finite_headset_ready"] = finite_ready(sid)
         return state
 
     def acquire(self, b: dict, controller: str) -> dict:
