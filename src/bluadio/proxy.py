@@ -965,6 +965,10 @@ class Proxy:
             mode = args.get("sound_mode", "Flat" if cmd == "play_url" else None)
             require(isinstance(mode, str) and mode in FILTERS)
         if cmd == "play_url":
+            require(
+                "retain_finite_source" not in args
+                and "resume_paused_position" not in args
+            )
             if lid in self.device_volume_leases and "volume" in args:
                 require(args["volume"] == s["volume"], "volume_axis_locked", 409)
             options = WIRED if lease["adapter_id"].startswith("pw-") else CODECS

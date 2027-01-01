@@ -255,7 +255,16 @@ async def test_denied_source_never_connects(lab):  # noqa: F811
     assert not x.radio.connections and not x.radio.plays
 
 
-@pytest.mark.parametrize("extra", [{"volume": 1.1}, {"volume": True}, {"muted": 0}])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"volume": 1.1},
+        {"volume": True},
+        {"muted": 0},
+        {"retain_finite_source": True},
+        {"resume_paused_position": 0},
+    ],
+)
 async def test_invalid_play_arguments(lab, extra):  # noqa: F811
     x = await lab()
     grant = await register(x)
@@ -496,7 +505,7 @@ async def test_seek_stays_in_the_received_part(monkeypatch):
 
     def answer(error):
         (reply,) = playback.replies.values()
-        reply.set_result(error)
+        reply.set_result({"error": error})
 
     task = asyncio.create_task(send("seek", position=60))
     await asyncio.sleep(0)
