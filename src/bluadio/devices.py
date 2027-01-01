@@ -27,7 +27,7 @@ from .hid import (
     MIN_LEARN_TIMEOUT_S,
     HidManager,
 )
-from .hid_evdev import KEY_CONTROL_NAMES
+from .hid_evdev import GAMEPAD_ABS_NAMES, KEY_CONTROL_NAMES
 from .ledger import Fault, integer, key, require, signature, uuid
 from .profile_switch import (
     A2DP_PROFILE,
@@ -84,7 +84,10 @@ def _features_list(value: object, *, default: list[str] | None = None) -> list[s
 def _allowlist(value: object, *, default: list[str] | None = None) -> list[str]:
     if value is None:
         return list(default) if default is not None else []
-    require(isinstance(value, list) and len(value) <= 64)
+    require(
+        isinstance(value, list)
+        and len(value) <= len(KEY_CONTROL_NAMES) + len(GAMEPAD_ABS_NAMES) + 2
+    )
     assert isinstance(value, list)
     result: list[str] = []
     for item in value:
@@ -102,7 +105,7 @@ def _gesture_controls(
 ) -> list[str]:
     if value is None:
         return list(default) if default is not None else []
-    require(isinstance(value, list) and len(value) <= 64)
+    require(isinstance(value, list) and len(value) <= len(KEY_CONTROL_NAMES))
     assert isinstance(value, list)
     allow = set(input_allowlist)
     result: list[str] = []
@@ -615,6 +618,7 @@ class DeviceManager:
             "reconnect_policy": rec.reconnect_policy,
             "reconnect_state": rec.reconnect_state,
             "input_allowlist": list(rec.input_allowlist),
+            "standard_hid_keys": True,
             "gesture_controls": list(rec.gesture_controls),
             "pointer_interval_ms": rec.pointer_interval_ms,
             "media_input_source": rec.media_input_source,

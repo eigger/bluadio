@@ -688,3 +688,10 @@ M1–M5 검증 기록
 - `rel_motion` 기본 제외, 검증된 마우스 노드와 허용 목록 일치 시에만 상대 이동 합산. 100~5000ms 정수 검증, 기본 250ms. 절대 포인터 좌표와 개별 이동 기록은 전달하지 않는다.
 - 독립 리뷰에서 지적한 큐 초과 다중 장치 초기화와 새 구독 이전 이동량 폐기를 수정하고 회귀 시험을 추가했다.
 - Linux 컨테이너 Python 3.14에서 `pytest -q tests/test_hid*.py tests/test_devices.py` 32건 및 `mypy src` 32개 파일 통과. macOS에서는 D-Bus·procfs 부재와 기존 listxattr 타입 오류로 해당 검증을 Linux에서 수행했다. 컨테이너에 DESIGN.md가 없어 예제 시험은 로컬 `pytest -q tests/test_runtime.py::test_examples`로 통과했다. Ruff 검사·포맷, uv lock --check 통과. 모의 입력·WebSocket 검증이며 실물 장치는 미검증.
+
+### PR #70 이후 표준 HID 키 확장
+
+- 양쪽 표준 키 표와 승인 한도, 장치 응답 및 등록 흐름을 변경했다. 기존 설정은 자동으로 확장하지 않는다. 마우스 이동과 게임패드 아날로그 축은 신규 기본 승인에서 제외했다.
+- WSL 모의 환경에서 서비스 소스를 연결한 HA 전체 581건, 서비스 HID·장치·AVRCP·API 48건 통과. 독립 검토에서 발견한 새 키 수신 차단과 구버전 유형 선택 누락을 수정했다. 실기기 미검증.
+- 최종 검증 환경은 WSL Ubuntu, Python 3.14.7, Home Assistant 2026.10.4, 서비스 0.15.0 소스 기준이다. 서비스 변경분을 반영한 Linux 소스 사본에서 `PYTHONPATH=src python -m pytest -q` 583건 통과, `mypy src` 통과. 양쪽 Ruff 0.17.8 검사와 포맷 확인 통과.
+- `BLUADIO_TEST_SERVICE`와 `PYTHONPATH`를 상대 서비스 경로로 지정해 `python -m pytest -q tests/components/bluadio/*_live.py` 실행. 양쪽 변경본, 기존 HA + 새 서비스, 새 HA + 기존 서비스에서 각 6건 통과. 기존 서비스 소스 사본에 패키지 메타데이터가 없어 처음 4건이 실패했고 해당 사본을 패키지로 설치한 뒤 재검증했다. 모의 Bluetooth 백엔드를 사용했다.
