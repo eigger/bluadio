@@ -430,7 +430,7 @@ HA의 프록시 설정에 ‘Bluetooth 프록시 사용’ 옵션을 둔다. 같
 
 `hid_evdev.py`는 Classic HID와 BLE HOGP의 Linux 입력 노드를 sysfs와 BlueZ 장치에 대조한다. 재연결과 노드 번호 재사용 시 다시 검증한다. USB·내장 입력과 출처 불명 노드는 제외한다. 사용자 서비스에 필요한 노드만 허용하고 권한 부족 시 해당 기능만 중지해 설정과 회수 방법을 안내한다. 전체 input 그룹 권한이나 독점 grab을 기본 적용하지 않는다.
 
-`hid.py`는 허용한 control과 action만 전송한다. press/release, repeat, scroll_up/down을 지원하고 선택한 키에 한해 단조 시계로 short_press, long_press, double_press를 구분한다. 이중 입력 판정 중 단일 동작을 중복 확정하지 않는다. 포인터 좌표는 버리고 게임패드 축은 임계값과 빈도 제한을 적용한다. 문자열 조합·입력 이력 저장을 금지한다. 학습 중에는 자동화 전송을 멈추고 연결 종료 시 타이머와 눌림을 초기화한다.
+`hid.py`는 허용한 control과 action만 전송한다. press/release, repeat, scroll_up/down을 지원하고 선택한 키에 한해 단조 시계로 short_press, long_press, double_press를 구분한다. 이중 입력 판정 중 단일 동작을 중복 확정하지 않는다. 절대 포인터 좌표는 버린다. 마우스·트랙볼 상대 이동량은 기본 차단하며 `rel_motion`을 명시적으로 추가한 경우에만 장치별 `pointer_interval_ms`(기본 250ms, 정수 100~5000ms) 동안 REL_X/Y를 합산해 `hid.input`의 `action=move`, `value={dx,dy}`로 보낸다. 합이 두 축 모두 0이면 발행하지 않는다. 구독 시작, 스트림 손실, 설정 변경, 학습, 연결 종료 시 미발행 이동량은 폐기한다. 게임패드 축은 임계값과 빈도 제한을 적용한다. 문자열 조합·입력 이력 저장을 금지한다. 학습 중에는 자동화 전송을 멈추고 연결 종료 시 타이머와 눌림을 초기화한다.
 
 ### D7–D9 마이크와 복구
 

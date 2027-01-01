@@ -310,6 +310,30 @@ async def test_hid_api_requester_only_learn_shared_link_and_fixture_parity(tmp_p
                 ).json()
             )["device_id"]
 
+            assert svc.devices.get_device(did)["pointer_interval_ms"] == 250
+            for interval in (99, 5001, True, 250.0, 100):
+                response = await client.put(
+                    server.make_url(f"/v1/devices/{did}/config"),
+                    json={
+                        "request_id": str(uuid4()),
+                        "config_revision": svc.devices.get_device(did)[
+                            "config_revision"
+                        ]
+                        + 1,
+                        "enabled_features": ["hid_input", "battery"],
+                        "reconnect_policy": "off",
+                        "pointer_interval_ms": interval,
+                        "input_allowlist": ["key_f1", "key_playpause", "rel_motion"],
+                    },
+                    headers=headers,
+                    ssl=pin,
+                )
+                if interval == 100:
+                    assert response.status == 200
+                    assert (await response.json())["pointer_interval_ms"] == 100
+                else:
+                    assert response.status == 422
+
             # HID-only device holds shared link against idle disconnect,
             # but does NOT occupy an audio adapter lease slot.
             assert svc.devices.is_link_held(ADAPTER_ID, DEV_ADDR) is True
@@ -326,6 +350,13 @@ async def test_hid_api_requester_only_learn_shared_link_and_fixture_parity(tmp_p
             assert set(dev_state["hid"].keys()) == set(fx_dev["hid"].keys())
             assert set(dev_state["profiles"].keys()) == set(fx_dev["profiles"].keys())
 
+            svc.devices.observe_hid_raw(
+                did,
+                connection_epoch=dev_state["connection_epoch"],
+                event_type=EV_REL,
+                code=0,
+                value=123,
+            )
             # Two WSS clients: learn requires stream_id and delivers hid.learned ONLY to requester.
             async with (
                 client.ws_connect(
@@ -339,6 +370,8 @@ async def test_hid_api_requester_only_learn_shared_link_and_fixture_parity(tmp_p
                 snap_b = await ws_b.receive_json(timeout=2)
                 stream_a = snap_a["stream_id"]
                 assert snap_b["stream_id"] != stream_a
+                now[0] += 0.2
+                svc.devices.hid.tick()  # No pre-subscription motion may precede learning.
 
                 r_no_req = await client.post(
                     server.make_url(f"/v1/devices/{did}/learn"),
@@ -375,6 +408,19 @@ async def test_hid_api_requester_only_learn_shared_link_and_fixture_parity(tmp_p
                 ev_b = await ws_b.receive_json(timeout=2)
                 assert ev_b["type"] == "hid.input"
                 assert ev_b["data"]["control"] == "key_playpause"
+
+                for code, value in [(0, 5), (1, -2), (0, 3)]:
+                    svc.devices.observe_hid_raw(
+                        did,
+                        connection_epoch=ep,
+                        event_type=EV_REL,
+                        code=code,
+                        value=value,
+                    )
+                now[0] += 0.101
+                motion = await ws_b.receive_json(timeout=2)
+                assert motion["data"]["action"] == "move"
+                assert motion["data"]["value"] == {"dx": 8, "dy": -2}
 
                 # Cancel endpoint returns idle when no learn is active
                 r_cancel = await client.delete(
@@ -871,3 +917,73 @@ async def test_bluez_pin_agent_already_exists_malformed_and_clean_timeout(
             server.disconnect()
         daemon.terminate()
         await daemon.wait()
+
+
+def test_relative_motion_windows_and_revocation():
+    now = [0.0]
+    events = []
+    hid = HidManager(
+        lambda: now[0], lambda did, data: events.append(data), lambda *args: None
+    )
+    hid.on_connected("d", "epoch")
+
+    def move(axis, amount):
+        hid.handle_raw(
+            "d",
+            connection_epoch="epoch",
+            event_type=EV_REL,
+            code=axis,
+            value=amount,
+            enabled=True,
+            input_allowlist=["rel_motion"],
+            gesture_controls=[],
+            pointer_interval_ms=250,
+        )
+
+    move(0, 4)
+    move(0, -1)
+    move(1, -8)
+    now[0] = 0.249
+    hid.tick()
+    assert not events
+    now[0] = 0.25
+    hid.tick()
+    assert events[0]["value"] == {"dx": 3, "dy": -8}
+    move(0, 1)
+    move(0, -1)
+    now[0] = 0.5
+    hid.tick()
+    move(1, 42)
+    hid.on_config_changed("d", enabled=True, input_allowlist=[], gesture_controls=[])
+    now[0] = 1
+    hid.tick()
+    move(0, 4)
+    hid.on_disconnected("d")
+    now[0] = 2
+    hid.tick()
+    assert len(events) == 1
+
+
+def test_motion_reset_on_stream_loss_for_all_devices():
+    now = [10.0]
+    events = []
+    hid = HidManager(
+        lambda: now[0], lambda did, data: events.append(data), lambda *args: None
+    )
+    hid.clear_all_pressed()
+    for did in ("one", "two"):
+        hid.on_connected(did, "epoch")
+        hid.handle_raw(
+            did,
+            connection_epoch="epoch",
+            event_type=EV_REL,
+            code=0,
+            value=9,
+            enabled=True,
+            input_allowlist=["rel_motion"],
+            gesture_controls=[],
+        )
+    hid.clear_all_pressed()
+    now[0] += 1
+    hid.tick()
+    assert not events
