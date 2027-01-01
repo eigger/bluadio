@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from pathlib import Path
 
@@ -36,6 +36,9 @@ HID_CLASSIC = "00001124-0000-1000-8000-00805f9b34fb"
 HID_HOGP = "00001812-0000-1000-8000-00805f9b34fb"
 HID_UUIDS = (HID_CLASSIC, HID_HOGP)
 HID_ICONS = frozenset({"input-mouse", "input-keyboard", "input-gaming", "input-tablet"})
+AUDIO_ICONS = frozenset(
+    {"audio-headset", "audio-headphones", "audio-card", "audio-speakers"}
+)
 HSP_HS = "00001108-0000-1000-8000-00805f9b34fb"
 HSP_AG = "00001112-0000-1000-8000-00805f9b34fb"
 HFP_HF = "0000111e-0000-1000-8000-00805f9b34fb"
@@ -83,19 +86,26 @@ def transport(path: str) -> str:
     return "onboard" if "platform" in parts else "unknown"
 
 
-def _is_static_random_address(address: str) -> bool:
-    """BLE static random addresses have the two most-significant bits set (0b11)."""
-    first = address.split(":", 1)[0]
-    if len(first) != 2:
-        return False
-    try:
-        value = int(first, 16)
-    except ValueError:
-        return False
-    return 0 <= value <= 0xFF and (value & 0xC0) == 0xC0
+def _is_audio_hint(d: dict, uuids: Iterable[str]) -> bool:
+    """Detect audio capability from UUIDs, Classic CoD, Icon, or BLE Appearance."""
+    uuids_lower = {str(u).lower() for u in uuids}
+    if (
+        SINK in uuids_lower
+        or any(u in uuids_lower for u in AUDIO_INPUT_UUIDS)
+        or any(u in uuids_lower for u in AVRCP_UUIDS)
+    ):
+        return True
+    device_class = d.get("Class")
+    if type(device_class) is int and (device_class & 0x1F00) == 0x400:
+        return True
+    icon = d.get("Icon")
+    if isinstance(icon, str) and icon in AUDIO_ICONS:
+        return True
+    appearance = d.get("Appearance")
+    return type(appearance) is int and 0x0840 <= appearance <= 0x087F
 
 
-def _is_hid_hint(d: dict, uuids: list[str]) -> bool:
+def _is_hid_hint(d: dict, uuids: Iterable[str]) -> bool:
     """Detect HID capability from UUIDs, BLE Appearance, Icon, or Classic CoD."""
     if any(str(u).lower() in HID_UUIDS for u in uuids):
         return True
@@ -1162,33 +1172,27 @@ class BlueZ:
         elif "RSSI" not in delta or d.get("AddressType") == "random":
             return
         uuids = list(d.get("UUIDs", []))
-        is_sink = SINK in uuids
-        is_audio = (d.get("Class", 0) & 0x1F00) == 0x400
+        uuids_lower = {str(u).lower() for u in uuids}
+        is_sink = SINK in uuids_lower
+        device_class = d.get("Class")
+        is_audio = type(device_class) is int and (device_class & 0x1F00) == 0x400
         if include_all:
-            is_hid = _is_hid_hint(d, uuids)
-            if d.get("AddressType") == "random" and not (
-                is_hid
-                or bool(d.get("Paired"))
-                or (
-                    _is_static_random_address(str(d["Address"]))
-                    and bool(d.get("Name"))
-                    and not d.get("ServiceData")
-                )
-            ):
+            is_audio_device = _is_audio_hint(d, uuids_lower)
+            is_hid = _is_hid_hint(d, uuids_lower)
+            is_paired = bool(d.get("Paired"))
+            if not (is_audio_device or is_hid or is_paired):
                 return
-            has_battery = path in self.batteries or any(
-                str(u).lower() == BATTERY_SERVICE for u in uuids
-            )
+            has_battery = path in self.batteries or BATTERY_SERVICE in uuids_lower
             observe(
                 {
                     "address": d["Address"],
                     "name": d.get("Name"),
                     "sink": is_sink,
-                    "audio": is_audio,
+                    "audio": is_audio_device,
                     "hid": is_hid,
                     "uuids": uuids,
                     "battery": has_battery,
-                    "paired": bool(d.get("Paired")),
+                    "paired": is_paired,
                     "rssi": delta.get("RSSI", d["RSSI"]),
                 }
             )

@@ -673,3 +673,10 @@ M1–M5 검증 기록
 - [x] 독립 리뷰(GOV-05): 대상 SHA `5215469` (기준 `da70c2a9`), 1차 리뷰(`782ff76`, `REQUEST_CHANGES` 5건) 지적 사항 전원 수정 후 동일 독립 검토자(`gov05_reviewer`) 재검토에서 **`APPROVE`** (blocking 0, non-blocking 3).
   - 후속(non-blocking): (1) 반복 `SetDiscoveryFilter` 거부 시 per-path 백오프/재시도 상한 추가, (2) 재생 중 AVRCP 해제·재등록 시 `PlaybackStatus` 유지/재동기화, (3) `Properties.Get`/`GetAll` `AccessDenied`·`MediaControl1` 무효화/분리 제거/`_media_control_seqs` 경합·교차 어댑터 격리·`proxy.py` 우선순위·`api.py` `hid` 전달·`scope="audio"` BLE 잡음 차단 단위 시험 보강.
   - 검증 근거: 비루트 Linux Docker(`python:3.14-slim`, `tester`, `dbus-daemon`, `openssl`, `curl`) `ruff check .`·`ruff format --check .`(93개)·`mypy src`(32개)·`uv pip check`·`pytest -q` **580 passed in 37.45s**.
+
+## 0.14.3 장치 검색 광고 필터 강화
+
+- [x] `scope="devices"`(`include_all=True`) 검색 시 공용(public)·랜덤(random) 주소 모두 오디오 힌트(`_is_audio_hint`), HID 힌트(`_is_hid_hint`), 또는 `Paired=True` 조건 중 하나를 만족할 때만 관측하도록 `BlueZ.update()`를 강화하고, 힌트 없는 이름 있는 Static Random 허용(`_is_static_random_address`)을 제거했다.
+- [x] `tests/test_bluez.py`에 공용 주소 BLE 광고·무힌트 Static Random·비오디오/비입력 클래식 장치 차단, 오디오 힌트(`Class`, `SINK`, `HFP`, `AVRCP`, `Icon`, `Appearance`) 및 경계값 시험, `scope="audio"` 공용 BLE 광고 차단 시험을 추가했다.
+- [ ] 미검증 범위: 실물 Raspberry Pi에서의 BLE 마우스/스피커 검색 및 주변 광고 필터링 확인.
+- [ ] 독립 리뷰 대기(GOV-05).

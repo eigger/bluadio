@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.14.3 · 2027-01-01 · API v1
+
+Tighten `scope="devices"` Bluetooth discovery filtering so only audio, HID input, or already-paired devices appear during scans.
+
+- Require an audio hint (`A2DP Sink`, `HFP`/`HSP`, `AVRCP` UUIDs, Classic Audio `Class=0x0400`, `audio-*` icon, or BLE Audio `Appearance` `0x0840..0x087F`), HID hint (`HID`/`HOGP` UUIDs, Classic Peripheral `Class=0x0500`, `input-*` icon, or BLE HID `Appearance` `0x03C0..0x03FF`), or `Paired=true` for both public and random Bluetooth addresses in `BlueZ.update()`.
+- Block unrelated public-address BLE advertisements (`ServiceData`/`ManufacturerData`), unhinted named Static Random devices, and unpaired non-audio/non-HID Classic devices.
+- No Home Assistant integration update or re-pairing is required. Back up service data before updating; managed installations can revert with `~/.local/bin/bluadio rollback`. Tested with simulated D-Bus responses; physical BLE mouse and speaker discovery verification on Raspberry Pi is pending.
+
+**변경 사항**
+
+- `scope="devices"` 장치 검색 필터를 강화해 오디오 기기, HID 입력 장치, 이미 페어링된 기기만 표시되도록 수정했습니다.
+- 공용(public)·랜덤(random) 주소 모두 오디오 힌트(`A2DP Sink`/`HFP`/`HSP`/`AVRCP` UUID, `Class=0x0400`, `audio-*` 아이콘, BLE Audio `Appearance` `0x0840..0x087F`), HID 힌트(`HID`/`HOGP` UUID, `Class=0x0500`, `input-*` 아이콘, BLE HID `Appearance` `0x03C0..0x03FF`), 또는 페어링(`Paired=true`) 상태가 없으면 제외합니다.
+- 일반 BLE 광고(`ServiceData`/`ManufacturerData`), 힌트 없는 이름 있는 Static Random 장치, 페어링되지 않은 비오디오/비입력 클래식 장치를 차단합니다.
+- HA 통합 업데이트나 기존 기기 재페어링은 필요 없습니다. 업데이트 전에 서비스 데이터를 백업하고, 필요 시 `~/.local/bin/bluadio rollback`으로 복구하세요. 모의 D-Bus로 검증했으며 실물 Raspberry Pi 확인은 남아 있습니다.
+
 ## 0.14.2 · 2027-01-01 · API v1
 
 Fix Bluetooth device discovery for BLE HID mice, keyboards and similar peripherals when scanning with `scope="devices"`, and fix Bluetooth speaker AVRCP media button events (`Play`, `Pause`, `PlayPause`, `Stop`, `Next`, `Previous`).
