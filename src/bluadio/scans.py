@@ -1,4 +1,4 @@
-"""Shared BR/EDR discovery. The candidate list never exposes a remote address."""
+"""Shared device discovery. The candidate list never exposes a remote address."""
 
 import asyncio
 import hmac
@@ -89,7 +89,7 @@ class Scans:
             detected.append("battery")
         if any(u in AVRCP_UUIDS for u in uuids):
             detected.append("avrcp")
-        if any(u in HID_UUIDS for u in uuids):
+        if obs.get("hid") or any(u in HID_UUIDS for u in uuids):
             detected.append("hid_input")
         if any(u in AUDIO_INPUT_UUIDS for u in uuids):
             detected.append("audio_input")

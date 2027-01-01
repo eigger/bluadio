@@ -662,3 +662,14 @@ M1–M5 검증 기록
 
 - [x] 서비스 2c8837c에서 ARM64와 x86_64 빌드·패키지·설치 시험, 서명 및 배포가 성공했다. 공개 자산 6개를 다시 받아 서명과 SHA256SUMS를 확인했다. HA b161e10과 중앙 목록 6ea1c64도 반영됐다.
 - 문서·자체 버전 변경과 동일 트리 병합에 대한 검사 선택은 공통 표준 v1.4.0의 기준을 따른다. 교차 검사는 상대 SHA까지 확인하고 증거가 없으면 실행한다. 릴리스 절차는 유지한다. 로컬 판정 시험 24건, 문서 계약 2건 통과.
+
+## 0.14.2 BLE HID 장치 검색 및 AVRCP 미디어 버튼 수정
+
+- [x] `BlueZ.scan(include_all=True)`에서 `Transport="auto"`, `DuplicateData=True` 필터를 사용하도록 수정하고(`scope="audio"`는 `Transport="bredr"` 유지), 초기 `SetDiscoveryFilter` 대기 중 합류 경합을 막고 전환 작업을 어댑터별 직렬화·재시도·정리(`close()`/`finally:`)하도록 보완했다.
+- [x] `BlueZ.update()`에서 `scope="devices"`일 때 HID 힌트(`HID_UUIDS`, `0x03C0 <= Appearance <= 0x03FF`, `Icon`, Classic Peripheral `Class`)가 있는 BLE 장치(Static Random·RPA 포함), 페어링된 장치, `ServiceData` 없는 이름 있는 Static Random(`len==2` 유효 hex 바이트) 장치를 허용하고 스마트폰·비콘·센서 잡음을 차단한다. `RSSI` 이후 도착하는 `SCAN_RSP` 속성 변경과 `invalidated` 속성 무효화 신호를 처리한다.
+- [x] `Scans.observe()`가 BlueZ `Appearance`/`Icon`/`Class` 힌트로도 `hid_input`을 표시하고, `BlueZ.bonded_devices()` 및 `POST /v1/scans` 시드에 `hid` 힌트와 페어링된 BLE(`AddressType="random"`) 장치를 포함하도록 수정했다(`bonded()` 스피커 목록 유지).
+- [x] BlueZ `RegisterPlayer`에 어댑터별 경로(`/org/bluadio/mpris/<adapter>`)와 `CanPlay`/`CanPause`/`CanGoNext`/`CanGoPrevious`/`CanControl`/`Identity`/실시간 `PlaybackStatus`를 등록하고, 비-BlueZ 호출은 `AccessDenied`로 거부한다. `org.bluez.MediaControl1.Connected`를 추적해 단일 연결 기기의 명령을 검증(`verified_source=True`, 다중 연결은 `multiple_candidates=True` 모호 처리)하고, `Proxy` 재생 상태를 `PlaybackStatus`로 동기화한다.
+- [ ] 미검증 범위: 실물 BLE 마우스·키보드, 실물 블루투스 스피커 AVRCP 버튼 및 Raspberry Pi 확인.
+- [x] 독립 리뷰(GOV-05): 대상 SHA `5215469` (기준 `da70c2a9`), 1차 리뷰(`782ff76`, `REQUEST_CHANGES` 5건) 지적 사항 전원 수정 후 동일 독립 검토자(`gov05_reviewer`) 재검토에서 **`APPROVE`** (blocking 0, non-blocking 3).
+  - 후속(non-blocking): (1) 반복 `SetDiscoveryFilter` 거부 시 per-path 백오프/재시도 상한 추가, (2) 재생 중 AVRCP 해제·재등록 시 `PlaybackStatus` 유지/재동기화, (3) `Properties.Get`/`GetAll` `AccessDenied`·`MediaControl1` 무효화/분리 제거/`_media_control_seqs` 경합·교차 어댑터 격리·`proxy.py` 우선순위·`api.py` `hid` 전달·`scope="audio"` BLE 잡음 차단 단위 시험 보강.
+  - 검증 근거: 비루트 Linux Docker(`python:3.14-slim`, `tester`, `dbus-daemon`, `openssl`, `curl`) `ruff check .`·`ruff format --check .`(93개)·`mypy src`(32개)·`uv pip check`·`pytest -q` **580 passed in 37.45s**.

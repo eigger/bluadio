@@ -112,13 +112,38 @@ class Proxy:
                     self.emit("adapter.updated", updated)
                 self.scans.pause(a)
 
-    def emit(self, kind: str, data: dict) -> None:
-        if kind in ("speaker.added", "speaker.updated") and "connection" in data:
-            self.told[data["speaker_id"]] = data["connection"]
-            self.reported_output[data["speaker_id"]] = (
-                data.get("output_options", []),
-                data.get("a2dp_delay"),
+    def _sync_avrcp_playback(self, adapter_id: str) -> None:
+        if adapter_id.startswith("pw-"):
+            return
+        setter = getattr(self.radio, "set_avrcp_playback_status", None)
+        if not callable(setter):
+            return
+        status = "idle"
+        for sid, body in self.db.execute("SELECT sid, body FROM routes"):
+            route = json.loads(body)
+            if route.get("adapter_id") != adapter_id:
+                continue
+            playback = self.speakers.get(sid, {}).get(
+                "playback", route.get("playback", "idle")
             )
+            if playback == "playing":
+                status = "playing"
+                break
+            if playback == "paused":
+                status = "paused"
+        with suppress(Exception):
+            setter(adapter_id, status)
+
+    def emit(self, kind: str, data: dict) -> None:
+        if kind in ("speaker.added", "speaker.updated"):
+            if "connection" in data:
+                self.told[data["speaker_id"]] = data["connection"]
+                self.reported_output[data["speaker_id"]] = (
+                    data.get("output_options", []),
+                    data.get("a2dp_delay"),
+                )
+            if isinstance(data.get("adapter_id"), str):
+                self._sync_avrcp_playback(data["adapter_id"])
         self.publish(kind, data)
 
     def linked(self, adapter: str, address: str) -> bool | None:
@@ -882,6 +907,7 @@ class Proxy:
             )
             self.db.execute("DELETE FROM routes WHERE sid=?", (sid,))
         self.speakers.pop(sid, None)
+        self._sync_avrcp_playback(a)
         self.emit("speaker.removed", {"speaker_id": sid, "route_id": match})
         if unpair and owned and not shared:
             self.removing.add(a)

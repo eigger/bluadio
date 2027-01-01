@@ -834,6 +834,7 @@ class Control:
                                             "address": item["address"],
                                             "name": item.get("name", ""),
                                             "sink": SINK in [u.lower() for u in uuids],
+                                            "hid": bool(item.get("hid")),
                                             "uuids": uuids,
                                             "battery": bool(
                                                 item.get("battery_available")
