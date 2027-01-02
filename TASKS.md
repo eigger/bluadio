@@ -850,3 +850,8 @@ M1–M5 검증 기록
 - 서비스 Python 3.14.7, aiosendspin 14.0.2에서 `python -m pytest -q` 628건 통과(Sendspin 38건 포함). `ruff check src tests`, `ruff format --check src tests`, `mypy src` 통과.
 - HA 2026.8.0과 2026.10.4에서 `BLUADIO_TEST_SERVICE=../bluadio PYTHONPATH=.:../bluadio/src python -m pytest -q tests/components/bluadio` 각각 627건 통과(Sendspin 교차 시험 11건 포함). `ruff check custom_components tests`, `ruff format --check custom_components tests` 통과.
 - 독립 정적 리뷰에서 이전 거절 보고와 신규 시작 간 경합, 상태 보고 대기 상한 누락을 발견해 수정했다. 재검토에서 추가 차단 결함은 발견되지 않았다.
+
+### Sendspin 동적 코드 페어링
+
+- [x] 코드 표시 120초가 지나면 진행 중인 페어링 취소를 요청하고 취소가 끝날 때까지 새 창을 차단한다. 실제 aiosendspin 루프백 서버에서 코드 입력 대기 중 만료 시 서버가 중단을 확인했다. WSL 전체 630건과 Ruff·mypy 통과.
+- [ ] 실제 Music Assistant와 HA 화면에서의 최초 페어링, Bluetooth 출력은 미검증이다.

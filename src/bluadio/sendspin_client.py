@@ -74,6 +74,7 @@ class _PairingDisplay:
     request_id: str | None = field(default=None, repr=False)
     code: str | None = field(default=None, repr=False)
     expiry: asyncio.TimerHandle | None = None
+    cancelling: asyncio.Task[None] | None = None
 
     def clear(self) -> None:
         if self.expiry is not None:
@@ -354,13 +355,28 @@ class AioSendspinTransport:
             client.close_pairing_window()
             display.clear()
             return {"status": "paired"}
+        if display.cancelling is not None:
+            return {"status": "expired"}
         if action == "start" and not display.request_id:
             client.open_pairing_window()
             display.request_id = request_id
 
+            async def cancel_expired() -> None:
+                try:
+                    await client.cancel_pairing()
+                except Exception:
+                    # Never reuse a client whose previous attempt may still be active.
+                    if self._displays.get(speaker_id) is display:
+                        self._displays.pop(speaker_id)
+                    with contextlib.suppress(Exception):
+                        await client.disconnect()
+                finally:
+                    display.cancelling = None
+
             def expire() -> None:
                 display.clear()
                 client.close_pairing_window()
+                display.cancelling = asyncio.create_task(cancel_expired())
 
             display.expiry = asyncio.get_running_loop().call_later(
                 PAIRING_DISPLAY_SECONDS, expire

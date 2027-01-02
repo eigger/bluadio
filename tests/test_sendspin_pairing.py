@@ -3,6 +3,7 @@
 import asyncio
 from uuid import uuid4
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -10,10 +11,11 @@ from bluadio.runtime import Database
 from bluadio.sendspin_client import AioSendspinTransport
 
 
-async def test_pair_and_reconnect(tmp_path):
+@pytest.mark.parametrize("expire", [False, True])
+async def test_pair_and_reconnect(tmp_path, expire, monkeypatch):
     from aiosendspin.models.types import PairingCodeFormat, PairMethod
     from aiosendspin.noise.keys import Identity
-    from aiosendspin.noise.pairing import PairingAttempt
+    from aiosendspin.noise.pairing import PairingAbortError, PairingAttempt
     from aiosendspin.noise.trust_store import InMemoryServerPairingStore
     from aiosendspin.server.server import SendspinServer
 
@@ -33,6 +35,9 @@ async def test_pair_and_reconnect(tmp_path):
             while True:
                 data = await transport.pairing(sid, "status", flow)
                 if data["status"] == "code":
+                    if expire:
+                        code_seen.set()
+                        await asyncio.Event().wait()
                     return data["code"].replace("-", "")
                 await asyncio.sleep(0.01)
 
@@ -41,12 +46,17 @@ async def test_pair_and_reconnect(tmp_path):
         args = (sid, db.sendspin_client_id(sid), "Test Speaker", url, ident.peer_id, {})
         try:
             async with asyncio.timeout(12):
+                code_seen = asyncio.Event()
+                if expire:
+                    monkeypatch.setattr(
+                        "bluadio.sendspin_client.PAIRING_DISPLAY_SECONDS", 1
+                    )
                 await transport.connect(*args)
                 assert await transport.pairing(sid, "start", flow) == {
                     "status": "waiting"
                 }
                 cid = transport.protocol_client_id(sid)
-                await server.initiate_pairing(
+                pairing = server.initiate_pairing(
                     cid,
                     PairingAttempt(
                         method=PairMethod.DYNAMIC_PAIRING_CODE,
@@ -54,6 +64,15 @@ async def test_pair_and_reconnect(tmp_path):
                         pairing_code_provider=enter_code,
                     ),
                 )
+                if expire:
+                    with pytest.raises(PairingAbortError):
+                        await pairing
+                    assert code_seen.is_set()
+                    assert await transport.pairing(sid, "status", flow) == {
+                        "status": "expired"
+                    }
+                    return
+                await pairing
                 assert await transport.pairing(sid, "status", flow) == {
                     "status": "paired"
                 }
