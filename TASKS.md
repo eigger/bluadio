@@ -810,3 +810,9 @@ M1–M5 검증 기록
 - **S-R17 (HA 권한 철회 후 재연결 차단):** `api.py`에서 `has_session`을 연결하고 `revoke()` 시 `_revoked=True` 및 `_connect_epoch` 선증가, `_reconnect_tasks`·`_inflight_connects`·`_teardown_tasks` 취소·수거, 미확인 종료 대상 영속화를 수행한다. 인증 복구(`has_session() == True` 및 `on_session_change(authorized=True)`) 전까지 신규 연결을 차단하며, 진행 중이던 연결이 완료 직후 무효화되면 즉시 해제한다. 사용자 설정과 페어링 키는 보존한다.
 - **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 3개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **618 passed in 48.05s**. 상대 `hass-bluadio` Docker 교차 검증도 현재 HA **617 passed in 51.87s**, 최소 HA **617 passed in 50.63s** 통과.
 - **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
+
+### PR #71 7차 독립 리뷰 조치 (S-R18, S-R19)
+
+- S-R18 — 권한 철회 후 백그라운드 또는 재등록 중 종료가 확인되고 남은 출력·임대·연결이 없을 때만 종료 대기 기록을 삭제하고 저장한다. 미완료 설정의 비활성화·경로 변경 보호는 유지한다.
+- S-R19 — 설정 변경, 종료 재시도, 재등록과 장치 제거가 같은 잠금을 사용한다. 이전 세대의 재시도는 폐기한다. 종료와 서버 교체가 겹쳐도 새 연결을 취소하지 않는다.
+- 추가 회귀 3건은 수정 전 실패하고 수정 후 통과했다. Linux Docker Python 3.14 비root 환경에서 Ruff·mypy 및 서비스 전체 621건 통과. 첫 전체 실행에서 CLI 경로 누락으로 1건 실패 후 가상환경을 활성화해 전체 재검증했다. HA 2026.8.0·2026.10.4에서 각 25건의 Sendspin 시험(서비스 교차 시험 포함)이 통과했다. 별도 검토자 1명이 변경분을 검토해 차단 결함을 발견하지 못했다. 실제 MA·Bluetooth·PipeWire 출력은 미검증이다.

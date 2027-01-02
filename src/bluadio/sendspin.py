@@ -1707,20 +1707,33 @@ class SendspinManager:
             return True
         return bool(self._transport is not None and self._transport.is_connected(sid))
 
-    async def _cleanup_pending_teardown(self) -> None:
-        for sid in sorted(list(self._pending_teardown)):
-            if self._has_live_resources(sid):
-                with suppress(Exception):
-                    await self._teardown_speaker(sid, release_lease=True)
-
-    async def _retry_teardown_speaker(self, sid: str) -> None:
+    async def _finish_pending_teardown(self, sid: str) -> None:
+        """Called under the config lock. Never commit a pending config here."""
+        if sid not in self._pending_teardown:
+            return
         try:
-            with suppress(Exception):
-                await self._teardown_speaker(sid, release_lease=True)
+            confirmed = await self._teardown_speaker(sid, release_lease=True)
+        except Exception:
+            return
+        if confirmed and not self._has_live_resources(sid):
+            # The requested config independently blocks a disabled/changed route.
+            self._pending_teardown.discard(sid)
+            self._save_config()
+
+    async def _retry_teardown_speaker(self, sid: str, epoch: int) -> None:
+        try:
+            async with self._config_lock:
+                if epoch == self._connect_epoch:
+                    await self._finish_pending_teardown(sid)
         finally:
-            self._teardown_tasks.pop(sid, None)
+            if self._teardown_tasks.get(sid) is asyncio.current_task():
+                self._teardown_tasks.pop(sid, None)
 
     async def on_speaker_removed(self, sid: str, route_id: str) -> None:
+        async with self._config_lock:
+            await self._remove_speaker_locked(sid, route_id)
+
+    async def _remove_speaker_locked(self, sid: str, route_id: str) -> None:
         cfg = self._speakers_cfg.get(sid)
         if cfg and cfg.get("route_id") not in (None, route_id):
             return
@@ -1747,9 +1760,13 @@ class SendspinManager:
     def tick(self) -> None:
         now = self._clock()
         for sid in list(self._pending_teardown):
-            if self._has_live_resources(sid) and sid not in self._teardown_tasks:
+            if (
+                not self._config_lock.locked()
+                and sid not in self._teardown_tasks
+                and (self._has_live_resources(sid) or self._config_status == "applied")
+            ):
                 self._teardown_tasks[sid] = asyncio.create_task(
-                    self._retry_teardown_speaker(sid)
+                    self._retry_teardown_speaker(sid, self._connect_epoch)
                 )
         for sid, sess in list(self._sessions.items()):
             pending = sess.pending_request
@@ -1782,9 +1799,13 @@ class SendspinManager:
             return
         if not self._has_session():
             return
-        self._revoked = False
-        await self._cleanup_pending_teardown()
-        await self._sync_connections()
+        async with self._config_lock:
+            if not self._has_session():
+                return
+            self._revoked = False
+            for sid in sorted(self._pending_teardown):
+                await self._finish_pending_teardown(sid)
+            await self._sync_connections()
 
     async def revoke(self) -> None:
         self._revoked = True
@@ -1801,6 +1822,10 @@ class SendspinManager:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._config_lock:
+            await self._revoke_locked()
+
+    async def _revoke_locked(self) -> None:
         pending_added = False
         for sid in sorted(
             set(self._sessions) | set(self._speakers_cfg) | set(self._pending_teardown)

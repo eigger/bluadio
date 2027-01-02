@@ -2447,3 +2447,70 @@ async def test_revoke_blocks_reconnect_and_cancels_inflight_connect_until_reenro
     await asyncio.gather(connect_task, return_exceptions=True)
     assert SID not in transport.connected
     db.db.close()
+
+
+def _server_config(name):
+    return {
+        "enabled": True,
+        "config_revision": name,
+        "server": {"url": f"ws://{name}.local/sendspin", "server_id": name},
+        "speakers": {SID: {"enabled": True, "route_id": ROUTE}},
+    }
+
+
+@pytest.mark.parametrize("background", [True, False])
+async def test_revoke_retry_recovers_on_reenroll(tmp_path, background):
+    ctrl, db, _, _, transport, _, _ = _make_control(tmp_path)
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    enrolled = ctrl.session
+    await manager.apply_config(_server_config("old"))
+    disconnect = transport.disconnect
+
+    async def fail_once(sid):
+        transport.disconnect = disconnect
+        raise RuntimeError("temporary disconnect failure")
+
+    transport.disconnect = fail_once
+    await ctrl.revoke()
+    assert SID in manager._pending_teardown
+    if background:
+        manager.tick()
+        await asyncio.gather(*manager._teardown_tasks.values())
+        assert not transport.is_connected(SID)
+        assert SID not in db.sendspin_config()[1]["pending_teardown"]
+    ctrl.persist(enrolled)
+    await manager.on_session_change(authorized=True)
+    assert SID not in db.sendspin_config()[1]["pending_teardown"]
+    assert transport.is_connected(SID)
+    await manager.stop()
+    db.db.close()
+
+
+async def test_tick_during_server_switch_cannot_cancel_replacement(tmp_path):
+    ctrl, db, _, _, transport, _, _ = _make_control(tmp_path)
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    await manager.apply_config(_server_config("old"))
+    entered, resume = asyncio.Event(), asyncio.Event()
+    disconnect = transport.disconnect
+    calls = []
+
+    async def gated(sid):
+        calls.append(sid)
+        entered.set()
+        await resume.wait()
+        await disconnect(sid)
+
+    transport.disconnect = gated
+    switch = asyncio.create_task(manager.apply_config(_server_config("new")))
+    await asyncio.wait_for(entered.wait(), 2)
+    resume.set()
+    manager.tick()
+    result = await asyncio.wait_for(switch, 2)
+    await asyncio.gather(*manager._teardown_tasks.values())
+    assert calls == [SID]
+    assert result["config_status"] == "applied"
+    assert transport.connected[SID]["server_id"] == "new"
+    await manager.stop()
+    db.db.close()
