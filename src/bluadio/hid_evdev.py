@@ -19,6 +19,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .hid_keys import KEY_NAMES
+
 INPUT_EVENT_FORMAT = "@llHHi"
 INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FORMAT)
 
@@ -33,97 +35,6 @@ POINTER_REL_CODES = frozenset({0, 1})  # REL_X, REL_Y
 SCROLL_REL_CODE = 8  # REL_WHEEL
 
 # Linux input-event-codes.h key/button names mapped to canonical controls.
-KEY_NAMES: dict[int, str] = {
-    # Common keyboard keys
-    1: "key_esc",
-    14: "key_backspace",
-    15: "key_tab",
-    16: "key_q",
-    17: "key_w",
-    18: "key_e",
-    19: "key_r",
-    20: "key_t",
-    21: "key_y",
-    22: "key_u",
-    23: "key_i",
-    24: "key_o",
-    25: "key_p",
-    28: "key_enter",
-    30: "key_a",
-    31: "key_s",
-    32: "key_d",
-    33: "key_f",
-    34: "key_g",
-    35: "key_h",
-    36: "key_j",
-    37: "key_k",
-    38: "key_l",
-    44: "key_z",
-    45: "key_x",
-    46: "key_c",
-    47: "key_v",
-    48: "key_b",
-    49: "key_n",
-    50: "key_m",
-    57: "key_space",
-    59: "key_f1",
-    60: "key_f2",
-    61: "key_f3",
-    62: "key_f4",
-    63: "key_f5",
-    64: "key_f6",
-    65: "key_f7",
-    66: "key_f8",
-    67: "key_f9",
-    68: "key_f10",
-    87: "key_f11",
-    88: "key_f12",
-    102: "key_home",
-    103: "key_up",
-    104: "key_pageup",
-    105: "key_left",
-    106: "key_right",
-    107: "key_end",
-    108: "key_down",
-    109: "key_pagedown",
-    111: "key_delete",
-    # Media & volume controls
-    113: "key_mute",
-    114: "key_volumedown",
-    115: "key_volumeup",
-    119: "key_pause",
-    128: "key_stop",
-    163: "key_nextsong",
-    164: "key_playpause",
-    165: "key_previoussong",
-    166: "key_stopcd",
-    200: "key_playcd",
-    201: "key_pausecd",
-    207: "key_play",
-    # Mouse buttons
-    272: "btn_left",
-    273: "btn_right",
-    274: "btn_middle",
-    275: "btn_side",
-    276: "btn_extra",
-    # Gamepad buttons
-    304: "btn_south",
-    305: "btn_east",
-    307: "btn_north",
-    308: "btn_west",
-    310: "btn_tl",
-    311: "btn_tr",
-    314: "btn_select",
-    315: "btn_start",
-    316: "btn_mode",
-    317: "btn_thumbl",
-    318: "btn_thumbr",
-    544: "btn_dpad_up",
-    545: "btn_dpad_down",
-    546: "btn_dpad_left",
-    547: "btn_dpad_right",
-}
-
 KEY_CONTROL_NAMES = frozenset(KEY_NAMES.values())
 
 MEDIA_HID_CONTROLS = frozenset(

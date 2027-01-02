@@ -987,3 +987,16 @@ def test_motion_reset_on_stream_loss_for_all_devices():
     now[0] += 1
     hid.tick()
     assert not events
+
+
+def test_standard_key_approval():
+    from bluadio.devices import _allowlist, _gesture_controls
+    from bluadio.hid_evdev import KEY_NAMES
+
+    keys = list(KEY_NAMES.values())
+    assert len(set(keys)) == len(keys) > 64
+    assert KEY_NAMES[2] == "key_1"
+    assert KEY_NAMES[79] == "key_kp1"
+    assert KEY_NAMES[29] == "key_leftctrl"
+    assert _allowlist(keys) == keys
+    assert _gesture_controls(keys, keys) == keys

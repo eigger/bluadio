@@ -391,7 +391,7 @@ class Control:
             if callable(getattr(self.devices.backend, "write_device_volume", None)):
                 capabilities.append("device_volume")
             if self.devices.audio_input_backend is not None:
-                capabilities.append("audio_input")
+                capabilities.extend(["audio_input", "audio_input_cancel_missing"])
             if self.devices.profile_backend is not None:
                 capabilities.append("output_recovery")
             if self.proxy and self.proxy.finite_device_valid:
@@ -646,6 +646,8 @@ class Control:
                 return error(401, "unauthorized")
             method = r.method
             ident = r.match_info.get("id", "")
+            if r.path == "/v1/audio-input/cancel-missing" and method == "POST":
+                return web.json_response(self.devices.cancel_missing_audio_input(b))
             if r.path == "/v1/audio-input/sessions" and method == "POST":
                 res = await self.devices.create_audio_input_session(b)
                 if not self.authorized(r) or not self.session:
@@ -980,6 +982,7 @@ class Control:
         app.router.add_post("/v1/devices/{id}/learn", self.devices_http)
         app.router.add_delete("/v1/devices/{id}/learn", self.devices_http)
         app.router.add_post("/v1/devices/{id}/restore-output", self.devices_http)
+        app.router.add_post("/v1/audio-input/cancel-missing", self.devices_http)
         app.router.add_post("/v1/audio-input/sessions", self.devices_http)
         app.router.add_get(
             "/v1/audio-input/sessions/{id}/stream",

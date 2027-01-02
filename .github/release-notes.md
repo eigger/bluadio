@@ -1,9 +1,9 @@
-## Bluadio 0.15.0 · API v1
+## Bluadio 0.17.0 · API v1
 
-Mouse and trackball movement is optional and disabled by default. With hass-bluadio 0.14.0, add movement under Input exclusions and additions. Relative counts are summed every 250 ms by default (100–5000 ms). No screen coordinates are sent. Existing approvals are unchanged.
+Use `media_player.play_media` with `announce: true` and `extra.announcement_mode: duck` to lower music during speech or chimes. Pausing remains the default. Update the proxy first and then the Home Assistant integration to 0.17.0. Older proxies retain their existing behavior.
 
-Back up service data and stop playback before updating. Managed installations can revert with `~/.local/bin/bluadio rollback`. Tested with simulated Linux input and WebSockets. Physical hardware remains unverified.
+`media_player.play_media`에 `announce: true`와 `extra.announcement_mode: duck`을 지정하면 안내 중 음악 볼륨을 낮춥니다. 기본값은 일시정지입니다. 프록시부터 업데이트한 뒤 HA 통합을 0.17.0으로 업데이트하세요. 구형 프록시는 기존 방식으로 동작합니다.
 
-마우스·트랙볼 이동량은 기본적으로 꺼져 있습니다. hass-bluadio 0.14.0의 입력 제외 및 추가에서 이동량을 선택하면 기본 250ms(100~5000ms)마다 상대 이동량 합계를 전달합니다. 화면 좌표는 전송하지 않으며 기존 승인 목록은 유지합니다.
+Stop playback and back up service data before updating. Managed installations can revert with `~/.local/bin/bluadio rollback`. Verified with mpv and PipeWire virtual outputs. Physical speakers remain unverified.
 
-서비스 데이터를 백업하고 재생을 중지한 후 업데이트하세요. 관리형 설치는 `~/.local/bin/bluadio rollback`으로 복구할 수 있습니다. 모의 Linux 입력과 WebSocket으로 검증했으며 실기기는 미검증입니다.
+재생을 중지하고 서비스 데이터를 백업하세요. 관리형 설치는 `~/.local/bin/bluadio rollback`으로 복구할 수 있습니다. mpv와 PipeWire 가상 출력에서 검증했으며 실물 스피커는 미검증입니다.

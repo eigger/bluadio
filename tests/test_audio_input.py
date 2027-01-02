@@ -384,6 +384,27 @@ async def test_audio_input_full_lifecycle_auth_and_resource_release(tmp_path):
             ) as ev_ws:
                 await ev_ws.receive_json(timeout=2)  # snapshot
 
+                # A missing lookup cannot itself reject a delayed create.
+                assert "audio_input_cancel_missing" in st["capabilities"]
+                missing = {"request_id": str(uuid4()), "device_id": did}
+                for _ in range(2):
+                    fence = await client.post(
+                        server.make_url("/v1/audio-input/cancel-missing"),
+                        json=missing,
+                        headers=headers,
+                        ssl=pin,
+                    )
+                    assert fence.status == 200
+                    assert (await fence.json())["status"] == "cancelled"
+                delayed = await client.post(
+                    server.make_url("/v1/audio-input/sessions"),
+                    json=missing,
+                    headers=headers,
+                    ssl=pin,
+                )
+                assert delayed.status == 409
+                assert (await delayed.json())["error_code"] == "request_conflict"
+
                 # Create capture session -> 201 + Cache-Control: no-store
                 req_id = str(uuid4())
                 r_sess = await client.post(
@@ -400,6 +421,13 @@ async def test_audio_input_full_lifecycle_auth_and_resource_release(tmp_path):
                 assert r_sess.headers.get("Cache-Control") == "no-store"
                 sess = await r_sess.json()
                 sid = sess["session_id"]
+                conflict = await client.post(
+                    server.make_url("/v1/audio-input/cancel-missing"),
+                    json={"request_id": req_id, "device_id": did},
+                    headers=headers,
+                    ssl=pin,
+                )
+                assert conflict.status == 409
                 stoken = sess["stream_token"]
                 assert sess["frame_bytes"] == PCM_FRAME_BYTES
 
@@ -799,3 +827,25 @@ async def test_failed_websocket_upgrade_releases_capture(monkeypatch, failure):
     assert manager.device_status("device")["state"] == "idle"
     assert len([e for e in events if e[1] == "audio_input.stopped"]) == 1
     manager.stop()
+
+
+async def test_restart_cancels_only_unpublished_capture(tmp_path):
+    from bluadio.devices import DeviceManager
+
+    path = tmp_path / "pending.sqlite"
+    bid, did, rid, other = (str(uuid4()) for _ in range(4))
+    db = Database(path)
+    manager = DeviceManager(bid, db, _DualAdapterRadio(), lambda: 100.0)
+    with db.db:
+        manager._record_request(rid, "fp", "audio_input_session", device_id=did)
+        manager._record_request(other, "fp2", "device_config", device_id=did)
+    await manager.stop()
+    db.db.close()
+    db = Database(path)
+    manager = DeviceManager(bid, db, _DualAdapterRadio(), lambda: 101.0)
+    try:
+        assert manager.request(rid)["status"] == "cancelled"
+        assert manager.request(other)["status"] == "unknown"
+    finally:
+        await manager.stop()
+        db.db.close()
