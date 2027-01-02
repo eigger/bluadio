@@ -104,12 +104,16 @@ class FakeSendspinOutput:
         self.volume = 0.5
         self.muted = False
         self.delay_ms = 50.0
+        self.finished = False
+        self.rates: list[int] = []
         self.confirm_stop = True
 
     async def start(
         self, _adapter: str, _address: str, _fmt: dict, *, valid, on_error
     ) -> None:
         assert valid()
+        self.rates.append(_fmt["sample_rate"])
+        self.chunks.clear()
         self.started = True
         self.stopped = False
 
@@ -123,6 +127,9 @@ class FakeSendspinOutput:
     def set_mute(self, muted: bool) -> bool:
         self.muted = muted
         return self.muted
+
+    async def finish(self) -> None:
+        self.finished = True
 
     async def clear(self) -> None:
         self.chunks.clear()
@@ -334,7 +341,12 @@ async def test_default_off_and_idle_zero_leases(tmp_path):
     db.db.close()
 
 
-async def test_idle_sendspin_start_volume_echo_and_group_block(tmp_path):
+@pytest.mark.parametrize(
+    "ending", ["natural", "clock_lost", "restart", "frozen", "future"]
+)
+async def test_idle_sendspin_start_volume_echo_and_group_block(
+    tmp_path, ending, monkeypatch
+):
     ctrl, db, _radio, _audio, transport, outputs, _now = _make_control(tmp_path)
     assert ctrl.sendspin is not None and ctrl.proxy is not None
     await ctrl.proxy.refresh()
@@ -370,6 +382,12 @@ async def test_idle_sendspin_start_volume_echo_and_group_block(tmp_path):
         == "sendspin_lead_time_insufficient"
     )
 
+    fmt = {"sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    cbs["audio_chunk"](86_400_000_000, b"F" * 16, fmt)
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+    assert ctrl.sendspin.state()["speakers"][0]["failure_reason"] == "buffer_overflow"
+
     # Valid lead time produces pending_request without acquiring lease yet.
     cbs["stream_start"](
         {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
@@ -403,6 +421,13 @@ async def test_idle_sendspin_start_volume_echo_and_group_block(tmp_path):
     assert lease["source"] == "sendspin"
     await asyncio.sleep(0.05)
     assert outputs and outputs[0].is_running()
+    assert outputs[0].chunks == []
+    transport.now_val_us = 1_950_000
+    # Reaching the target at the wait limit still permits this frame.
+    with monkeypatch.context() as boundary:
+        boundary.setattr("bluadio.sendspin.MAX_CLOCK_WAIT_S", 0)
+        await asyncio.sleep(0.08)
+    assert outputs[0].chunks == [b"\x01\x00" * 16]
 
     # In-place format change during active playback does NOT trigger preemption.
     cbs["stream_start"](
@@ -448,9 +473,62 @@ async def test_idle_sendspin_start_volume_echo_and_group_block(tmp_path):
     await ctrl.sendspin.command(SID, {"command": "pause"})
     assert transport.group_commands == [(SID, "pause", {})]
 
-    # stream/end stops output and releases lease cleanly.
+    # A future tail remains scheduled after stream/end. Reject late arrivals.
+    fmt = {"sample_rate": 44100, "channels": 2, "bit_depth": 16}
+    cbs["audio_chunk"](2_500_000, b"Z" * 16, {**fmt, "sample_rate": 48000})
+    if ending == "future":
+        cbs["audio_chunk"](86_400_000_000, b"F" * 16, fmt)
+        cbs["stream_end"](["player"])
+        await asyncio.sleep(0.05)
+        assert not ctrl.proxy.book.live()
+        assert ctrl.sendspin._sessions[SID].failure_reason == "buffer_overflow"
+        await ctrl.sendspin.stop()
+        db.db.close()
+        return
+    cbs["audio_chunk"](2_500_000, b"T" * 16, fmt)
     cbs["stream_end"](["player"])
-    await asyncio.sleep(0.05)
+    cbs["audio_chunk"](2_510_000, b"X" * 16, fmt)
+    await asyncio.sleep(0.02)
+    assert ctrl.proxy.book.live() and not outputs[0].finished
+    if ending in ("clock_lost", "frozen"):
+        if ending == "frozen":
+            monkeypatch.setattr("bluadio.sendspin.MAX_CLOCK_WAIT_S", 0.04)
+        else:
+            transport.synced = False
+        await asyncio.sleep(0.1)
+        assert not ctrl.proxy.book.live()
+        assert not outputs[0].chunks and not outputs[0].finished
+        assert (
+            ctrl.sendspin._sessions[SID].failure_reason
+            == "sendspin_lead_time_insufficient"
+        )
+        await ctrl.sendspin.stop()
+        db.db.close()
+        return
+    if ending == "restart":
+        draining = asyncio.Event()
+
+        async def wait_for_exit():
+            draining.set()
+            await asyncio.Event().wait()
+
+        outputs[0].finish = wait_for_exit
+        transport.now_val_us = 2_450_000
+        await asyncio.wait_for(draining.wait(), 1)
+        cbs["stream_start"]({**fmt, "sample_rate": 48000})
+        cbs["audio_chunk"](2_500_000, b"N" * 16, {**fmt, "sample_rate": 48000})
+        await asyncio.sleep(0.05)
+        assert outputs[0].rates == [48000, 44100, 48000]
+        assert outputs[0].chunks == [b"N" * 16]
+        assert ctrl.proxy.book.live()[0]["lease_id"] == lease["lease_id"]
+        await ctrl.sendspin.stop()
+        db.db.close()
+        return
+    transport.now_val_us = 2_450_000
+    await asyncio.sleep(0.09)
+    assert outputs[0].chunks == [b"T" * 16]
+    assert outputs[0].finished
+    assert outputs[0].rates == [48000, 44100]
     assert ctrl.proxy.book.live() == []
     assert outputs[0].stopped
     # Cross-arriving chunk after draining produces zero output.
@@ -1130,6 +1208,8 @@ async def test_stream_clear_active_full_and_partial(tmp_path):
     assert pending is not None
     gate = asyncio.Event()
     cleared_calls = [0]
+    writing = asyncio.Event()
+    replacement = asyncio.Event()
 
     class GatedOutput(FakeSendspinOutput):
         async def start(
@@ -1139,6 +1219,15 @@ async def test_stream_clear_active_full_and_partial(tmp_path):
             await super().start(
                 _adapter, _address, _fmt, valid=valid, on_error=on_error
             )
+
+        async def write_pcm(self, data: bytes) -> None:
+            await super().write_pcm(data)
+            if data == b"A" * 16:
+                writing.set()
+                await asyncio.Event().wait()  # blocked drain
+            else:
+                assert self.chunks == [b"B" * 16]
+                replacement.set()
 
         async def clear(self) -> None:
             cleared_calls[0] += 1
@@ -1189,6 +1278,18 @@ async def test_stream_clear_active_full_and_partial(tmp_path):
     assert len(sess.active_buffer) == 0
     await asyncio.sleep(0.05)
     assert cleared_calls[0] > prev_clears
+    transport.now_val_us = 2_350_000
+    before = cleared_calls[0]
+    cbs["audio_chunk"](2_400_000, b"A" * 16, fmt)
+    await asyncio.wait_for(writing.wait(), 1)
+    cbs["stream_clear"](2_400_001)
+    assert sess.pending_output_clear_epoch == sess.applied_output_clear_epoch
+    cbs["stream_clear"](2_400_000)
+    cbs["audio_chunk"](2_400_000, b"B" * 16, fmt)
+    await asyncio.wait_for(replacement.wait(), 1)
+    assert cleared_calls[0] == before + 1
+    cbs["stream_clear"](2_400_000)
+    assert sess.pending_output_clear_epoch > sess.applied_output_clear_epoch
     await ctrl.sendspin.stop()
     db.db.close()
 
@@ -1814,6 +1915,22 @@ async def test_pipewire_output_clear_respawns_and_blocks_queued_write(monkeypatc
     second.returncode = -9
     second._exited.set()
     assert await out.stop() is True
+
+    await out.start(
+        "pw-a",
+        ADDRESS,
+        {"sample_rate": 44100, "channels": 2, "bit_depth": 16},
+        valid=lambda: True,
+        on_error=errors.append,
+    )
+    last = spawned[-1]
+    finished = asyncio.create_task(out.finish())
+    await asyncio.sleep(0)
+    assert last.stdin.closed and not last.killed and not finished.done()
+    last.returncode = 0
+    last._exited.set()
+    await finished
+    assert await out.stop() and not last.killed
 
 
 async def test_config_revision_persisted_and_distinguishes_url_only_updates(tmp_path):

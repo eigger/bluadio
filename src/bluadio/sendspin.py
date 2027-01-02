@@ -17,8 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -38,6 +38,9 @@ MAX_PREBUFFER_SECONDS = 5.0
 MAX_ACTIVE_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_ACTIVE_BUFFER_SECONDS = 6.0
 MAX_LATE_FRAME_MS = 50.0
+OUTPUT_TIMEOUT_S = 10.0
+CLOCK_RECHECK_S = 0.05
+MAX_CLOCK_WAIT_S = MAX_ACTIVE_BUFFER_SECONDS
 MIN_IDLE_LEAD_MS = 150.0
 MIN_PREEMPT_LEAD_MS = 600.0
 MIN_LINK_VERIFY_LEAD_MS = 50.0
@@ -139,7 +142,9 @@ class _SpeakerSession:
     active_buffer_bytes: int = 0
     active_buffer_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_buffer_closed: bool = False
-    clear_epoch: int = 0
+    ending: bool = False
+    latest_output_ts: int | None = None
+    write_timeout: asyncio.Timeout | None = None
     pending_output_clear_epoch: int = 0
     applied_output_clear_epoch: int = 0
     protocol_client_id: str | None = None
@@ -149,6 +154,31 @@ class _SpeakerSession:
     dropped_late_frames: int = 0
     reconnect_at: float = 0.0
     reconnect_backoff_s: float = RECONNECT_BASE_S
+
+    @asynccontextmanager
+    async def output_operation(self) -> AsyncIterator[None]:
+        """Bound writes and EOF waits, allowing a newer clear to interrupt either."""
+        deadline = asyncio.timeout(OUTPUT_TIMEOUT_S)
+        try:
+            async with deadline:
+                self.write_timeout = deadline
+                yield
+        except TimeoutError:
+            if (
+                not deadline.expired()
+                or self.pending_output_clear_epoch == self.applied_output_clear_epoch
+            ):
+                raise
+        finally:
+            self.write_timeout = None
+
+    def request_output_clear(self) -> None:
+        self.pending_output_clear_epoch += 1
+        self.latest_output_ts = None
+        self.active_buffer_event.set()
+        # Interrupt blocked stdin.drain without cancelling the lease writer.
+        if self.write_timeout is not None and not self.write_timeout.expired():
+            self.write_timeout.reschedule(asyncio.get_running_loop().time())
 
 
 class SendspinManager:
@@ -752,7 +782,6 @@ class SendspinManager:
         if from_timestamp_us is None:
             sess.active_buffer.clear()
             sess.active_buffer_bytes = 0
-            sess.clear_epoch += 1
         else:
             kept: deque[tuple[int, int, bytes]] = deque(
                 item
@@ -967,13 +996,13 @@ class SendspinManager:
         cfg = self._speakers_cfg.get(sid)
         if not self._enabled or not self._server or not cfg or not cfg.get("enabled"):
             return
+        sess.ending = False
         # Already playing under a Sendspin lease: in-place format change, no preemption.
         if sess.state == "playing" and sess.active_lease is not None:
-            sess.audio_format = dict(audio_format)
+            sess.audio_format = {"codec": "pcm", **audio_format}
             sess.stream_generation += 1
             self._clear_active_buffer(sess, None)
-            sess.pending_output_clear_epoch += 1
-            sess.active_buffer_event.set()
+            sess.request_output_clear()
             self._emit(
                 "sendspin.state_changed",
                 self._public_speaker_state(sid),
@@ -982,7 +1011,7 @@ class SendspinManager:
             return
         self._cancel_pending(sess)
         sess.stream_generation += 1
-        sess.audio_format = dict(audio_format)
+        sess.audio_format = {"codec": "pcm", **audio_format}
         sess.failure_reason = None
         sess.prebuffer_started_at = self._clock()
         sess.state = "awaiting_approval"
@@ -1016,9 +1045,14 @@ class SendspinManager:
                 speaker_id=sid,
             )
         self._clear_active_buffer(sess, from_timestamp_us)
-        if from_timestamp_us is None and sess.state == "playing":
-            sess.pending_output_clear_epoch += 1
-            sess.active_buffer_event.set()
+        if sess.state == "playing" and (
+            from_timestamp_us is None
+            or (
+                sess.latest_output_ts is not None
+                and sess.latest_output_ts >= from_timestamp_us
+            )
+        ):
+            sess.request_output_clear()
 
     def _on_stream_end(self, sid: str, _roles: list[str] | None) -> None:
         sess = self._session(sid)
@@ -1032,15 +1066,9 @@ class SendspinManager:
             )
             return
         if sess.active_lease is not None:
-            lease = sess.active_lease
-            proxy = self._proxy_provider()
-            if proxy is not None:
-                proxy.release(lease)
-            self._emit(
-                "sendspin.stream_ended",
-                {"speaker_id": sid, "stream_generation": sess.stream_generation},
-                speaker_id=sid,
-            )
+            if sess.state == "playing" and not sess.ending:
+                sess.ending = True
+                sess.active_buffer_event.set()
         else:
             sess.state = "idle"
             sess.metadata = None
@@ -1052,13 +1080,25 @@ class SendspinManager:
         # Drop cross-arriving chunks while draining/yielding to mpv.
         if sess.state == "draining" or sess.draining_until_end:
             return
-        if not payload:
+        if sess.audio_format and any(
+            audio_format.get(key, default) != sess.audio_format.get(key, default)
+            for key, default in (
+                ("codec", "pcm"),
+                ("sample_rate", 48000),
+                ("channels", 2),
+                ("bit_depth", 16),
+            )
+        ):
             return
+        if sess.ending or not payload:
+            return
+        lead = self._remaining_lead_ms(sess, server_timestamp_us)
+        too_early = lead is not None and lead > MAX_ACTIVE_BUFFER_SECONDS * 1000
         # Active Sendspin playback: bound by bytes & duration and reject stale frames.
         if sess.state == "playing" and sess.active_lease is not None:
             if sess.active_buffer_closed:
                 return
-            if self._is_stale_frame(sess, server_timestamp_us):
+            if lead is not None and lead < -MAX_LATE_FRAME_MS:
                 sess.dropped_late_frames += 1
                 return
             next_bytes = sess.active_buffer_bytes + len(payload)
@@ -1070,7 +1110,8 @@ class SendspinManager:
                 else 0.0
             )
             if (
-                next_bytes > MAX_ACTIVE_BUFFER_BYTES
+                too_early
+                or next_bytes > MAX_ACTIVE_BUFFER_BYTES
                 or est_s > MAX_ACTIVE_BUFFER_SECONDS
                 or span_s > MAX_ACTIVE_BUFFER_SECONDS
             ):
@@ -1086,9 +1127,13 @@ class SendspinManager:
             return
         now = self._clock()
         if (
-            sess.prebuffer_started_at is not None
-            and now - sess.prebuffer_started_at > MAX_PREBUFFER_SECONDS
-        ) or (sess.prebuffer_bytes + len(payload) > MAX_PREBUFFER_BYTES):
+            (
+                sess.prebuffer_started_at is not None
+                and now - sess.prebuffer_started_at > MAX_PREBUFFER_SECONDS
+            )
+            or too_early
+            or (sess.prebuffer_bytes + len(payload) > MAX_PREBUFFER_BYTES)
+        ):
             self._cancel_pending(sess, reason="buffer_overflow")
             self._emit(
                 "sendspin.error",
@@ -1304,7 +1349,12 @@ class SendspinManager:
             self._cancel_pending(sess, reason="sendspin_request_expired")
             raise Fault("sendspin_request_expired", 409)
         remaining_ms = self._remaining_lead_ms(sess, first_ts)
-        if remaining_ms is None or remaining_ms < MIN_LINK_VERIFY_LEAD_MS:
+        if (
+            remaining_ms is None
+            or not MIN_LINK_VERIFY_LEAD_MS
+            <= remaining_ms
+            <= MAX_ACTIVE_BUFFER_SECONDS * 1000
+        ):
             self._cancel_pending(sess, reason="sendspin_lead_time_insufficient")
             self._emit(
                 "sendspin.error",
@@ -1392,7 +1442,7 @@ class SendspinManager:
         sess.active_buffer.clear()
         sess.active_buffer_bytes = 0
         sess.active_buffer_closed = False
-        sess.clear_epoch += 1
+        sess.latest_output_ts = None
         sess.pending_output_clear_epoch = 0
         sess.applied_output_clear_epoch = 0
         sess.active_buffer_event = asyncio.Event()
@@ -1438,6 +1488,11 @@ class SendspinManager:
 
         output = self._output_factory() if self._output_factory else None
         sess.output = output
+        active_format = sess.audio_format or {
+            "sample_rate": 48000,
+            "channels": 2,
+            "bit_depth": 16,
+        }
         try:
             if output is not None:
                 output.set_volume(sess.volume)
@@ -1445,8 +1500,7 @@ class SendspinManager:
                 await output.start(
                     adapter,
                     address,
-                    sess.audio_format
-                    or {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+                    active_format,
                     valid=valid,
                     on_error=on_error,
                 )
@@ -1466,13 +1520,49 @@ class SendspinManager:
                 if self._is_stale_frame(sess, first_ts):
                     on_error("sendspin_lead_time_insufficient")
                     return
+            waiting_head = None
+            wait_started = 0.0
+            loop = asyncio.get_running_loop()
             while valid() and not sess.active_buffer_closed:
                 if sess.applied_output_clear_epoch < sess.pending_output_clear_epoch:
                     target_clear = sess.pending_output_clear_epoch
                     if output is not None and valid():
-                        await output.clear()
+                        next_format = sess.audio_format or active_format
+                        if next_format != active_format:
+                            await output.start(
+                                adapter,
+                                address,
+                                next_format,
+                                valid=valid,
+                                on_error=on_error,
+                            )
+                            active_format = next_format
+                        else:
+                            await output.clear()
                     sess.applied_output_clear_epoch = target_clear
                     continue
+                if not sess.active_buffer and sess.ending:
+                    if output is not None and sess.latest_output_ts is not None:
+                        async with sess.output_operation():
+                            await output.finish()
+                    if (
+                        not valid()
+                        or not sess.ending
+                        or sess.pending_output_clear_epoch
+                        != sess.applied_output_clear_epoch
+                    ):
+                        continue
+                    if proxy is not None:
+                        proxy.release(lease)
+                    self._emit(
+                        "sendspin.stream_ended",
+                        {
+                            "speaker_id": sid,
+                            "stream_generation": sess.stream_generation,
+                        },
+                        speaker_id=sid,
+                    )
+                    return
                 if not sess.active_buffer:
                     sess.active_buffer_event.clear()
                     if (
@@ -1483,16 +1573,46 @@ class SendspinManager:
                     ):
                         await sess.active_buffer_event.wait()
                     continue
+                # Leave the head cancellable until the local playout deadline.
+                # Recompute frequently because the server clock estimate can move.
+                head = sess.active_buffer[0]
+                if head is not waiting_head:
+                    waiting_head = head
+                    wait_started = loop.time()
+                _, frame_ts, _ = head
+                lead = self._remaining_lead_ms(sess, frame_ts)
+                if (
+                    lead is None
+                    or lead > MAX_ACTIVE_BUFFER_SECONDS * 1000
+                    or (lead > 0 and loop.time() - wait_started >= MAX_CLOCK_WAIT_S)
+                ):
+                    on_error("sendspin_lead_time_insufficient")
+                    return
+                if lead > 0:
+                    sess.active_buffer_event.clear()
+                    try:
+                        async with asyncio.timeout(min(lead / 1000, CLOCK_RECHECK_S)):
+                            await sess.active_buffer_event.wait()
+                    except TimeoutError:
+                        pass
+                    continue
+                waiting_head = None
                 frame_gen, frame_ts, chunk = sess.active_buffer.popleft()
                 sess.active_buffer_bytes = max(0, sess.active_buffer_bytes - len(chunk))
                 if frame_gen != sess.stream_generation:
                     continue
-                if self._is_stale_frame(sess, frame_ts):
+                if lead < -MAX_LATE_FRAME_MS:
                     sess.dropped_late_frames += 1
                     continue
-                epoch = sess.clear_epoch
-                if output is not None and valid() and epoch == sess.clear_epoch:
-                    await output.write_pcm(chunk)
+                if output is not None and valid():
+                    # Include writes already submitted but still waiting for drain.
+                    if (
+                        sess.latest_output_ts is None
+                        or frame_ts > sess.latest_output_ts
+                    ):
+                        sess.latest_output_ts = frame_ts
+                    async with sess.output_operation():
+                        await output.write_pcm(chunk)
         except asyncio.CancelledError:
             raise
         except Fault as exc:
