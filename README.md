@@ -9,9 +9,11 @@ Play Home Assistant media on Bluetooth speakers or wired outputs through a Linux
 
 **English** · [한국어](README.ko.md)
 
+During development, update the Bluadio service first, then the Home Assistant integration. This guide covers current features. Version-specific compatibility and migration guidance will start with the first stable release.
+
 ## Requirements
 
-- A 64-bit ARM (arm64) or Intel/AMD (amd64) host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. amd64 needs Bluadio 0.10.0 or newer and has not been tested with physical speakers yet. On Debian 12 (bookworm) the installer stops without changes.
+- A 64-bit ARM (arm64) or Intel/AMD (amd64) host with Debian 13, Raspberry Pi OS 13 (trixie) or Ubuntu 24.04, or newer. Physical speakers have not yet been tested on amd64. On Debian 12 (bookworm) the installer stops without changes.
 - A wired output or a Classic Bluetooth adapter with an A2DP speaker.
 - Ethernet is recommended. Boards such as the Raspberry Pi use one chip for Wi-Fi and Bluetooth, so playback over Wi-Fi can stall or stop. If you must use Wi-Fi, prefer 5 GHz.
 - Home Assistant 2026.8.0 or newer with the [Bluadio integration](https://github.com/eigger/hass-bluadio).
@@ -81,8 +83,8 @@ curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 
 If the connection drops during microphone setup, reconnect the original proxy and let the integration check the request. Services advertising `audio_input_cancel_missing` allow the integration to block a delayed request that never arrived. This does not cancel a request already in progress. If recovery stalls, check both versions and the original device’s output state.
 
-Use hass-bluadio 0.12.0 with Bluadio 0.14.1 for same-headset Assist during playback. Allow microphone capture and profile switching only on an approved headset. The controller can suspend a fully received, seekable track up to 8 MiB when the service reports `finite_headset_resume` and the track is ready. Only a previously playing track can resume after confirmed output recovery and a successful response. Pause, stop or a changed connection cancels automatic resumption. For other sources, stop playback first. On failure check `bluadio doctor`, reconnect the original headset and check its state before requesting recovery. Never repeat an unconfirmed command.
+For Assist during playback on the same headset, allow microphone capture and profile switching separately on that headset. The controller can suspend a fully received, seekable track up to 8 MiB when the service reports `finite_headset_resume` and the track is ready. Only a previously playing track can resume after confirmed output recovery and a successful response. Pause, stop or a changed connection cancels automatic resumption. For other sources, stop playback first. On failure check `bluadio doctor`, reconnect the original headset and check its state before requesting recovery. Never repeat an unconfirmed command.
 
 ### Bluetooth HID
 
-Saving a new input device enables standard keys, buttons, the D-pad and wheel. Mouse and trackball movement and analog gamepad axes start off. Use **Input devices → Configure → device → Input exclusions and additions** to enable movement or individual axes, or exclude keys. Existing approvals and disabled states are preserved. Update both components for full key support. Older proxies use the original profiles and 64-control limit.
+Saving a new input device enables standard keys, buttons, the D-pad and wheel. Mouse and trackball movement and analog gamepad axes start off. Use **Input devices → Configure → device → Keys and buttons** to enable movement or individual axes, or exclude keys. Existing approvals and disabled states are preserved.
