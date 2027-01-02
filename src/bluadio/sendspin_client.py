@@ -13,6 +13,8 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
 from ipaddress import AddressValueError, IPv4Address
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from yarl import URL
 from zeroconf import IPVersion, ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
+from .device_info import clean_text, trim_utf8
 from .runtime import Database
 
 try:
@@ -345,6 +348,8 @@ class AioSendspinTransport:
         server_url: str,
         server_id: str,
         callbacks: dict[str, Callable],
+        *,
+        device_info: dict[str, str] | None = None,
     ) -> None:
         if not HAS_AIOSENDSPIN:
             raise RuntimeError("aiosendspin is not installed")
@@ -386,6 +391,25 @@ class AioSendspinTransport:
                     )
                 ]
             )
+            raw_info = device_info if isinstance(device_info, dict) else {}
+            manufacturer = (
+                trim_utf8(clean_text(raw_info.get("manufacturer")), 64) or "Bluadio"
+            )
+            product_name = (
+                trim_utf8(clean_text(raw_info.get("product_name")), 64) or "Bluadio"
+            )
+            sw_ver = trim_utf8(clean_text(raw_info.get("software_version")), 64)
+            if not sw_ver:
+                try:
+                    sw_ver = trim_utf8(clean_text(pkg_version("bluadio")), 64)
+                except PackageNotFoundError:
+                    sw_ver = ""
+            # Omit mac_address so multi-speaker proxies never collide or leak MACs.
+            sendspin_device_info = DeviceInfo(
+                product_name=product_name,
+                manufacturer=manufacturer,
+                software_version=sw_ver or None,
+            )
             # Omit pairing_support so only PairMethod.PAIRING_PSK is advertised.
             # Music Assistant hides token entry if a PIN method is also advertised.
             client = SendspinClient(
@@ -393,7 +417,7 @@ class AioSendspinTransport:
                 client_name,
                 [Roles.PLAYER, Roles.METADATA, Roles.CONTROLLER, Roles.ARTWORK],
                 pairing_store=pairing_store,
-                device_info=DeviceInfo(product_name="Bluadio"),
+                device_info=sendspin_device_info,
                 player_support=player_support,
                 artwork_state=artwork_state,
                 initial_volume=50,

@@ -22,6 +22,7 @@ from .audio_input import AudioInputManager
 from .avrcp import MEDIA_INPUT_SOURCES, AvrcpManager, quantize_volume
 from .battery import BatteryMonitor
 from .bluez import AUDIO_INPUT_UUIDS, AVRCP_UUIDS, BATTERY_SERVICE, HID_UUIDS, SINK
+from .device_info import sanitize_device_info
 from .hid import (
     DEFAULT_LEARN_TIMEOUT_S,
     MAX_LEARN_TIMEOUT_S,
@@ -173,6 +174,7 @@ class _DeviceRecord:
     connection_epoch: str | None = None
     capabilities: list[str] = field(default_factory=list)
     uuids: list[str] = field(default_factory=list)
+    device_info: dict[str, str] = field(default_factory=dict)
     explicit_hold: bool = False
     uncertain_disconnect: bool = False
     user_disconnected: bool = False
@@ -325,6 +327,7 @@ class DeviceManager:
                 same_headset_switching=bool(body.get("same_headset_switching", False)),
                 capabilities=list(body.get("capabilities", [])),
                 uuids=list(body.get("uuids", [])),
+                device_info=sanitize_device_info(body.get("device_info")),
                 paired=body.get("paired", True),
             )
             self.profiles.load(did, body)
@@ -344,6 +347,7 @@ class DeviceManager:
             "same_headset_switching": rec.same_headset_switching,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
+            "device_info": rec.device_info,
             "paired": rec.paired,
             **self.profiles.serialize(rec.device_id),
         }
@@ -607,7 +611,7 @@ class DeviceManager:
                 else "unsupported"
             ),
         }
-        return {
+        result = {
             "device_id": rec.device_id,
             "device_key": rec.device_key,
             "adapter_id": rec.adapter_id,
@@ -641,6 +645,9 @@ class DeviceManager:
             "output_ready": ts.output_ready,
             "same_headset_switching": rec.same_headset_switching,
         }
+        if rec.device_info:
+            result["device_info"] = dict(rec.device_info)
+        return result
 
     def list_devices(self) -> dict:
         return {"devices": [self._public(rec) for rec in self._records.values()]}
@@ -876,6 +883,7 @@ class DeviceManager:
                     connection_epoch=conn_epoch,
                     capabilities=caps,
                     uuids=uuids,
+                    device_info=sanitize_device_info((info or {}).get("device_info")),
                 )
                 with self.db:
                     self._save_record(rec)
@@ -1583,6 +1591,7 @@ class DeviceManager:
             "same_headset_switching": same_headset_switching,
             "capabilities": rec.capabilities,
             "uuids": rec.uuids,
+            "device_info": rec.device_info,
             "paired": rec.paired,
             **self.profiles.serialize(rec.device_id),
         }
@@ -3058,10 +3067,35 @@ class DeviceManager:
                 # Discard snapshots overtaken by newer live state signals.
                 continue
             old_caps = list(rec.capabilities)
-            rec.paired = bool(info.get("paired"))
-            rec.uuids = list(info.get("uuids", []))
-            if info.get("name"):
-                rec.device_name = str(info["name"])
+            old_info = dict(rec.device_info)
+            new_paired = bool(info.get("paired"))
+            new_uuids = list(info.get("uuids", []))
+            new_name = str(info["name"]) if info.get("name") else rec.device_name
+            merged_info = dict(rec.device_info)
+            if raw_info := sanitize_device_info(info.get("device_info")):
+                merged_info.update(raw_info)
+            if merged_info != old_info:
+                prev_info = rec.device_info
+                prev_paired = rec.paired
+                prev_uuids = rec.uuids
+                prev_name = rec.device_name
+                rec.device_info = merged_info
+                rec.paired = new_paired
+                rec.uuids = new_uuids
+                rec.device_name = new_name
+                try:
+                    with self.db:
+                        self._save_record(rec)
+                except (sqlite3.Error, OSError):
+                    rec.device_info = prev_info
+                    rec.paired = prev_paired
+                    rec.uuids = prev_uuids
+                    rec.device_name = prev_name
+                    continue
+            else:
+                rec.paired = new_paired
+                rec.uuids = new_uuids
+                rec.device_name = new_name
             new_connected = bool(info.get("connected"))
             if new_connected and not rec.connected:
                 self._cancel_reconnect(rec)
@@ -3136,7 +3170,9 @@ class DeviceManager:
                 self._emit(rec.device_id, "battery.changed", bat_update)
             if vol_ev is not None and "avrcp" in rec.enabled_features:
                 self._emit(rec.device_id, "avrcp.volume_changed", vol_ev)
-            if rec.capabilities != old_caps:
+            if rec.capabilities != old_caps or (
+                rec.device_info != old_info and rec.connected
+            ):
                 self._emit(
                     rec.device_id, "device.capabilities_changed", self._public(rec)
                 )

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import math
 import time
@@ -22,12 +23,16 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
+from typing import Any, cast
 from uuid import uuid4
 
 from aiohttp import web
 from yarl import URL
 
+from .device_info import clean_text, trim_utf8
 from .ledger import Fault, require, uuid
 from .runtime import (
     Database,
@@ -240,6 +245,14 @@ class _SpeakerSession:
         # Interrupt blocked stdin.drain without cancelling the lease writer.
         if self.write_timeout is not None and not self.write_timeout.expired():
             self.write_timeout.reschedule(asyncio.get_running_loop().time())
+
+
+@lru_cache(maxsize=1)
+def _bluadio_sw_version() -> str:
+    try:
+        return trim_utf8(clean_text(pkg_version("bluadio")), 64)
+    except PackageNotFoundError:
+        return ""
 
 
 class SendspinManager:
@@ -1017,6 +1030,44 @@ class SendspinManager:
         if proxy is not None and sess.active_lease is not None:
             proxy.release(sess.active_lease)
 
+    def _speaker_device_info(self, sid: str, route: dict) -> dict[str, str]:
+        speaker: dict[str, Any] = {}
+        proxy = self._proxy_provider()
+        if proxy is not None:
+            getter = getattr(proxy, "speaker", None)
+            if callable(getter):
+                with suppress(Exception):
+                    value = getter(sid)
+                    if isinstance(value, dict):
+                        speaker = value
+        speaker_info = speaker.get("device_info")
+        route_info = route.get("device_info")
+        raw_info: dict[str, Any] = {
+            **(route_info if isinstance(route_info, dict) else {}),
+            **(speaker_info if isinstance(speaker_info, dict) else {}),
+        }
+        manufacturer = (
+            trim_utf8(clean_text(raw_info.get("manufacturer")), 64) or "Bluadio"
+        )
+        fallback_product = (
+            f"Bluadio {route['output_type']}"
+            if route.get("output_type")
+            else "Bluadio Speaker"
+        )
+        product_name = (
+            trim_utf8(clean_text(raw_info.get("model")), 64)
+            or trim_utf8(clean_text(route.get("device_name")), 64)
+            or trim_utf8(clean_text(fallback_product), 64)
+            or "Bluadio"
+        )
+        info: dict[str, str] = {
+            "manufacturer": manufacturer,
+            "product_name": product_name,
+        }
+        if sw_ver := _bluadio_sw_version():
+            info["software_version"] = sw_ver
+        return info
+
     async def _connect_speaker(self, sid: str) -> None:
         if not self._can_connect_speaker(sid):
             return
@@ -1034,8 +1085,21 @@ class SendspinManager:
         route = found[0]
         client_name = str(route.get("name") or "Bluadio Speaker")[:64]
         callbacks = self._build_callbacks(sid)
-        task = asyncio.create_task(
-            self._transport.connect(
+        accepts_info = (
+            "device_info" in inspect.signature(self._transport.connect).parameters
+        )
+        connect_coro = (
+            cast(Any, self._transport).connect(
+                sid,
+                sess.client_id,
+                client_name,
+                target_url,
+                target_server_id,
+                callbacks,
+                device_info=self._speaker_device_info(sid, route),
+            )
+            if accepts_info
+            else self._transport.connect(
                 sid,
                 sess.client_id,
                 client_name,
@@ -1044,6 +1108,7 @@ class SendspinManager:
                 callbacks,
             )
         )
+        task = asyncio.create_task(connect_coro)
         self._inflight_connects[sid] = task
         try:
             await task

@@ -9,6 +9,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
+from .device_info import sanitize_device_info
 from .ledger import Fault, Ledger, integer, lookup, require, signature, uuid
 from .media import allowed
 from .player import FILTERS
@@ -535,7 +536,22 @@ class Proxy:
             metrics = getattr(self.sendspin, "playback_metrics", None)
             if metrics:
                 state["playback_metrics"] = metrics(active_lease)
+        merged_info = sanitize_device_info(route.get("device_info"))
+        if live_info := self._live_device_info(route["adapter_id"], address):
+            merged_info.update(live_info)
+        if merged_info:
+            state["device_info"] = merged_info
         return state
+
+    def _live_device_info(self, adapter_id: str, address: str) -> dict[str, str]:
+        if adapter_id.startswith("pw-"):
+            return sanitize_device_info(
+                self.scans.adapters.get(adapter_id, {}).get("device_info")
+            )
+        getter = getattr(self.radio, "device_metadata", None)
+        if callable(getter):
+            return sanitize_device_info(getter(adapter_id, address))
+        return {}
 
     def acquire(self, b: dict, controller: str) -> dict:
         # A repeated request still gets its recorded result from the ledger.
@@ -1001,6 +1017,8 @@ class Proxy:
                         output_type=self.scans.adapters[a]["output_type"],
                         connection="connected",
                     )
+                if info := self._live_device_info(a, address):
+                    data["device_info"] = info
                 with self.db:
                     old = self.db.execute(
                         "SELECT body,owned FROM routes WHERE sid=?", (sid,)
