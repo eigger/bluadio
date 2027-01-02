@@ -855,3 +855,11 @@ M1–M5 검증 기록
 
 - [x] 코드 표시 120초가 지나면 진행 중인 페어링 취소를 요청하고 취소가 끝날 때까지 새 창을 차단한다. 실제 aiosendspin 루프백 서버에서 코드 입력 대기 중 만료 시 서버가 중단을 확인했다. WSL 전체 630건과 Ruff·mypy 통과.
 - [ ] 실제 Music Assistant와 HA 화면에서의 최초 페어링, Bluetooth 출력은 미검증이다.
+
+### Sendspin 로컬 안내와 출력 관리
+
+- [x] 임대·스트림·안내 세대를 검증하고 음소거와 초기화 시 진행 중인 안내와 지연 요청을 취소한다. 일반 재생과 Sendspin의 안내를 분리하고 종료 실패 시 재정리를 위해 항목을 보존한다. 독립 재검토에서 확인한 시간 초과 응답을 504로 처리하고 HA 교차 시험을 추가했다.
+- [x] Linux ARM64 Python 3.14 컨테이너의 일반 사용자 환경에서 `python -m pytest -q` 636건 통과. 최초 환경의 D-Bus 미설치와 root 실행 문제를 해결한 뒤 재검증했다. Ruff 검사·포맷, mypy src, ShellCheck 통과.
+- [x] `tools/audio_smoke.py`의 실제 mpv·PipeWire 가상 출력에서 단일 출력 혼합과 프로세스 종료 확인. 최초 컨테이너의 종료 프로세스 회수 시간 초과는 tini 하위에서 재시험해 통과했다. Linux ARM64 빌드와 `tools/package_smoke.py` 통과.
+- [x] HA 변경과 함께 2026.8.0 및 2026.10.4에서 각각 전체 636건 통과. 양쪽 v1 예제 일치 확인.
+- [ ] 실제 Music Assistant와 Bluetooth 스피커에서 음소거·재연결·지연을 검증한다.

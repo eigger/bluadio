@@ -74,8 +74,30 @@ def smoke(folder):
     with tarfile.open(archive) as tar:
         assert tar.getnames() == ["bluadio", "LICENSE", "THIRD_PARTY_LICENSES.txt"]
         text = tar.extractfile("THIRD_PARTY_LICENSES.txt").read().decode()
-    for name in ("zeroconf", "aiohttp", "CPython", "openssl-3", "libstdc++6"):
-        assert name in text
+    for name in (
+        "zeroconf",
+        "aiohttp",
+        "aiosendspin",
+        "cryptography",
+        "CPython",
+        "openssl-3",
+        "libstdc++6",
+    ):
+        assert name in text, f"Missing license notice for {name}"
+    from PyInstaller.archive.readers import CArchiveReader
+
+    carchive = CArchiveReader(str(binary))
+    pyz_entries = set()
+    for name in carchive.toc:
+        if name.endswith(".pyz"):
+            pyz = carchive.open_embedded_archive(name)
+            pyz_entries.update(pyz.toc.keys())
+    all_entries = set(carchive.toc.keys()) | pyz_entries
+    for forbidden in ("av", "numpy"):
+        assert not any(
+            entry == forbidden or entry.startswith((forbidden + ".", forbidden + "/"))
+            for entry in all_entries
+        ), f"Dev dependency {forbidden} leaked into bundle"
     asset = describe(archive, binary.stat().st_size, version, arch)["asset"]
     assert asset["name"] == f"bluadio-{version}-linux-{arch}.tar.gz"
     (folder / "SHA256SUMS").write_text(f"{asset['sha256']}  {archive.name}\n")

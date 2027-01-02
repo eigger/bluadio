@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import shutil
 import socket
 import sys
 from collections.abc import Callable
@@ -671,6 +672,7 @@ class Player:
         self.active: dict[str, Playback] = {}
         self.interrupted: set[str] = set()
         self.overlays: dict[str, Playback] = {}
+        self.sendspin_overlays: dict[str, Playback] = {}
         self.suspended_finite: dict[str, tuple[bytes, dict, float]] = {}
 
     async def suspend_finite(self, sid: str, valid: Callable[[], bool]) -> float:
@@ -842,6 +844,65 @@ class Player:
         if result.get("error_code"):
             raise Fault(result["error_code"])
         return original.snapshot() if not original.ended else {}
+
+    async def play_overlay(
+        self,
+        sid: str,
+        adapter: str,
+        address: str,
+        args: dict,
+        valid: Callable[[], bool],
+    ) -> dict:
+        """Play a one-shot announcement onto the exact same verified output sink."""
+        require(
+            sid not in self.overlays and sid not in self.sendspin_overlays, "busy", 409
+        )
+        path = adapter if adapter.startswith("pw-") else self.locate(adapter)
+        if not path:
+            raise Fault("adapter_unavailable", 409)
+        require(valid(), "lease_expired")
+        result: dict = {}
+        overlay = self.sendspin_overlays[sid] = Playback(
+            path,
+            address,
+            {
+                "url": args["url"],
+                "volume": args["volume"],
+                "muted": args["muted"],
+            },
+            self.origins,
+            valid,
+            result.update,
+        )
+        try:
+            async with asyncio.timeout(120):
+                await overlay.ready
+                await asyncio.shield(overlay.task)
+        finally:
+            await overlay.close()
+            if self.sendspin_overlays.get(sid) is overlay:
+                self.sendspin_overlays.pop(sid, None)
+        require(valid(), "lease_expired")
+        if result.get("error_code"):
+            raise Fault(result["error_code"])
+        return result
+
+    @property
+    def can_overlay(self) -> bool:
+        return shutil.which("mpv") is not None
+
+    async def stop_overlay(self, sid: str) -> bool:
+        overlay = self.sendspin_overlays.get(sid)
+        if overlay is None:
+            return True
+        try:
+            await overlay.close()
+        except TimeoutError:
+            return False
+        done = overlay.process is None or overlay.process.returncode is not None
+        if done and self.sendspin_overlays.get(sid) is overlay:
+            self.sendspin_overlays.pop(sid, None)
+        return done
 
     async def command(
         self,
