@@ -72,6 +72,7 @@ class AioSendspinTransport:
         self._db = db
         self._state_dir = state_dir
         self._clients: dict[str, Any] = {}
+        self._protocol_ids: dict[str, str] = {}
         self._connect_locks: dict[str, asyncio.Lock] = {}
 
     def _pairing_path(self, client_id: str) -> Path | None:
@@ -301,6 +302,7 @@ class AioSendspinTransport:
 
             await client.connect(server_url, expected_server_id=server_id)
             self._clients[speaker_id] = client
+            self._protocol_ids[speaker_id] = str(identity.peer_id)
 
     async def send_player_state(
         self,
@@ -357,6 +359,23 @@ class AioSendspinTransport:
         client = self._clients.get(speaker_id)
         return bool(client is not None and client.connected)
 
+    def protocol_client_id(self, speaker_id: str) -> str | None:
+        cached = self._protocol_ids.get(speaker_id)
+        if cached:
+            return cached
+        if not HAS_AIOSENDSPIN:
+            return None
+        raw = self._db.sendspin_pairing(speaker_id)
+        seed_hex = raw.get("identity_seed")
+        if isinstance(seed_hex, str) and len(seed_hex) == 64:
+            with contextlib.suppress(ValueError):
+                peer_id = str(
+                    Identity.from_private_bytes(bytes.fromhex(seed_hex)).peer_id
+                )
+                self._protocol_ids[speaker_id] = peer_id
+                return peer_id
+        return None
+
     async def _disconnect_unlocked(self, speaker_id: str) -> None:
         client = self._clients.pop(speaker_id, None)
         if client is not None:
@@ -370,6 +389,7 @@ class AioSendspinTransport:
 
     async def remove_client(self, speaker_id: str, client_id: str) -> None:
         await self.disconnect(speaker_id)
+        self._protocol_ids.pop(speaker_id, None)
         pairing_path = self._pairing_path(client_id)
         if pairing_path is not None:
             with contextlib.suppress(OSError):

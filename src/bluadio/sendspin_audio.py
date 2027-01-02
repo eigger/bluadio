@@ -112,6 +112,10 @@ class PipeWireSendspinOutput:
         self._bit_depth = 16
         self._delay_ms = 50.0
         self._clear_epoch = 0
+        self._io_lock = asyncio.Lock()
+        self._adapter_id = ""
+        self._address = ""
+        self._audio_format: dict = {}
 
     def _on_graph_change(self) -> None:
         if self._closed or self._graph is None or self._sink is None:
@@ -152,41 +156,12 @@ class PipeWireSendspinOutput:
             if not self._closed:
                 self._fail("sink_missing")
 
-    async def start(
-        self,
-        adapter_id: str,
-        address: str,
-        audio_format: dict,
-        *,
-        valid: Callable[[], bool],
-        on_error: Callable[[str], None],
+    async def _spawn_and_verify(
+        self, sink: Sink, rate: int, channels: int, pw_format: str
     ) -> None:
-        await self.stop()
-        if not valid():
-            raise Fault("disconnected", 409)
-        rate = int(audio_format.get("sample_rate", 48000))
-        channels = int(audio_format.get("channels", 2))
-        bit_depth = int(audio_format.get("bit_depth", 16))
-        pw_format = _PW_FORMATS.get(bit_depth)
-        if pw_format is None or rate not in (44100, 48000) or channels not in (1, 2):
-            raise Fault("unsupported_media", 422)
-        root = (
-            adapter_id
-            if adapter_id.startswith("pw-")
-            else self._adapter_path(adapter_id)
-        )
-        if not root:
-            raise Fault("adapter_unavailable", 409)
-        graph = await snapshot()
-        sink = graph.sink(root, address)
-        if sink is None:
-            raise Fault("sink_missing", 409)
         self._token = str(uuid4())
         self._graph = Graph()
         self._sink = sink
-        self._valid = valid
-        self._on_error = on_error
-        self._bit_depth = bit_depth
         self._error = None
         self._closed = False
         self._verified = asyncio.Event()
@@ -223,66 +198,22 @@ class PipeWireSendspinOutput:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
             if not done or (exit_task in done and not self._verified.is_set()):
-                await self.stop()
+                await self._stop_process()
                 raise Fault("sink_missing", 409)
             if self._error is not None:
                 code = self._error
-                await self.stop()
+                await self._stop_process()
                 raise Fault(code, 409)
         finally:
             for task in (ver_task, exit_task):
                 if not task.done():
                     task.cancel()
 
-    async def write_pcm(self, data: bytes) -> None:
-        if (
-            self._closed
-            or self._error is not None
-            or self._process is None
-            or self._process.stdin is None
-            or not self._verified.is_set()
-        ):
-            return
-        if not self._valid():
-            self._fail("disconnected")
-            return
-        epoch = self._clear_epoch
-        scaled = scale_pcm(data, self._bit_depth, self._volume, self._muted)
-        if (
-            self._clear_epoch != epoch
-            or self._closed
-            or self._error is not None
-            or self._process is None
-            or self._process.stdin is None
-        ):
-            return
-        try:
-            self._process.stdin.write(scaled)
-            await self._process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError):
-            self._fail("sink_missing")
-
-    def set_volume(self, volume: float) -> float:
-        self._volume = max(0.0, min(1.0, float(volume)))
-        return self._volume
-
-    def set_mute(self, muted: bool) -> bool:
-        self._muted = bool(muted)
-        return self._muted
-
-    async def clear(self) -> None:
-        # Advance the clear epoch so any in-flight write_pcm skips stale PCM.
-        self._clear_epoch += 1
-        return None
-
-    async def stop(self) -> bool:
+    async def _stop_process(self) -> bool:
         proc = self._process
         if proc is None:
-            self._closed = True
             self._graph = None
-            self._sink = None
             return True
-        self._closed = True
         self._verified.set()
         monitor = self._monitor_task
         self._monitor_task = None
@@ -304,8 +235,130 @@ class PipeWireSendspinOutput:
             return False
         self._process = None
         self._graph = None
-        self._sink = None
         return True
+
+    async def start(
+        self,
+        adapter_id: str,
+        address: str,
+        audio_format: dict,
+        *,
+        valid: Callable[[], bool],
+        on_error: Callable[[str], None],
+    ) -> None:
+        async with self._io_lock:
+            self._closed = True
+            if not await self._stop_process():
+                raise Fault("sink_missing", 409)
+            self._sink = None
+            if not valid():
+                raise Fault("disconnected", 409)
+            rate = int(audio_format.get("sample_rate", 48000))
+            channels = int(audio_format.get("channels", 2))
+            bit_depth = int(audio_format.get("bit_depth", 16))
+            pw_format = _PW_FORMATS.get(bit_depth)
+            if (
+                pw_format is None
+                or rate not in (44100, 48000)
+                or channels not in (1, 2)
+            ):
+                raise Fault("unsupported_media", 422)
+            root = (
+                adapter_id
+                if adapter_id.startswith("pw-")
+                else self._adapter_path(adapter_id)
+            )
+            if not root:
+                raise Fault("adapter_unavailable", 409)
+            graph = await snapshot()
+            sink = graph.sink(root, address)
+            if sink is None:
+                raise Fault("sink_missing", 409)
+            self._valid = valid
+            self._on_error = on_error
+            self._bit_depth = bit_depth
+            self._adapter_id = adapter_id
+            self._address = address
+            self._audio_format = dict(audio_format)
+            await self._spawn_and_verify(sink, rate, channels, pw_format)
+
+    async def write_pcm(self, data: bytes) -> None:
+        epoch = self._clear_epoch
+        async with self._io_lock:
+            if (
+                self._clear_epoch != epoch
+                or self._closed
+                or self._error is not None
+                or self._process is None
+                or self._process.stdin is None
+                or not self._verified.is_set()
+            ):
+                return
+            if not self._valid():
+                self._fail("disconnected")
+                return
+            scaled = scale_pcm(data, self._bit_depth, self._volume, self._muted)
+            if (
+                self._clear_epoch != epoch
+                or self._closed
+                or self._error is not None
+                or self._process is None
+                or self._process.stdin is None
+            ):
+                return
+            try:
+                self._process.stdin.write(scaled)
+                await self._process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                self._fail("sink_missing")
+
+    def set_volume(self, volume: float) -> float:
+        self._volume = max(0.0, min(1.0, float(volume)))
+        return self._volume
+
+    def set_mute(self, muted: bool) -> bool:
+        self._muted = bool(muted)
+        return self._muted
+
+    async def clear(self) -> None:
+        # Advance the clear epoch before locking so any queued write_pcm aborts.
+        self._clear_epoch += 1
+        async with self._io_lock:
+            if (
+                self._closed
+                or self._error is not None
+                or self._process is None
+                or self._sink is None
+            ):
+                return
+            if not self._valid():
+                self._fail("disconnected")
+                return
+            sink = self._sink
+            rate = int(self._audio_format.get("sample_rate", 48000))
+            channels = int(self._audio_format.get("channels", 2))
+            bit_depth = int(self._audio_format.get("bit_depth", 16))
+            pw_format = _PW_FORMATS.get(bit_depth, "s16")
+            confirmed = await self._stop_process()
+            if not confirmed:
+                # Never start a duplicate pw-cat while the old process is still alive.
+                self._fail("sink_missing")
+                return
+            try:
+                await self._spawn_and_verify(sink, rate, channels, pw_format)
+            except Fault as exc:
+                self._fail(exc.code)
+            except Exception:
+                self._fail("sink_missing")
+
+    async def stop(self) -> bool:
+        self._clear_epoch += 1
+        self._closed = True
+        async with self._io_lock:
+            confirmed = await self._stop_process()
+            if confirmed:
+                self._sink = None
+            return confirmed
 
     def is_running(self) -> bool:
         return (

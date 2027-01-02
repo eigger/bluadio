@@ -192,6 +192,9 @@ class FakeSendspinTransport:
     def is_connected(self, speaker_id: str) -> bool:
         return speaker_id in self.connected
 
+    def protocol_client_id(self, speaker_id: str) -> str | None:
+        return f"peer-{speaker_id}" if speaker_id in self.connected else None
+
     async def disconnect(self, speaker_id: str) -> None:
         self.connected.pop(speaker_id, None)
 
@@ -1155,20 +1158,23 @@ async def test_stream_clear_active_full_and_partial(tmp_path):
     sess = ctrl.sendspin._sessions[SID]
     assert [ts for _, ts, _ in sess.active_buffer] == [2_000_000]
     assert cleared_calls[0] == 0
-    # Full clear drops everything and calls output.clear().
+    # Full clear drops everything and schedules serialized output.clear() on _play_loop.
     cbs["stream_clear"](None)
     assert len(sess.active_buffer) == 0
-    await asyncio.sleep(0)
+    assert sess.pending_output_clear_epoch == 1
+    gate.set()
+    await asyncio.sleep(0.05)
     assert cleared_calls[0] >= 1
-    # Mid-playback stream/start advances generation and clears stale queue.
+    # Mid-playback stream/start advances generation, clears queue, and schedules output.clear().
     cbs["audio_chunk"](2_300_000, b"\x04\x00" * 8, fmt)
     assert len(sess.active_buffer) == 1
     old_gen = sess.stream_generation
+    prev_clears = cleared_calls[0]
     cbs["stream_start"](fmt)
     assert sess.stream_generation == old_gen + 1
     assert len(sess.active_buffer) == 0
-    gate.set()
     await asyncio.sleep(0.05)
+    assert cleared_calls[0] > prev_clears
     await ctrl.sendspin.stop()
     db.db.close()
 
@@ -1503,3 +1509,294 @@ async def test_availability_failure_retries_and_disconnect_reconnects(tmp_path):
     assert ctrl.proxy.book.live() == []
     await ctrl.sendspin.stop()
     db.db.close()
+
+
+async def test_stream_clear_invalidates_pending_approval_and_reissues(tmp_path):
+    """S-R7: stream/clear invalidates pending approval so old request_id cannot acquire."""
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](2_000_000, b"\x01\x00" * 16, fmt)
+    old_pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert old_pending is not None
+    old_req = old_pending["request_id"]
+    old_gen = old_pending["stream_generation"]
+
+    # Full clear invalidates pending_request and advances generation.
+    cbs["stream_clear"](None)
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+    with pytest.raises(Fault) as exc:
+        ctrl.proxy.acquire(
+            {
+                "controller_id": CONTROLLER,
+                "bridge_id": db.identity(),
+                "speaker_id": SID,
+                "device_key": KEY,
+                "adapter_id": ADAPTER,
+                "lease_id": str(uuid4()),
+                "generation": 10,
+                "purpose": "playback",
+                "route_id": ROUTE,
+                "request_id": str(uuid4()),
+                "source": "sendspin",
+                "source_request_id": old_req,
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "sendspin_request_expired"
+
+    # New post-clear chunk issues a fresh request_id and new generation.
+    cbs["audio_chunk"](2_400_000, b"\x02\x00" * 16, fmt)
+    new_pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert new_pending is not None
+    assert new_pending["request_id"] != old_req
+    assert new_pending["stream_generation"] > old_gen
+
+    # Partial clear at <= first_frame_ts_us also invalidates pending approval.
+    cbs["stream_clear"](2_400_000)
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+    with pytest.raises(Fault) as exc:
+        ctrl.proxy.acquire(
+            {
+                "controller_id": CONTROLLER,
+                "bridge_id": db.identity(),
+                "speaker_id": SID,
+                "device_key": KEY,
+                "adapter_id": ADAPTER,
+                "lease_id": str(uuid4()),
+                "generation": 11,
+                "purpose": "playback",
+                "route_id": ROUTE,
+                "request_id": str(uuid4()),
+                "source": "sendspin",
+                "source_request_id": new_pending["request_id"],
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "sendspin_request_expired"
+
+    # Partial clear strictly after first frame preserves valid approval.
+    cbs["audio_chunk"](2_500_000, b"\x03\x00" * 16, fmt)
+    cbs["audio_chunk"](2_600_000, b"\x04\x00" * 16, fmt)
+    kept_pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert kept_pending is not None
+    cbs["stream_clear"](2_600_000)
+    assert (
+        ctrl.sendspin.state()["speakers"][0]["pending_request"]["request_id"]
+        == (kept_pending["request_id"])
+    )
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 12,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": kept_pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    assert lease["source"] == "sendspin"
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_protocol_client_id_matches_identity_peer_id(tmp_path, monkeypatch):
+    """S-R8: Expose real identity.peer_id separately from internal SQLite client_id."""
+    from bluadio.sendspin_client import HAS_AIOSENDSPIN, AioSendspinTransport
+
+    if not HAS_AIOSENDSPIN:
+        pytest.skip("aiosendspin not installed")
+    from aiosendspin.client import SendspinClient
+
+    captured: list[SendspinClient] = []
+
+    async def fake_connect(self, url: str, *, expected_server_id: str | None = None):
+        captured.append(self)
+
+    monkeypatch.setattr(SendspinClient, "connect", fake_connect)
+    db = Database(tmp_path / "proto.sqlite")
+    transport = AioSendspinTransport(db, state_dir=tmp_path)
+    internal_id = db.sendspin_client_id(SID)
+    await transport.connect(
+        SID, internal_id, "Living Room", "ws://ma.local:8927/sendspin", "ma-1", {}
+    )
+    seed_before = db.sendspin_pairing(SID)["identity_seed"]
+    proto_id = transport.protocol_client_id(SID)
+    assert proto_id is not None
+    assert proto_id != internal_id
+    assert proto_id == captured[0]._client_id
+
+    # Reconnect keeps identical Noise seed and protocol_client_id.
+    await transport.disconnect(SID)
+    assert transport.protocol_client_id(SID) == proto_id
+    await transport.connect(
+        SID, internal_id, "Living Room", "ws://ma.local:8927/sendspin", "ma-1", {}
+    )
+    assert db.sendspin_pairing(SID)["identity_seed"] == seed_before
+    assert transport.protocol_client_id(SID) == proto_id
+
+    # SendspinManager public state exposes both IDs separately.
+    mgr_dir = tmp_path / "mgr"
+    mgr_dir.mkdir()
+    ctrl, db2, _radio, _audio, fake_t, _outputs, _now = _make_control(mgr_dir)
+    await ctrl.proxy.refresh()
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    st = ctrl.sendspin.state()["speakers"][0]
+    assert st["client_id"] == db2.sendspin_client_id(SID)
+    assert st["protocol_client_id"] == fake_t.protocol_client_id(SID)
+    await ctrl.sendspin.stop()
+    await transport.disconnect(SID)
+    db2.db.close()
+    db.db.close()
+
+
+async def test_pipewire_output_clear_respawns_and_blocks_queued_write(monkeypatch):
+    """S-R9: clear() terminates old pw-cat, respawns verified pipe, skips stale write."""
+    from bluadio.graph import Sink
+    from bluadio.sendspin_audio import PipeWireSendspinOutput
+
+    spawned: list = []
+    errors: list[str] = []
+
+    class FakeStdin:
+        def __init__(self):
+            self.written: list[bytes] = []
+            self.closed = False
+
+        def is_closing(self):
+            return self.closed
+
+        def write(self, data: bytes):
+            self.written.append(data)
+
+        async def drain(self):
+            await asyncio.sleep(0)
+
+        def close(self):
+            self.closed = True
+
+    class FakeProc:
+        def __init__(self, *, stuck: bool = False):
+            self.stdin = FakeStdin()
+            self.returncode = None
+            self.killed = False
+            self.stuck = stuck
+            self._exited = asyncio.Event()
+
+        def kill(self):
+            self.killed = True
+            if not self.stuck:
+                self.returncode = -9
+                self._exited.set()
+
+        async def wait(self):
+            await self._exited.wait()
+            return self.returncode
+
+    class FakeGraph:
+        def present(self, _sink):
+            return True
+
+        def linked(self, _token, _sink):
+            return True
+
+        async def monitor(self, callback):
+            callback()
+            await asyncio.Event().wait()
+
+    class FakeSnapshot:
+        def sink(self, _root, _addr):
+            return Sink(id=1, name="bluez_output.demo", serial=42, device=10)
+
+    stuck_next = [False]
+
+    async def fake_exec(*_args, **_kwargs):
+        proc = FakeProc(stuck=stuck_next[0])
+        spawned.append(proc)
+        return proc
+
+    async def fake_snapshot():
+        return FakeSnapshot()
+
+    monkeypatch.setattr("bluadio.sendspin_audio.EXIT_TIMEOUT_S", 0.02)
+    monkeypatch.setattr("bluadio.sendspin_audio.Graph", FakeGraph)
+    monkeypatch.setattr("bluadio.sendspin_audio.snapshot", fake_snapshot)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+
+    out = PipeWireSendspinOutput()
+    await out.start(
+        "pw-a",
+        ADDRESS,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+        valid=lambda: True,
+        on_error=errors.append,
+    )
+    assert len(spawned) == 1
+    first = spawned[0]
+    await out.write_pcm(b"\x01\x00" * 4)
+    assert len(first.stdin.written) == 1
+
+    # Queue a write while clear() advances _clear_epoch before acquiring _io_lock.
+    async with out._io_lock:
+        stale_write = asyncio.create_task(out.write_pcm(b"\x02\x00" * 4))
+        await asyncio.sleep(0)
+        out._clear_epoch += 1
+    await stale_write
+    assert len(first.stdin.written) == 1
+
+    # Full clear() kills first pw-cat and spawns fresh verified second pw-cat.
+    await out.clear()
+    assert first.killed is True
+    assert first.returncode == -9
+    assert len(spawned) == 2
+    second = spawned[1]
+    await out.write_pcm(b"\x03\x00" * 4)
+    assert len(second.stdin.written) == 1
+
+    # If pw-cat refuses to exit on clear(), fail cleanly with zero duplicate spawn.
+    second.stuck = True
+    await out.clear()
+    assert len(spawned) == 2
+    assert errors == ["sink_missing"]
+    second.returncode = -9
+    second._exited.set()
+    assert await out.stop() is True

@@ -140,6 +140,9 @@ class _SpeakerSession:
     active_buffer_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_buffer_closed: bool = False
     clear_epoch: int = 0
+    pending_output_clear_epoch: int = 0
+    applied_output_clear_epoch: int = 0
+    protocol_client_id: str | None = None
     dropped_late_frames: int = 0
     reconnect_at: float = 0.0
     reconnect_backoff_s: float = RECONNECT_BASE_S
@@ -399,6 +402,7 @@ class SendspinManager:
         return {
             "speaker_id": sid,
             "client_id": sess.client_id,
+            "protocol_client_id": sess.protocol_client_id,
             "enabled": bool(cfg.get("enabled", False)),
             "route_id": cfg.get("route_id"),
             "connected_to_server": sess.connected_to_server,
@@ -615,6 +619,9 @@ class SendspinManager:
                 callbacks,
             )
             sess.connected_to_server = True
+            getter = getattr(self._transport, "protocol_client_id", None)
+            pid = getter(sid) if callable(getter) else None
+            sess.protocol_client_id = pid if isinstance(pid, str) and pid else None
             sess.connection_epoch = str(uuid4())
             sess.available_reported = None
             sess.reconnect_backoff_s = RECONNECT_BASE_S
@@ -726,8 +733,8 @@ class SendspinManager:
             sess.audio_format = dict(audio_format)
             sess.stream_generation += 1
             self._clear_active_buffer(sess, None)
-            if sess.output is not None:
-                asyncio.create_task(sess.output.clear())
+            sess.pending_output_clear_epoch += 1
+            sess.active_buffer_event.set()
             self._emit(
                 "sendspin.state_changed",
                 self._public_speaker_state(sid),
@@ -745,18 +752,34 @@ class SendspinManager:
         sess = self._session(sid)
         if sess.state == "draining" or sess.draining_until_end:
             return
-        if sess.prebuffer:
-            if from_timestamp_us is None:
-                self._clear_prebuffer(sess)
-            else:
-                kept = deque(
-                    item for item in sess.prebuffer if item[0] < from_timestamp_us
+        pending = sess.pending_request
+        invalidates_pending = False
+        if from_timestamp_us is None:
+            self._clear_prebuffer(sess)
+            invalidates_pending = pending is not None
+        elif sess.prebuffer or pending is not None:
+            kept = deque(item for item in sess.prebuffer if item[0] < from_timestamp_us)
+            sess.prebuffer = kept
+            sess.prebuffer_bytes = sum(len(item[1]) for item in kept)
+            if pending is not None:
+                first_ts = pending.get("first_frame_ts_us")
+                invalidates_pending = not kept or (
+                    isinstance(first_ts, int) and from_timestamp_us <= first_ts
                 )
-                sess.prebuffer = kept
-                sess.prebuffer_bytes = sum(len(item[1]) for item in kept)
+        if invalidates_pending:
+            sess.pending_request = None
+            sess.stream_generation += 1
+            if sess.state == "awaiting_approval":
+                sess.prebuffer_started_at = self._clock()
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
         self._clear_active_buffer(sess, from_timestamp_us)
-        if sess.output is not None and from_timestamp_us is None:
-            asyncio.create_task(sess.output.clear())
+        if from_timestamp_us is None and sess.state == "playing":
+            sess.pending_output_clear_epoch += 1
+            sess.active_buffer_event.set()
 
     def _on_stream_end(self, sid: str, _roles: list[str] | None) -> None:
         sess = self._session(sid)
@@ -1039,6 +1062,9 @@ class SendspinManager:
         first_ts = pending.get("first_frame_ts_us")
         if not isinstance(first_ts, int):
             return
+        if not sess.prebuffer or sess.prebuffer[0][0] != first_ts:
+            self._cancel_pending(sess, reason="sendspin_request_expired")
+            raise Fault("sendspin_request_expired", 409)
         remaining_ms = self._remaining_lead_ms(sess, first_ts)
         if remaining_ms is None or remaining_ms < MIN_LINK_VERIFY_LEAD_MS:
             self._cancel_pending(sess, reason="sendspin_lead_time_insufficient")
@@ -1129,6 +1155,8 @@ class SendspinManager:
         sess.active_buffer_bytes = 0
         sess.active_buffer_closed = False
         sess.clear_epoch += 1
+        sess.pending_output_clear_epoch = 0
+        sess.applied_output_clear_epoch = 0
         sess.active_buffer_event = asyncio.Event()
         for ts, chunk, _fmt in buffered:
             if sess.active_buffer_bytes + len(chunk) <= MAX_ACTIVE_BUFFER_BYTES:
@@ -1201,9 +1229,20 @@ class SendspinManager:
                     on_error("sendspin_lead_time_insufficient")
                     return
             while valid() and not sess.active_buffer_closed:
+                if sess.applied_output_clear_epoch < sess.pending_output_clear_epoch:
+                    target_clear = sess.pending_output_clear_epoch
+                    if output is not None and valid():
+                        await output.clear()
+                    sess.applied_output_clear_epoch = target_clear
+                    continue
                 if not sess.active_buffer:
                     sess.active_buffer_event.clear()
-                    if not sess.active_buffer and not sess.active_buffer_closed:
+                    if (
+                        not sess.active_buffer
+                        and not sess.active_buffer_closed
+                        and sess.applied_output_clear_epoch
+                        == sess.pending_output_clear_epoch
+                    ):
                         await sess.active_buffer_event.wait()
                     continue
                 frame_gen, frame_ts, chunk = sess.active_buffer.popleft()

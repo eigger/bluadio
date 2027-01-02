@@ -774,3 +774,11 @@ M1–M5 검증 기록
 - **S-R6 (재연결 및 상태 보고 복구):** `send_player_state` 전송 성공 뒤에만 `available_reported`를 갱신하며 실패 시 `state_report_failed` 오류 발행 후 `tick()`에서 재시도한다. 연결 실패/단절 시 지수 백오프로 재연결하되 이전 재생은 자동 재개하지 않는다.
 - **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 4개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **608 passed in 49.82s**.
 - **미검증 범위:** 실제 MA 서버 협상, 실물 Bluetooth A2DP·PipeWire 출력, 장시간 재생·시계 드리프트 안정성.
+
+### PR #71 2차 독립 리뷰 조치 (S-R7..S-R9)
+
+- **S-R7 (`stream/clear` 이후 승인 대기 요청 무효화):** 전체 `stream/clear` 및 첫 프레임을 제거하는 부분 `stream/clear` 수신 시 `pending_request`를 폐기하고 `stream_generation`을 올려 이후 도착한 새 프레임에서 새 `request_id`와 기한을 재발급한다. `validate_acquire`·`check_handoff`에서도 `prebuffer` 선두 타임스탬프 일치를 강제해 이전 요청 ID 승인을 차단한다.
+- **S-R8 (실제 프로토콜 Client ID 분리 노출):** 기존 SQLite `client_id`와 Noise `identity_seed`·페어링 파일은 보존하고, `SendspinTransportBackend.protocol_client_id()`와 공개 상태의 `protocol_client_id` 필드로 실제 `identity.peer_id`를 별도 제공한다.
+- **S-R9 (실제 PipeWire 출력 버퍼 초기화):** `PipeWireSendspinOutput`에 `_io_lock`을 도입해 `clear()` 시 `_clear_epoch`를 선증가해 대기 중인 `write_pcm`을 건너뛰고, 기존 `pw-cat` 프로세스를 종료 확인한 뒤 같은 검증 싱크에 새 `pw-cat`을 재기동한다(종료 미확인 시 중복 실행 없이 `sink_missing` 실패). `_play_loop`가 `pending_output_clear_epoch`를 직렬 실행한다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 5개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **611 passed in 41.53s**.
+- **미검증 범위:** 실제 MA 서버 협상, 실물 Bluetooth A2DP·호스트 PipeWire 출력(`pw-cat` 재기동 시 실제 오디오 끊김·지연 실측 포함), 장시간 재생·시계 드리프트 안정성.
