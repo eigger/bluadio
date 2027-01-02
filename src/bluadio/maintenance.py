@@ -93,6 +93,17 @@ class Maintenance:
             "status": status,
             "progress": progress if status in ("pending", "installing") else None,
             "error_code": job["error_code"] if job else None,
+            **(
+                {
+                    "last_error": {
+                        "at": job["finished"],
+                        "code": job["error_code"],
+                        "operation": "update",
+                    }
+                }
+                if job and job.get("finished") and job.get("error_code")
+                else {}
+            ),
             "checked_at": self.checked_at,
             "check_error": self.check_error,
         }

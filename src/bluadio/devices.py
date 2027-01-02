@@ -8,6 +8,7 @@ responses, WebSocket events, errors, or logs.
 import asyncio
 import json
 import sqlite3
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -177,6 +178,8 @@ class _DeviceRecord:
     user_disconnected: bool = False
     reconnect_state: str = "idle"
     reconnect_failures: int = 0
+    last_error: dict | None = None
+    avrcp_failed: bool = False
     next_attempt_at: float = 0.0
     disconnect_times: list[float] = field(default_factory=list)
     state_seq: int = 0
@@ -622,6 +625,7 @@ class DeviceManager:
             "config_revision": rec.config_revision,
             "reconnect_policy": rec.reconnect_policy,
             "reconnect_state": rec.reconnect_state,
+            **({"last_error": dict(rec.last_error)} if rec.last_error else {}),
             "input_allowlist": list(rec.input_allowlist),
             "standard_hid_keys": True,
             "gesture_controls": list(rec.gesture_controls),
@@ -1790,6 +1794,7 @@ class DeviceManager:
                     ]
                     rec.reconnect_state = "scheduled"
                     rec.next_attempt_at = self.clock() + delay
+                    self._device_failure(rec, "reconnect", "connect_failed")
         finally:
             self._reconnect_tasks.pop(device_id, None)
 
@@ -1801,6 +1806,18 @@ class DeviceManager:
             for rec in self._records.values()
         )
 
+    def _device_failure(self, rec: _DeviceRecord, operation: str, code: str) -> None:
+        rec.last_error = {"at": time.time(), "operation": operation, "code": code}
+        self._emit(rec.device_id, "device.capabilities_changed", self._public(rec))
+
+    def _avrcp_result(self, adapter_id: str, failed: bool) -> None:
+        for rec in self._records.values():
+            if rec.adapter_id != adapter_id:
+                continue
+            if failed and not rec.avrcp_failed and "avrcp" in rec.enabled_features:
+                self._device_failure(rec, "avrcp", "avrcp_unavailable")
+            rec.avrcp_failed = failed and "avrcp" in rec.enabled_features
+
     async def _sync_avrcp_registration(self, adapter_id: str) -> None:
         async with self._avrcp_lock:
             need = self._adapter_needs_avrcp(adapter_id)
@@ -1809,8 +1826,10 @@ class DeviceManager:
                 self._avrcp_dirty.add(adapter_id)
                 try:
                     ok = await self.backend.register_avrcp_player(adapter_id)
-                except (Fault, Exception):
+                except Exception:
+                    self._avrcp_result(adapter_id, True)
                     return
+                self._avrcp_result(adapter_id, not ok)
                 if not ok:
                     self._avrcp_dirty.discard(adapter_id)
                     return

@@ -498,6 +498,11 @@ async def test_avrcp_ws_events_swapped_order_and_player_refcount(tmp_path):
             )
             await asyncio.sleep(0.05)
             assert ADAPTER_ID in svc.devices._avrcp_dirty
+            failure = svc.devices.get_device(d2)["last_error"]
+            assert failure["code"] == "avrcp_unavailable"
+            assert failure["at"] > 0
+            await svc.devices._sync_avrcp_registration(ADAPTER_ID)
+            assert svc.devices.get_device(d2)["last_error"] == failure
             await svc.revoke()
             assert ("unregister_avrcp_player", ADAPTER_ID) in radio.calls
             assert ADAPTER_ID not in svc.devices._avrcp_dirty

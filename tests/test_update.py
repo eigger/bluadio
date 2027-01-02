@@ -701,6 +701,7 @@ async def test_preparation_failure_reopens_service(tmp_path, keys):
         await s.settled()
     assert not s.api.state()["maintenance"]
     assert s.api.updates.public()["error_code"] == "unsupported_platform"
+    assert s.api.updates.public()["last_error"]["at"] == lab.updater.job()["finished"]
     s.acquire()
     s.db.db.close()
 

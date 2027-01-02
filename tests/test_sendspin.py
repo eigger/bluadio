@@ -500,21 +500,44 @@ async def test_idle_sendspin_start_volume_echo_and_group_block(
     cbs["server_command"]({"command": "volume", "volume": 30})
     assert ctrl.sendspin._seq == events_before  # Suppressed echo!
 
-    # Group command blocked when scope is unknown or group.
+    # Group commands forward regardless of group_scope once controller is active
+    # and the command is listed in supported_commands.
     cbs["group_update"](
         {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
     )
-    cbs["controller_state"]({"active": True, "supported_commands": ["pause"]})
+    pause = {
+        "command": "pause",
+        "lease_id": lease["lease_id"],
+        "generation": lease["generation"],
+        "group_id": "g1",
+        "connection_epoch": ctrl.sendspin._session(SID).connection_epoch,
+    }
+    cbs["controller_state"]({"active": False, "supported_commands": ["pause"]})
     with pytest.raises(Fault) as exc:
-        await ctrl.sendspin.command(SID, {"command": "pause"})
-    assert exc.value.code == "group_scope_blocked"
+        await ctrl.sendspin.command(SID, pause)
+    assert exc.value.code == "unsupported_feature"
 
-    # Allowed only when scope is proven single + controller active + supported.
+    cbs["controller_state"]({"active": True, "supported_commands": ["play"]})
+    with pytest.raises(Fault) as exc:
+        await ctrl.sendspin.command(SID, pause)
+    assert exc.value.code == "unsupported_feature"
+
+    cbs["controller_state"]({"active": True, "supported_commands": ["pause"]})
+    for stale in (
+        {"group_id": "other"},
+        {"connection_epoch": "old"},
+        {"generation": 99},
+        {"lease_id": "old"},
+    ):
+        with pytest.raises(Fault) as exc:
+            await ctrl.sendspin.command(SID, {**pause, **stale})
+        assert exc.value.code == "source_mismatch"
+    await ctrl.sendspin.command(SID, pause)
+    assert transport.group_commands == [(SID, "pause", {})]
+
     cbs["group_update"](
         {"group_id": "g1", "group_scope": "single", "playback_state": "playing"}
     )
-    await ctrl.sendspin.command(SID, {"command": "pause"})
-    assert transport.group_commands == [(SID, "pause", {})]
 
     # A future tail remains scheduled after stream/end. Reject late arrivals.
     fmt = {"sample_rate": 44100, "channels": 2, "bit_depth": 16}
@@ -1558,19 +1581,30 @@ async def test_active_buffer_overflow_and_stale_frame_drop(tmp_path):
     transport.now_val_us = 3_000_000
     cbs["audio_chunk"](2_000_000, b"\x02\x00" * 8, fmt)
     assert sess.dropped_late_frames >= 1
+    metrics = ctrl.proxy.speaker(SID)["playback_metrics"]
+    assert metrics["late_chunks"] == sess.dropped_late_frames
+    assert metrics["buffer_ms"] == round(sess.active_buffer_bytes * 1000 / 192000)
 
     # Exceeding active buffer limit triggers buffer_overflow and releases lease.
     transport.now_val_us = 1_000_000
     cbs["audio_chunk"](2_000_000, b"\x00" * (4 * 1024 * 1024 + 1), fmt)
     await asyncio.sleep(0.05)
     assert sess.failure_reason == "buffer_overflow"
+    assert sess.last_error and sess.last_error["code"] == "buffer_overflow"
+    ctrl.sendspin._cancel_pending(sess, "sendspin_request_expired")
+    assert sess.last_error["code"] == "sendspin_request_expired"
     assert ctrl.proxy.book.live() == []
+    # Once approved, a disconnect has no pending request but still interrupts audio.
+    sess.active_lease = {"lease_id": str(uuid4())}
+    ctrl.sendspin._cancel_pending(sess, "server_disconnected")
+    assert sess.last_error["code"] == "server_disconnected"
+    sess.active_lease = None
     await ctrl.sendspin.stop()
     db.db.close()
 
 
-async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_path):
-    """S-R3: mpv -> Sendspin preemption requires group_scope == 'single'."""
+async def test_mpv_to_sendspin_preemption_allows_unknown_and_group_scope(tmp_path):
+    """mpv -> Sendspin preemption works regardless of group_scope when opted in."""
     ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
     assert ctrl.sendspin is not None and ctrl.proxy is not None
     await ctrl.proxy.refresh()
@@ -1584,7 +1618,7 @@ async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_pat
                     "enabled": True,
                     "route_id": ROUTE,
                     "allow_ha_preempt_sendspin": True,
-                    "allow_sendspin_preempt_ha": True,
+                    "allow_sendspin_preempt_ha": False,
                 }
             },
         }
@@ -1608,7 +1642,7 @@ async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_pat
     cbs = transport.callbacks[SID]
     fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
 
-    # Unknown scope blocks preemption request and handoff.
+    # Opt-in disabled still blocks preemption.
     assert not ctrl.sendspin.state()["speakers"][0]["available"]
     cbs["stream_start"](fmt)
     transport.now_val_us = 1_000_000
@@ -1631,49 +1665,59 @@ async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_pat
             CONTROLLER,
         )
     assert exc.value.code == "preemption_blocked"
-
     await ctrl.sendspin._push_availability(SID)
-    assert transport.states[-1][1] is False
 
-    # Group scope also blocks preemption.
-    cbs["group_update"](
-        {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
+    # Enable opt-in + keep_connected: unknown scope allows preemption request.
+    route_body = json.loads(
+        db.db.execute("SELECT body FROM routes WHERE sid=?", (SID,)).fetchone()[0]
     )
+    route_body["keep_connected"] = True
+    with db.db:
+        db.db.execute(
+            "UPDATE routes SET body=? WHERE sid=?", (json.dumps(route_body), SID)
+        )
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": True,
+                    "allow_sendspin_preempt_ha": True,
+                }
+            },
+        }
+    )
+    assert ctrl.sendspin.state()["speakers"][0]["available"]
     cbs["stream_start"](fmt)
     cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
-    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
-    assert ctrl.proxy.book.valid(lease["lease_id"])
+    pending_unknown = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending_unknown is not None and pending_unknown["preempting"] is True
 
-    await ctrl.sendspin._push_availability(SID)
-    assert transport.states[-1][1] is False
-
-    # Single scope allows preemption request, but changing scope back before handoff blocks it!
+    # Group scope also allows preemption request and handoff when keep_connected=True.
     cbs["group_update"](
-        {"group_id": "g1", "group_scope": "single", "playback_state": "playing"}
+        {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
     )
     assert ctrl.sendspin.state()["speakers"][0]["available"]
     cbs["stream_start"](fmt)
     cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
     pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
-    assert pending is not None
-    cbs["group_update"](
-        {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
+    assert pending is not None and pending["group_scope"] == "group"
+    handoff = await ctrl.proxy.handoff(
+        lease["lease_id"],
+        {
+            "request_id": str(uuid4()),
+            "controller_id": CONTROLLER,
+            "device_key": KEY,
+            "generation": 10,
+            "target_source": "sendspin",
+            "target_request_id": pending["request_id"],
+        },
+        CONTROLLER,
     )
-    with pytest.raises(Fault) as exc:
-        await ctrl.proxy.handoff(
-            lease["lease_id"],
-            {
-                "request_id": str(uuid4()),
-                "controller_id": CONTROLLER,
-                "device_key": KEY,
-                "generation": 10,
-                "target_source": "sendspin",
-                "target_request_id": pending["request_id"],
-            },
-            CONTROLLER,
-        )
-    assert exc.value.code == "preemption_blocked"
-    assert ctrl.proxy.book.valid(lease["lease_id"])
+    assert handoff["termination_confirmed"] is True
     await ctrl.sendspin.stop()
     db.db.close()
 
@@ -3680,3 +3724,83 @@ async def test_sendspin_paired_state_push_and_reset(tmp_path):
         manager._queues.pop(fake_ws, None)
         await manager.stop()
         db.db.close()
+
+
+async def test_idle_group_commands_require_controller_and_matching_route(tmp_path):
+    """Idle GROUP_COMMANDS succeed for matching route/epoch when controller supports them."""
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    assert manager is not None
+    manager._has_subscribers = lambda: True
+    await manager.apply_config(_server_config("ma"))
+    sess = manager._session(SID)
+    cbs = transport.callbacks[SID]
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "group", "playback_state": "stopped"}
+    )
+    cbs["controller_state"]({"active": True, "supported_commands": ["play", "next"]})
+
+    base = {
+        "idle": True,
+        "group_id": "g1",
+        "connection_epoch": sess.connection_epoch,
+        "route_id": ROUTE,
+    }
+    with pytest.raises(Fault) as exc:
+        await manager.command(SID, {**base, "group_id": "old", "command": "play"})
+    assert exc.value.code == "source_mismatch"
+    res = await manager.command(SID, {**base, "command": "play"})
+    assert res == {"status": "sent", "command": "play"}
+    await manager.command(SID, {**base, "command": "next"})
+    assert transport.group_commands == [(SID, "play", {}), (SID, "next", {})]
+
+    # Unsupported command fails with unsupported_feature.
+    with pytest.raises(Fault) as exc:
+        await manager.command(SID, {**base, "command": "pause"})
+    assert exc.value.code == "unsupported_feature"
+
+    # Mismatched epoch fails with source_mismatch.
+    with pytest.raises(Fault) as exc:
+        await manager.command(
+            SID, {**base, "connection_epoch": "stale", "command": "play"}
+        )
+    assert exc.value.code == "source_mismatch"
+
+    # Inactive controller fails with unsupported_feature.
+    cbs["controller_state"]({"active": False, "supported_commands": ["play"]})
+    with pytest.raises(Fault) as exc:
+        await manager.command(SID, {**base, "command": "play"})
+    assert exc.value.code == "unsupported_feature"
+
+    # Active lease rejects idle=True command.
+    cbs["controller_state"]({"active": True, "supported_commands": ["play"]})
+    fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
+    pending = manager.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    with pytest.raises(Fault) as exc:
+        await manager.command(SID, {**base, "command": "play"})
+    assert exc.value.code == "source_mismatch"
+
+    await manager.stop()
+    db.db.close()
