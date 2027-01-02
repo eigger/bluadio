@@ -52,7 +52,7 @@ def simulated(self, changes):
 graphs.Graph.apply = simulated
 
 
-def tone(seconds, rate=48000):
+def tone(seconds, rate=48000, frequency=440):
     out = io.BytesIO()
     with wave.open(out, "wb") as f:
         f.setnchannels(2)
@@ -60,7 +60,9 @@ def tone(seconds, rate=48000):
         f.setframerate(rate)
         samples = array.array("h")
         for i in range(int(seconds * rate)):
-            samples.extend([int(20000 * math.sin(i * 2 * math.pi * 440 / rate))] * 2)
+            samples.extend(
+                [int(20000 * math.sin(i * 2 * math.pi * frequency / rate))] * 2
+            )
         f.writeframes(samples.tobytes())
     return out.getvalue()
 
@@ -364,6 +366,7 @@ async def scenarios(lab):
     media = {
         "/blip": tone(0.01),
         "/short": tone(0.24),
+        "/duck": tone(3, frequency=880),
         "/long": tone(60),
         "/m3u": b"#EXTM3U\n#EXTINF:1,x\nhttp://127.0.0.1:{port}/trap\n",
         "/hls": b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://127.0.0.1:{port}/trap\n#EXT-X-ENDLIST\n",
@@ -500,6 +503,32 @@ async def scenarios(lab):
     print("ok filters and announcement resume on the same decoder")
     loud = await lab.level("B")
     assert loud > 15000 and await lab.level("A") == 0, loud
+    speech = asyncio.create_task(
+        player.command(
+            "B",
+            "",
+            "",
+            "announce",
+            {
+                "url": base + "/duck",
+                "mode": "duck",
+                "duck_ratio": 0.5,
+                "announcement_volume": 0.5,
+                "fade_ms": 120,
+            },
+            lambda: True,
+            None,
+        )
+    )
+    await lab.until(lambda: "B" in player.overlays)
+    await player.overlays["B"].ready
+    reduced = await lab.level("B")
+    # Two half-volume tones (440 and 880 Hz) peak above either alone.
+    assert loud * 0.16 < reduced < loud * 0.3, reduced
+    assert original.snapshot()["volume"] == 1 and not original.values["pause"]
+    await speech
+    assert await lab.level("B") > 15000 and player.active["B"] is original
+    print("ok ducking and restoration measured at the speaker")
     await player.command("B", "", "", "volume_set", {"volume": 0.5}, None, None)
     quiet = await lab.level("B")
     assert 100 < quiet < loud / 4, quiet

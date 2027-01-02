@@ -152,6 +152,7 @@ class Playback:
             "volume": args["volume"] * 100,
             "mute": args["muted"],
         }
+        self.temporary_volume = "announcement_volume" in args
         self.sent: dict = {}
         self.lengths = 0
         self.complete = False
@@ -298,6 +299,8 @@ class Playback:
                 self.restarted.set()
             elif event == "property-change" and message.get("data") is not None:
                 name, data = message["name"], message["data"]
+                if name == "volume" and self.temporary_volume:
+                    continue  # Keep the user level in snapshots during announcements.
                 if name == "demuxer-cache-state":
                     self.complete = self.complete or bool(data.get("eof"))
                     self.received(data.get("seekable-ranges") or [])
@@ -584,7 +587,7 @@ class Playback:
                     *arguments(
                         theirs.fileno(),
                         sink,
-                        self.args["volume"],
+                        self.args.get("announcement_volume", self.args["volume"]),
                         self.args["muted"],
                         self.wired_request
                         if self.adapter.startswith("pw-")
@@ -762,45 +765,83 @@ class Player:
             raise
 
     async def announce(
-        self, sid: str, original: Playback, url: str, valid: Callable[[], bool]
+        self, sid: str, original: Playback, args: dict, valid: Callable[[], bool]
     ) -> dict:
-        """Keep the original decoder, pause state and stream position intact."""
         before = original.snapshot()
         resume = not original.values["pause"]
-        require(not original.ended and valid(), "playback_failed")
-        if resume:
-            self.interrupted.add(sid)
-            await original.call("set_property", "pause", True)
+        duck = resume and not original.temporary_volume and args.get("mode") == "duck"
+        level = original.values["volume"]
+        quiet = level * args.get("duck_ratio", 0.2)
+        fade = args.get("fade_ms", 300)
+
+        async def ramp(start: float, end: float) -> None:
+            steps = max(1, fade // 30)
+            for step in range(1, steps + 1):
+                if fade:
+                    await asyncio.sleep(fade / steps / 1000)
+                if original.ended or not valid():
+                    return
+                value = end if step == steps else start + (end - start) * step / steps
+                await original.call("set_property", "volume", value)
+
         require(not original.ended and valid(), "playback_failed")
         result: dict = {}
-        overlay = self.overlays[sid] = Playback(
-            original.adapter,
-            original.address,
-            {"url": url, "volume": before["volume"], "muted": before["muted"]},
-            self.origins,
-            valid,
-            result.update,
-        )
-        failure = None
         try:
-            async with asyncio.timeout(120):
-                await overlay.ready
-                await asyncio.shield(overlay.task)
-        except (Fault, TimeoutError) as exc:
-            failure = exc
+            if duck:
+                original.temporary_volume = True
+                await ramp(level, quiet)
+            elif resume:
+                self.interrupted.add(sid)
+                await original.call("set_property", "pause", True)
+            require(not original.ended and valid(), "playback_failed")
+            overlay = self.overlays[sid] = Playback(
+                original.adapter,
+                original.address,
+                {
+                    "url": args["url"],
+                    "volume": args.get("announcement_volume", before["volume"]),
+                    "muted": before["muted"],
+                },
+                self.origins,
+                valid,
+                result.update,
+            )
+            try:
+                async with asyncio.timeout(120):
+                    await overlay.ready
+                    await asyncio.shield(overlay.task)
+            finally:
+                await overlay.close()
+                self.overlays.pop(sid, None)
+            if duck:
+                await ramp(quiet, level)
+                duck = False
+                original.temporary_volume = False
         finally:
-            await overlay.close()
-            self.overlays.pop(sid, None)
-        require(valid() and not original.ended, "playback_failed")
-        if resume:
-            await original.call("set_property", "pause", False)
-            original.values["pause"] = False
-        self.interrupted.discard(sid)
-        if failure:
-            raise failure
+            # The lease lock keeps later user commands behind this cleanup.
+            # Leave an unconfirmed overlay for lease cleanup.
+            if duck and sid not in self.overlays:
+                try:
+                    if valid() and not original.ended:
+                        await original.call("set_property", "volume", level)
+                finally:
+                    original.temporary_volume = False
+            elif (
+                resume
+                and sid not in self.overlays
+                and sid in self.interrupted
+                and valid()
+                and not original.ended
+            ):
+                task = asyncio.current_task()
+                if not task or not task.cancelling():
+                    await original.call("set_property", "pause", False)
+                    original.values["pause"] = False
+                    self.interrupted.discard(sid)
+        require(valid(), "lease_expired")
         if result.get("error_code"):
             raise Fault(result["error_code"])
-        return original.snapshot()
+        return original.snapshot() if not original.ended else {}
 
     async def command(
         self,
@@ -831,7 +872,7 @@ class Player:
             if not playback or playback.ended:
                 raise Fault("playback_failed")
             if cmd == "announce":
-                return await self.announce(sid, playback, args["url"], valid)
+                return await self.announce(sid, playback, args, valid)
             mode = args["sound_mode"]
             if mode == "Flat":
                 await playback.call("af", "clr", "")
@@ -859,6 +900,8 @@ class Player:
             name, value = "mute", args["muted"]
             changes = {"muted": args["muted"]}
         if playback:
+            if name == "volume":
+                playback.temporary_volume = False
             await playback.call("set_property", name, value)
             if sid in self.interrupted and valid() and not playback.ended:
                 self.interrupted.discard(sid)

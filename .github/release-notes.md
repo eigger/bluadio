@@ -1,9 +1,9 @@
-## Bluadio 0.16.1 · API v1
+## Bluadio 0.17.0 · API v1
 
-If the connection drops during microphone setup, the integration can now cancel a request that never reached the service. A delayed copy cannot start capture later. Requests already in progress are protected. Update the service first, then the Home Assistant integration.
+Use `media_player.play_media` with `announce: true` and `extra.announcement_mode: duck` to lower music during speech or chimes. Pausing remains the default. Update the proxy first and then the Home Assistant integration to 0.17.0. Older proxies retain their existing behavior.
 
-Back up service data and stop playback before updating. Managed installations can roll back with `~/.local/bin/bluadio rollback`. Tested with simulated devices. Physical headsets remain unverified.
+`media_player.play_media`에 `announce: true`와 `extra.announcement_mode: duck`을 지정하면 안내 중 음악 볼륨을 낮춥니다. 기본값은 일시정지입니다. 프록시부터 업데이트한 뒤 HA 통합을 0.17.0으로 업데이트하세요. 구형 프록시는 기존 방식으로 동작합니다.
 
-마이크 설정 중 연결이 끊기면 통합이 서비스에 도착하지 않은 요청을 취소할 수 있습니다. 취소 후 요청이 늦게 도착해도 수음이 시작되지 않습니다. 이미 진행 중인 요청은 유지됩니다. 서비스를 먼저 업데이트한 뒤 Home Assistant 통합을 업데이트하세요.
+Stop playback and back up service data before updating. Managed installations can revert with `~/.local/bin/bluadio rollback`. Verified with mpv and PipeWire virtual outputs. Physical speakers remain unverified.
 
-업데이트 전에 서비스 데이터를 백업하고 재생을 중지하세요. 관리형 설치는 `~/.local/bin/bluadio rollback`으로 복구할 수 있습니다. 모의 장치로 검증했으며 실물 헤드셋은 미확인입니다.
+재생을 중지하고 서비스 데이터를 백업하세요. 관리형 설치는 `~/.local/bin/bluadio rollback`으로 복구할 수 있습니다. mpv와 PipeWire 가상 출력에서 검증했으며 실물 스피커는 미검증입니다.

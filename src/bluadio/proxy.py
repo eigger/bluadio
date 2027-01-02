@@ -456,6 +456,7 @@ class Proxy:
             **route,
             **self.speakers.get(sid, {}),
             "player_extensions": 1,
+            "announcement_options": 1,
             "output_preferences": 1,
             "position": None,
             "duration": None,
@@ -1136,6 +1137,16 @@ class Proxy:
             require(type(args["muted"]) is bool)
         if cmd in ("play_url", "announce"):
             require(isinstance(args["url"], str))
+        if cmd in ("play_url", "announce", "finite_finish"):
+            if "announcement_volume" in args:
+                level = args["announcement_volume"]
+                require(type(level) in (int, float) and 0 <= level <= 1)
+        if cmd == "announce":
+            require(args.get("mode", "pause") in ("pause", "duck"))
+            ratio = args.get("duck_ratio", 0.2)
+            fade = args.get("fade_ms", 300)
+            require(type(ratio) in (int, float) and 0 <= ratio <= 1)
+            require(type(fade) is int and 0 <= fade <= 2000)
         if cmd in ("play_url", "sound_mode"):
             mode = args.get("sound_mode", "Flat" if cmd == "play_url" else None)
             require(isinstance(mode, str) and mode in FILTERS)
@@ -1437,7 +1448,7 @@ class Proxy:
                     a,
                     address,
                     "announce",
-                    {"url": args["url"]},
+                    {k: args[k] for k in ("url", "announcement_volume") if k in args},
                     finish_valid,
                     lambda changes: self.observe(lease, hold["track_id"], changes),
                 )
@@ -1564,7 +1575,10 @@ class Proxy:
                 return
             if (
                 (
-                    cmd == "announce"
+                    (
+                        cmd == "announce"
+                        and sid not in getattr(self.runtime.audio, "overlays", {})
+                    )
                     or (
                         cmd == "finite_suspend"
                         and sid in getattr(self.runtime.audio, "active", {})

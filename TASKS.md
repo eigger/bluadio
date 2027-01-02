@@ -735,3 +735,9 @@ M1–M5 검증 기록
 - [x] WSL Python 3.14 가상환경에서 `PYTHONPATH=src python -m pytest -q tests` 584건 통과. `ruff check .`, `ruff format --check .`, `mypy src` 통과.
 - [x] 모의 마이크 연동 시험 test_audio_input_live.py는 새 조합 외에 이전 HA 통합 b879402와 새 서비스, 새 통합과 이전 서비스 a4a4f1b에서도 각각 통과했다.
 - [ ] 실물 헤드셋·프록시와 브라우저, 실제 망 단절 및 전원 중단은 미검증이다. 진단 화면과 고정 ID 액션은 후속 과제다.
+
+## 자동화별 알림 재생 방식
+
+- [x] 안내 옵션 검증과 mpv 스트림별 덕킹, 취소·실패 복원 구현. 독립 리뷰 후 출력 재설정, 중첩 안내 볼륨, 종료 확인 처리를 보완했다.
+- [x] Linux Docker pytest 588개 통과. tools/audio_smoke.py에서 실제 mpv와 PipeWire 가상 출력으로 두 시험음 혼합과 원래 음량 복원 확인. 변경 Python 파일 Ruff와 서비스 두 모듈 mypy 통과. HA 교차 시험 6개 통과.
+- [ ] 실제 Bluetooth 및 유선 스피커의 출력과 전환 확인.
