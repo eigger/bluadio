@@ -596,7 +596,7 @@ class SendspinManager:
         cfg = self._speakers_cfg.get(sid, {})
         if not cfg.get("allow_sendspin_preempt_ha"):
             return False
-        return sess.group_scope == "single" and self._mpv_preemptable(lease)
+        return self._mpv_preemptable(lease)
 
     def _mpv_preemptable(self, lease: dict) -> bool:
         proxy = self._proxy_provider()
@@ -1445,11 +1445,9 @@ class SendspinManager:
             if preempting:
                 cfg = self._speakers_cfg.get(sid, {})
                 assert lease is not None
-                if (
-                    not cfg.get("allow_sendspin_preempt_ha")
-                    or sess.group_scope != "single"
-                    or not self._mpv_preemptable(lease)
-                ):
+                if not cfg.get(
+                    "allow_sendspin_preempt_ha"
+                ) or not self._mpv_preemptable(lease):
                     self._cancel_pending(sess, reason="preemption_blocked")
                     return
             required_lead = MIN_PREEMPT_LEAD_MS if preempting else MIN_IDLE_LEAD_MS
@@ -1892,17 +1890,13 @@ class SendspinManager:
         if target_source == "mpv":
             if not cfg.get("allow_ha_preempt_sendspin"):
                 raise Fault("preemption_blocked", 409)
-            if sess.group_scope != "single":
-                raise Fault("preemption_blocked", 409)
-            # Only allow preempting explicitly playing single-speaker output;
+            # Only allow preempting explicitly playing output;
             # protect paused, stopped, or ambiguous states (group/update 'stopped'
             # cannot distinguish stopped from paused).
             if sess.server_playback_state != "playing":
                 raise Fault("preemption_blocked", 409)
         else:
             if not cfg.get("allow_sendspin_preempt_ha"):
-                raise Fault("preemption_blocked", 409)
-            if sess.group_scope != "single":
                 raise Fault("preemption_blocked", 409)
             if not self._mpv_preemptable(lease):
                 raise Fault("preemption_blocked", 409)
@@ -2533,6 +2527,28 @@ class SendspinManager:
             )
         return {"status": "finished", "result": result}
 
+    async def _send_group_command(
+        self, sid: str, sess: _SpeakerSession, cmd: str, body: dict
+    ) -> dict:
+        if (
+            not sess.connected_to_server
+            or not sess.controller_active
+            or cmd not in sess.supported_commands
+            or self._transport is None
+        ):
+            raise Fault("unsupported_feature", 409)
+        kwargs: dict[str, object] = {}
+        if cmd == "seek":
+            pos = body.get("position_ms")
+            require(type(pos) is int and pos >= 0)
+            kwargs["position_ms"] = pos
+        elif cmd == "seek_relative":
+            off = body.get("offset_ms")
+            require(type(off) is int)
+            kwargs["offset_ms"] = off
+        await self._transport.send_group_command(sid, cmd, **kwargs)
+        return {"status": "sent", "command": cmd}
+
     async def command(self, sid: str, body: dict) -> dict:
         uuid(sid)
         cmd = body.get("command")
@@ -2551,9 +2567,11 @@ class SendspinManager:
                 or not self._compute_ready(sid)[0]
                 or body.get("connection_epoch") != sess.connection_epoch
                 or body.get("route_id") != self._speakers_cfg[sid]["route_id"]
-                or cmd not in ("volume_set", "mute_set")
+                or (cmd not in ("volume_set", "mute_set") and cmd not in GROUP_COMMANDS)
             ):
                 raise Fault("source_mismatch", 409)
+            if cmd in GROUP_COMMANDS:
+                return await self._send_group_command(sid, sess, cmd, body)
             # No playback lease or device write is created by an idle level change.
             if cmd == "volume_set":
                 require(
@@ -2606,26 +2624,7 @@ class SendspinManager:
                     raise
                 raise Fault("lease_expired", 409) from None
         if cmd in GROUP_COMMANDS:
-            sess = self._session(sid)
-            if (
-                sess.group_scope != "single"
-                or not sess.controller_active
-                or cmd not in sess.supported_commands
-            ):
-                raise Fault("group_scope_blocked", 409)
-            require(self._transport is not None, "unsupported_feature", 409)
-            assert self._transport is not None
-            kwargs: dict[str, object] = {}
-            if cmd == "seek":
-                pos = body.get("position_ms")
-                require(type(pos) is int and pos >= 0)
-                kwargs["position_ms"] = pos
-            elif cmd == "seek_relative":
-                off = body.get("offset_ms")
-                require(type(off) is int)
-                kwargs["offset_ms"] = off
-            await self._transport.send_group_command(sid, cmd, **kwargs)
-            return {"status": "sent", "command": cmd}
+            return await self._send_group_command(sid, self._session(sid), cmd, body)
         raise Fault("invalid_argument", 422)
 
     async def _teardown_speaker(self, sid: str, *, release_lease: bool) -> bool:
