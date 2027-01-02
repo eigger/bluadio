@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .device_info import wired_device_info
 from .host import environment
 from .ledger import Fault
 
@@ -61,11 +62,11 @@ class Graph:
             if o.get("type") == kind
         ]
 
-    def outputs(self) -> dict[str, tuple[str, str, Sink]]:
-        """Only hardware ALSA sinks. Never use transient card or object numbers as IDs."""
+    def _iter_outputs(self) -> list[tuple[str, str, str, Sink, dict, dict]]:
+        """Yield hardware ALSA sinks with shared filtering and stable key hashing."""
         devices = dict(self.props(DEVICE))
         nodes = self.props(NODE)
-        result = {}
+        result: list[tuple[str, str, str, Sink, dict, dict]] = []
         for i, p in nodes:
             name = p.get("node.name")
             d = devices.get(p.get("device.id", -1), {})
@@ -104,11 +105,31 @@ class Graph:
             ]
             key = "pw-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
             label = p.get("node.description") or d.get("device.description") or kind
-            result[key] = (
-                kind,
-                str(label)[:100],
-                Sink(i, name, p["object.serial"], p["device.id"]),
+            result.append(
+                (
+                    key,
+                    kind,
+                    str(label)[:100],
+                    Sink(i, name, p["object.serial"], p["device.id"]),
+                    p,
+                    d,
+                )
             )
+        return result
+
+    def outputs(self) -> dict[str, tuple[str, str, Sink]]:
+        """Only hardware ALSA sinks. Never use transient card or object numbers as IDs."""
+        return {
+            key: (kind, label, sink)
+            for key, kind, label, sink, _, _ in self._iter_outputs()
+        }
+
+    def output_metadata(self) -> dict[str, dict[str, str]]:
+        """Return PipeWire hardware metadata keyed by stable wired output ID."""
+        result: dict[str, dict[str, str]] = {}
+        for key, kind, _label, _sink, p, d in self._iter_outputs():
+            if meta := wired_device_info(kind, p, d):
+                result[key] = meta
         return result
 
     def sink(self, adapter: str, address: str) -> Sink | None:
@@ -310,8 +331,10 @@ async def snapshot() -> Graph:
 
 
 def wired_outputs(graph: Graph) -> list[dict]:
-    return [
-        {
+    metadata = graph.output_metadata()
+    result = []
+    for key, (kind, name, _) in graph.outputs().items():
+        item: dict = {
             "adapter_id": key,
             "name": name,
             "output_type": kind,
@@ -321,5 +344,7 @@ def wired_outputs(graph: Graph) -> list[dict]:
             "active_speaker_ids": [],
             "error_code": None,
         }
-        for key, (kind, name, _) in graph.outputs().items()
-    ]
+        if meta := metadata.get(key):
+            item["device_info"] = meta
+        result.append(item)
+    return result

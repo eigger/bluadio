@@ -16,6 +16,7 @@ from yarl import URL
 
 from .ble import BleProxy
 from .bluez import SINK, BlueZ
+from .device_info import host_info
 from .devices import DeviceManager
 from .ledger import Fault, require, uuid
 from .maintenance import Maintenance
@@ -484,6 +485,8 @@ class Control:
         }
         if self.ble:
             payload["ble_proxy"] = self.ble.state()
+        if host := host_info():
+            payload["host"] = host
         return payload
 
     def event(self, kind: str, data: dict) -> dict:

@@ -20,6 +20,7 @@ from .audio_capture import PipeWireCaptureBackend
 from .ble_bluez import BleBlueZ
 from .bluetooth_diagnostics import bluetooth_diagnostics
 from .bluez import BlueZ
+from .device_info import preload_metadata
 from .discovery import addresses, advertise
 from .graph import Graph, snapshot, wired_outputs
 from .hid_evdev import LinuxHidEvdevBackend
@@ -186,6 +187,7 @@ async def serve(
                     writer.transport.abort()
 
     try:
+        await asyncio.to_thread(preload_metadata)
         await web.TCPSite(runner, host, port, ssl_context=ctx).start()
         if socket.is_socket():
             socket.unlink()

@@ -12,6 +12,7 @@ from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
 
 from .avrcp import AVRCP_MAX_RAW, MPRIS_TO_COMMAND, normalize_volume
+from .device_info import bluetooth_device_info
 from .ledger import Fault, require
 
 BLUEZ = "org.bluez"
@@ -751,6 +752,17 @@ class BlueZ:
             }
         )
 
+    def device_metadata(self, adapter_id: str, address: str) -> dict[str, str]:
+        """Return passive Bluetooth metadata from cached Device1 properties."""
+        root = self.paths.get(adapter_id)
+        if not root:
+            return {}
+        target = address.upper()
+        for d in self.devices.values():
+            if d.get("Adapter") == root and str(d.get("Address", "")).upper() == target:
+                return bluetooth_device_info(d)
+        return {}
+
     def device_snapshot(self, adapter_id: str, address: str) -> dict | None:
         root = self.paths.get(adapter_id)
         if not root:
@@ -759,7 +771,7 @@ class BlueZ:
         for path, d in self.devices.items():
             if d.get("Adapter") == root and str(d.get("Address", "")).upper() == target:
                 bat = self.batteries.get(path)
-                return {
+                snapshot = {
                     "paired": bool(d.get("Paired")),
                     "connected": bool(d.get("Connected")),
                     "name": d.get("Name", ""),
@@ -769,6 +781,9 @@ class BlueZ:
                     "battery_available": bool(bat and bat["available"]),
                     "signal_seq": bat["seq"] if bat else self._signal_seq,
                 }
+                if meta := bluetooth_device_info(d):
+                    snapshot["device_info"] = meta
+                return snapshot
         return None
 
     def end_delay(self, path: str) -> None:
@@ -1387,19 +1402,20 @@ class BlueZ:
                 continue
             uuids = list(d.get("UUIDs", []))
             bat = self.batteries.get(path)
-            items.append(
-                {
-                    "adapter_id": names[d["Adapter"]],
-                    "address": str(d["Address"]).upper(),
-                    "name": d.get("Name", ""),
-                    "connected": bool(d.get("Connected")),
-                    "uuids": uuids,
-                    "hid": _is_hid_hint(d, uuids),
-                    "battery_percentage": bat["percentage"] if bat else None,
-                    "battery_source": bat["source"] if bat else None,
-                    "battery_available": bool(bat and bat["available"]),
-                }
-            )
+            item = {
+                "adapter_id": names[d["Adapter"]],
+                "address": str(d["Address"]).upper(),
+                "name": d.get("Name", ""),
+                "connected": bool(d.get("Connected")),
+                "uuids": uuids,
+                "hid": _is_hid_hint(d, uuids),
+                "battery_percentage": bat["percentage"] if bat else None,
+                "battery_source": bat["source"] if bat else None,
+                "battery_available": bool(bat and bat["available"]),
+            }
+            if meta := bluetooth_device_info(d):
+                item["device_info"] = meta
+            items.append(item)
         return items
 
     async def inspect_device(self, adapter_id: str, address: str) -> dict | None:
@@ -1471,7 +1487,7 @@ class BlueZ:
                             "active": False,
                         }
                 bat = self.batteries.get(remote)
-                return {
+                snapshot = {
                     "paired": bool(d.get("Paired")),
                     "connected": bool(d.get("Connected")),
                     "name": d.get("Name", ""),
@@ -1481,6 +1497,9 @@ class BlueZ:
                     "battery_available": bool(bat and bat["available"]),
                     "signal_seq": bat["seq"] if bat else snap_seq,
                 }
+                if meta := bluetooth_device_info(d):
+                    snapshot["device_info"] = meta
+                return snapshot
         return None
 
     def adapter_address(self, adapter_id: str) -> str | None:
