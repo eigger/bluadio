@@ -172,6 +172,8 @@ class Playback:
             bytearray() if args.get("retain_finite_source") is True else None
         )
         self.finite_source_complete = False
+        self.cache_pauses = 0
+        self.buffer_ms: int | None = None
         self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
         self.task = asyncio.create_task(self.run())
 
@@ -217,6 +219,10 @@ class Playback:
             if self.known and duration and duration > 0
             else None,
             "seekable": self.seekable,
+            "playback_metrics": {
+                "buffer_ms": self.buffer_ms,
+                "cache_pauses": self.cache_pauses,
+            },
         }
 
     async def seek(self, position: float) -> None:
@@ -303,9 +309,17 @@ class Playback:
                 if name == "volume" and self.temporary_volume:
                     continue  # Keep the user level in snapshots during announcements.
                 if name == "demuxer-cache-state":
+                    seconds = data.get("cache-duration")
+                    self.buffer_ms = (
+                        round(seconds * 1000)
+                        if type(seconds) in (float, int) and 0 <= seconds < 1e12
+                        else None
+                    )
                     self.complete = self.complete or bool(data.get("eof"))
                     self.received(data.get("seekable-ranges") or [])
                 else:
+                    if name == "paused-for-cache" and data and not self.values[name]:
+                        self.cache_pauses += 1
                     self.values[name] = data
                     if name == "time-pos":
                         self.position_revision += 1

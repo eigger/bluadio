@@ -505,18 +505,34 @@ async def test_idle_sendspin_start_volume_echo_and_group_block(
     cbs["group_update"](
         {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
     )
+    pause = {
+        "command": "pause",
+        "lease_id": lease["lease_id"],
+        "generation": lease["generation"],
+        "group_id": "g1",
+        "connection_epoch": ctrl.sendspin._session(SID).connection_epoch,
+    }
     cbs["controller_state"]({"active": False, "supported_commands": ["pause"]})
     with pytest.raises(Fault) as exc:
-        await ctrl.sendspin.command(SID, {"command": "pause"})
+        await ctrl.sendspin.command(SID, pause)
     assert exc.value.code == "unsupported_feature"
 
     cbs["controller_state"]({"active": True, "supported_commands": ["play"]})
     with pytest.raises(Fault) as exc:
-        await ctrl.sendspin.command(SID, {"command": "pause"})
+        await ctrl.sendspin.command(SID, pause)
     assert exc.value.code == "unsupported_feature"
 
     cbs["controller_state"]({"active": True, "supported_commands": ["pause"]})
-    await ctrl.sendspin.command(SID, {"command": "pause"})
+    for stale in (
+        {"group_id": "other"},
+        {"connection_epoch": "old"},
+        {"generation": 99},
+        {"lease_id": "old"},
+    ):
+        with pytest.raises(Fault) as exc:
+            await ctrl.sendspin.command(SID, {**pause, **stale})
+        assert exc.value.code == "source_mismatch"
+    await ctrl.sendspin.command(SID, pause)
     assert transport.group_commands == [(SID, "pause", {})]
 
     cbs["group_update"](
@@ -1565,6 +1581,9 @@ async def test_active_buffer_overflow_and_stale_frame_drop(tmp_path):
     transport.now_val_us = 3_000_000
     cbs["audio_chunk"](2_000_000, b"\x02\x00" * 8, fmt)
     assert sess.dropped_late_frames >= 1
+    metrics = ctrl.proxy.speaker(SID)["playback_metrics"]
+    assert metrics["late_chunks"] == sess.dropped_late_frames
+    assert metrics["buffer_ms"] == round(sess.active_buffer_bytes * 1000 / 192000)
 
     # Exceeding active buffer limit triggers buffer_overflow and releases lease.
     transport.now_val_us = 1_000_000
@@ -3716,9 +3735,13 @@ async def test_idle_group_commands_require_controller_and_matching_route(tmp_pat
 
     base = {
         "idle": True,
+        "group_id": "g1",
         "connection_epoch": sess.connection_epoch,
         "route_id": ROUTE,
     }
+    with pytest.raises(Fault) as exc:
+        await manager.command(SID, {**base, "group_id": "old", "command": "play"})
+    assert exc.value.code == "source_mismatch"
     res = await manager.command(SID, {**base, "command": "play"})
     assert res == {"status": "sent", "command": "play"}
     await manager.command(SID, {**base, "command": "next"})

@@ -446,6 +446,7 @@ async def test_player_progress(monkeypatch):
         "position": None,
         "duration": None,
         "seekable": None,
+        "playback_metrics": {"buffer_ms": None, "cache_pauses": 0},
     }
     reader = asyncio.StreamReader()
     events = asyncio.create_task(playback.events(reader))
@@ -461,6 +462,7 @@ async def test_player_progress(monkeypatch):
         "position": 0,
         "duration": None,
         "seekable": None,
+        "playback_metrics": {"buffer_ms": None, "cache_pauses": 0},
     }
     assert not reports
     assert (await change("duration", 8.0457))["duration"] == 8.046
@@ -479,6 +481,13 @@ async def test_player_progress(monkeypatch):
         assert len(reports) == 4
     await change("demuxer-cache-state", {})
     assert len(reports) == 5
+    await change("demuxer-cache-state", {"cache-duration": 0.725})
+    await change("paused-for-cache", True)
+    await change("paused-for-cache", True)
+    assert (await change("paused-for-cache", False))["playback_metrics"] == {
+        "buffer_ms": 725,
+        "cache_pauses": 1,
+    }
     events.cancel()
     playback.finish()
     assert player.progress("s") == {}

@@ -568,3 +568,9 @@ Bluetooth는 경로별 최초 재생에서 출력 연결 예산 1.8초를 더해
 - `sendspin_discovery` capability를 광고하고 발견 경로 `/v1/sendspin/discover`(`GET`, `_sendspin-server._tcp.local.` mDNS 탐색)와 조회 경로 `/v1/sendspin/probe`(`POST`, 임시 키 Noise 핸드셰이크 + `server/hello` 조회 후 `client/hello` 없이 즉시 종료)를 제공한다. 두 응답과 `/pairing` 응답은 `Cache-Control: no-store`로 반환하며 URL·`server_id`·토큰을 로그나 진단에 남기지 않는다.
 - Sendspin 클라이언트는 `pairing_support`를 생략해 `PairMethod.PAIRING_PSK`만 광고한다. `/pairing`의 `start`는 메모리에만 보관하는 5분 유효 일회용 `SP:0...` 토큰을 즉시 발급하고, 페어링 완료(감시 태스크)·만료·연결 해제·재연결·명시적 취소 시 저장소의 Pairing PSK를 즉시 삭제한다.
 - 스피커 Sendspin 상태(`/sendspin/state`, `sendspin.state_changed`)에 `paired`(`true`/`false`/`null`)를 노출하며, 서버 연결 해제·재연결 시 갱신하고 페어링 완료가 감지되는 즉시 `sendspin.state_changed`로 푸시한다. 토큰·비밀값은 상태나 이벤트에 포함하지 않는다.
+
+
+### 재생 진단과 명령 대상 확인
+
+- 그룹 명령은 `group_id`와 `connection_epoch`를 보낸다. 재생 중이면 `lease_id`와 `generation`, 대기 중이면 `idle=true`와 `route_id`도 대조한다. 대상이 바뀌면 전달하지 않는다. 그룹 범위가 불명확해도 그룹 ID가 확인되면 제어할 수 있다.
+- `GET /v1/state`의 해당 스피커 `playback_metrics`에 재생 중 측정값을 싣는다. `buffer_ms`는 Sendspin 출력 전 PCM 대기 바이트를 초당 바이트로 환산한 시간 또는 mpv 입력 캐시 추정 시간이다. `late_chunks`는 Sendspin 재생 임대별 지연 폐기 청크 수, `cache_pauses`는 mpv 플레이어별 캐시 대기 진입 횟수다. 누락된 값은 알 수 없음으로 처리한다. 별도 조회나 오디오 청크별 이벤트를 추가하지 않는다.

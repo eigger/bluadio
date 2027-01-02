@@ -873,3 +873,9 @@ M1–M5 검증 기록
 - 재현 환경은 Linux Python 3.14 및 잠금 파일의 aiosendspin 14.0.2다. `python -m pytest -q tests/test_sendspin.py tests/test_avrcp_bluez.py -k "negotiated_burst or output_delay_measurement or negotiates_volume or bluez_media1"` 6건, 연속 공급 변경 후 `python -m pytest -q tests/test_sendspin.py -k "negotiated_burst or stream_clear_active or idle_sendspin_start or active_buffer_overflow"` 9건이 통과했다. 청취상 끊김은 개선됐으나 완전 해소는 미확인이다.
 - [x] 승인 요청부터 실제 출력 확인까지 측정해 다음 재생 준비 시간을 조절하고 같은 그룹 정지와 스트림 종료가 함께 오면 남은 출력을 취소한다. Linux Python 3.14에서 `python -m pytest -q tests/test_sendspin.py tests/test_runtime.py -k "test_examples or idle_sendspin_start or output_delay_measurement or negotiated_burst or handoff_blocks_ambiguous"` 12건 통과. 변경 전 실기기에서 일시정지 신호 뒤 약 2.78초의 잔여 재생을 확인했다. 변경 후 실기기 시간은 미측정이다.
 - 독립 검토 후 승인 만료나 선행 시간 부족 시 다음 재생의 초기 준비 예산을 복원한다. 위 12건 재검증 통과.
+
+
+### PR #80 후속 검증
+
+- [x] 그룹·연결과 활성 임대 또는 대기 경로를 검증하고 스피커별 입력 버퍼 시간, 지연 폐기 또는 캐시 대기 횟수를 제공한다.
+- [x] WSL Python 3.14 모의 환경에서 서비스 전체 646건 통과. 실제 Bluetooth 출력, Music Assistant 및 사용자 환경 끊김은 미검증.

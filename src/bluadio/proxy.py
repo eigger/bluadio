@@ -505,6 +505,10 @@ class Proxy:
             if active_lease and active_lease.get("purpose") == "playback"
             else None
         )
+        if state["source"] == "sendspin" and active_lease:
+            metrics = getattr(self.sendspin, "playback_metrics", None)
+            if metrics:
+                state["playback_metrics"] = metrics(active_lease)
         return state
 
     def acquire(self, b: dict, controller: str) -> dict:

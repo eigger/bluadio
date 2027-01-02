@@ -1794,6 +1794,7 @@ class SendspinManager:
     def _on_disconnect(self, sid: str) -> None:
         sess = self._session(sid)
         sess.connected_to_server = False
+        sess.group_id = None
         sess.paired = None
         sess.pending_level = None
         sess.connected_server_url = None
@@ -1910,10 +1911,30 @@ class SendspinManager:
                 raise Fault("sendspin_request_expired", 409)
             self._check_pending_lead_time(sess, pending)
 
+    def playback_metrics(self, lease: dict) -> dict:
+        """Measure queued PCM only, excluding output already sent to PipeWire."""
+        sess = self._sessions.get(lease["speaker_id"])
+        if (
+            not sess
+            or not sess.active_lease
+            or any(
+                sess.active_lease.get(k) != lease.get(k)
+                for k in ("lease_id", "generation")
+            )
+        ):
+            return {}
+        return {
+            "buffer_ms": round(
+                sess.active_buffer_bytes * 1000 / self._pcm_byte_rate(sess.audio_format)
+            ),
+            "late_chunks": sess.dropped_late_frames,
+        }
+
     def activate_lease(self, lease: dict, address: str) -> None:
         """Promote a pre-buffered Sendspin request to active PipeWire playback."""
         sid = lease["speaker_id"]
         sess = self._session(sid)
+        sess.dropped_late_frames = 0
         sess.active_lease = lease
         sess.state = "playing"
         sess.draining_until_end = False
@@ -2537,6 +2558,12 @@ class SendspinManager:
             or self._transport is None
         ):
             raise Fault("unsupported_feature", 409)
+        if (
+            not sess.group_id
+            or body.get("group_id") != sess.group_id
+            or body.get("connection_epoch") != sess.connection_epoch
+        ):
+            raise Fault("source_mismatch", 409)
         kwargs: dict[str, object] = {}
         if cmd == "seek":
             pos = body.get("position_ms")
@@ -2624,6 +2651,12 @@ class SendspinManager:
                     raise
                 raise Fault("lease_expired", 409) from None
         if cmd in GROUP_COMMANDS:
+            if (
+                body.get("lease_id") != lease["lease_id"]
+                or type(body.get("generation")) is not int
+                or body["generation"] != lease["generation"]
+            ):
+                raise Fault("source_mismatch", 409)
             return await self._send_group_command(sid, self._session(sid), cmd, body)
         raise Fault("invalid_argument", 422)
 
