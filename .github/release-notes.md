@@ -1,8 +1,8 @@
-## Bluadio 0.19.0 · API v1
+## Bluadio 0.19.1 · API v1
 
-Adds Sendspin server mDNS discovery (`GET /v1/sendspin/discover`) and confirmed URL lookup (`POST /v1/sendspin/probe`) under `sendspin_discovery`, replaces dynamic PIN pairing with one-click one-time `PAIRING_PSK` (`SP:...`, 5-minute expiry) token pairing, and includes Sendspin playback stabilization, adaptive startup lead time, and idle/device volume sync from `#76`. Update the proxy first and then the Home Assistant integration to `0.19.0`.
+Exposes `paired` (`true`/`false`/`null`) in Sendspin speaker state (`/v1/sendspin/state`) and `sendspin.state_changed` events, pushing updates immediately when the pairing watcher detects completion (`0.5s` check while a pairing window is open) or when pairing returns `status="paired"`. Clears `paired` on disconnect, teardown, cancellation, and error/race paths without leaking tokens, PSKs, URLs, or server IDs. Update the proxy first and then the Home Assistant integration to `0.19.1`.
 
-Sendspin 서버 mDNS 자동 발견(`GET /v1/sendspin/discover`)과 확인 기반 주소 조회(`POST /v1/sendspin/probe`, `sendspin_discovery`)를 추가하고, 동적 PIN 대신 일회용 `PAIRING_PSK`(`SP:...`, 5분 유효) 토큰 페어링으로 전환했습니다. `#76`의 Sendspin 재생 안정화, 시작 선행 시간 자동 조정, 대기·장치 음량 동기화도 함께 포함됩니다. 프록시부터 업데이트한 뒤 HA 통합을 `0.19.0`으로 업데이트하세요.
+Sendspin 스피커 상태(`/v1/sendspin/state`)와 `sendspin.state_changed` 이벤트에 `paired`(`true`/`false`/`null`)를 추가했습니다. 페어링 감시 태스크(`0.5s` 주기) 또는 `pairing()` 응답에서 완료가 확인되면 즉시 푸시하며, 연결 해제·종료·취소·오류/경합 경로에서는 `paired`를 초기화합니다. 토큰·PSK·URL·서버 ID는 상태나 이벤트에 포함하지 않습니다. 프록시부터 업데이트한 뒤 HA 통합을 `0.19.1`으로 업데이트하세요.
 
 Stop playback and back up service data before updating. Managed installations can revert with `~/.local/bin/bluadio rollback`. Verified with simulated and interoperability tests only. Physical speakers, LAN mDNS discovery, and real Music Assistant remain unverified.
 
