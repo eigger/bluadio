@@ -150,6 +150,7 @@ class FakeSendspinTransport:
     def __init__(self) -> None:
         self.connected: dict[str, dict] = {}
         self.callbacks: dict[str, dict] = {}
+        self.paired: dict[str, bool] = {}
         self.states: list[tuple[str, bool, int, bool]] = []
         self.group_commands: list[tuple[str, str, dict]] = []
         self.now_val_us = 1_000_000
@@ -225,6 +226,11 @@ class FakeSendspinTransport:
 
     def is_connected(self, speaker_id: str) -> bool:
         return speaker_id in self.connected
+
+    def is_paired(self, speaker_id: str) -> bool | None:
+        if speaker_id not in self.connected:
+            return None
+        return self.paired.get(speaker_id)
 
     def protocol_client_id(self, speaker_id: str) -> str | None:
         return f"peer-{speaker_id}" if speaker_id in self.connected else None
@@ -3547,3 +3553,130 @@ async def test_negotiated_burst_and_levels(tmp_path, rate):
     assert sess.device_epoch is None and sess.reported_volume == 0.32
     await manager.stop()
     db.db.close()
+
+
+async def test_sendspin_paired_state_push_and_reset(tmp_path):
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    manager = ctrl.sendspin
+    assert manager is not None
+    transport.paired[SID] = False
+    await manager.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-paired-1",
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {SID: {"enabled": True, "route_id": ROUTE}},
+        }
+    )
+    state = manager.state()["speakers"][0]
+    assert state["connected_to_server"] is True
+    assert state["paired"] is False
+
+    queue: asyncio.Queue = asyncio.Queue()
+    fake_ws = object()
+    manager._queues[fake_ws] = queue  # type: ignore[index]
+    try:
+        # Callback pushes sendspin.state_changed with paired=True.
+        transport.callbacks[SID]["pairing_changed"](True)
+        event = queue.get_nowait()
+        assert event["type"] == "sendspin.state_changed"
+        assert event["data"]["paired"] is True
+        assert "SP:" not in json.dumps(event)
+        assert "token" not in json.dumps(event).lower()
+        assert manager.state()["speakers"][0]["paired"] is True
+
+        # Duplicate callback does not emit again.
+        transport.callbacks[SID]["pairing_changed"](True)
+        assert queue.empty()
+
+        # Disconnect clears paired back to None and emits update.
+        transport.callbacks[SID]["disconnect"]()
+        await transport.disconnect(SID)
+        disc = queue.get_nowait()
+        assert disc["type"] == "sendspin.state_changed"
+        assert disc["data"]["paired"] is None
+
+        # Reconnect and confirm pairing() returning status="paired" also pushes paired=True.
+        transport.paired[SID] = False
+        await manager._connect_speaker(SID)
+        while not queue.empty():
+            queue.get_nowait()
+        assert manager.state()["speakers"][0]["paired"] is False
+        transport.pairing_result = {"status": "paired"}
+        result = await manager.pairing(
+            SID,
+            {
+                "action": "status",
+                "request_id": str(uuid4()),
+                "config_revision": "rev-paired-1",
+                "route_id": ROUTE,
+                "server_id": "ma-1",
+            },
+        )
+        assert result == {"status": "paired"}
+        pushed = queue.get_nowait()
+        assert pushed["type"] == "sendspin.state_changed"
+        assert pushed["data"]["paired"] is True
+
+        # Non-bool and disconnected callbacks are ignored; removed speaker does not recreate session.
+        manager._on_pairing_changed(SID, 1)  # type: ignore[arg-type]
+        assert queue.empty()
+        unknown_sid = str(uuid4())
+        manager._on_pairing_changed(unknown_sid, True)
+        assert unknown_sid not in manager._sessions
+        assert (
+            db.db.execute(
+                "SELECT 1 FROM sendspin_clients WHERE speaker_id=?", (unknown_sid,)
+            ).fetchone()
+            is None
+        )
+
+        # Client replacement (connection_epoch change) during pairing() ignores stale paired status.
+        sess = manager._sessions[SID]
+        sess.paired = False
+        orig_pairing = transport.pairing
+
+        async def replacing_pairing(speaker_id: str, action: str, req_id: str) -> dict:
+            sess.connection_epoch = str(uuid4())
+            return {"status": "paired"}
+
+        transport.pairing = replacing_pairing  # type: ignore[method-assign]
+        try:
+            stale_res = await manager.pairing(
+                SID,
+                {
+                    "action": "status",
+                    "request_id": str(uuid4()),
+                    "config_revision": "rev-paired-1",
+                    "route_id": ROUTE,
+                    "server_id": "ma-1",
+                },
+            )
+            assert stale_res == {"status": "paired"}
+            assert sess.paired is False
+            assert queue.empty()
+        finally:
+            transport.pairing = orig_pairing  # type: ignore[method-assign]
+
+        # connect() failing still_valid clears paired back to None.
+        manager._connect_epoch += 1
+        sess.paired = True
+        sess.connected_to_server = True
+        await transport.disconnect(SID)
+        orig_connect = transport.connect
+
+        async def revoking_connect(*args, **kwargs):
+            await orig_connect(*args, **kwargs)
+            manager._revoked = True
+
+        transport.connect = revoking_connect  # type: ignore[method-assign]
+        try:
+            await manager._connect_speaker(SID)
+        finally:
+            transport.connect = orig_connect  # type: ignore[method-assign]
+        assert sess.paired is None
+        assert sess.connected_to_server is False
+    finally:
+        manager._queues.pop(fake_ws, None)
+        await manager.stop()
+        db.db.close()

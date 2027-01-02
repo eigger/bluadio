@@ -196,6 +196,7 @@ class _SpeakerSession:
     pending_output_clear_epoch: int = 0
     applied_output_clear_epoch: int = 0
     protocol_client_id: str | None = None
+    paired: bool | None = None
     connected_server_url: str | None = None
     connected_server_id: str | None = None
     connected_route_id: str | None = None
@@ -689,6 +690,7 @@ class SendspinManager:
             "enabled": bool(cfg.get("enabled", False)),
             "route_id": cfg.get("route_id"),
             "connected_to_server": sess.connected_to_server,
+            "paired": sess.paired,
             "ready": ready,
             "ready_reason": reason,
             "available": self._compute_available(sid),
@@ -1049,12 +1051,14 @@ class SendspinManager:
                     self._pending_teardown.add(sid)
                     self._save_config()
             sess.connected_to_server = False
+            sess.paired = None
             sess.connected_server_url = None
             sess.connected_server_id = None
             sess.connected_route_id = None
             raise
         except Exception:
             sess.connected_to_server = False
+            sess.paired = None
             if self._can_connect_speaker(sid):
                 sess.failure_reason = "server_connect_failed"
                 sess.reconnect_at = self._clock() + sess.reconnect_backoff_s
@@ -1089,6 +1093,7 @@ class SendspinManager:
                 self._pending_teardown.add(sid)
                 self._save_config()
             sess.connected_to_server = False
+            sess.paired = None
             sess.connected_server_url = None
             sess.connected_server_id = None
             sess.connected_route_id = None
@@ -1098,6 +1103,9 @@ class SendspinManager:
         sess.connected_server_url = target_url
         sess.connected_server_id = target_server_id
         sess.connected_route_id = target_route_id
+        paired_getter = getattr(self._transport, "is_paired", None)
+        paired_val = paired_getter(sid) if callable(paired_getter) else None
+        sess.paired = paired_val if type(paired_val) is bool else None
         getter = getattr(self._transport, "protocol_client_id", None)
         pid = getter(sid) if callable(getter) else None
         sess.protocol_client_id = pid if isinstance(pid, str) and pid else None
@@ -1144,8 +1152,22 @@ class SendspinManager:
             "artwork_clear": lambda: self._on_artwork_clear(sid),
             "controller_state": lambda data: self._on_controller_state(sid, data),
             "server_command": lambda data: self._on_server_command(sid, data),
+            "pairing_changed": lambda paired: self._on_pairing_changed(sid, paired),
             "disconnect": lambda: self._on_disconnect(sid),
         }
+
+    def _on_pairing_changed(self, sid: str, paired: bool) -> None:
+        sess = self._sessions.get(sid)
+        if sess is None or not sess.connected_to_server or type(paired) is not bool:
+            return
+        if sess.paired is paired:
+            return
+        sess.paired = paired
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
 
     async def _push_availability(self, sid: str, *, force: bool = False) -> None:
         if not self._transport:
@@ -1774,6 +1796,7 @@ class SendspinManager:
     def _on_disconnect(self, sid: str) -> None:
         sess = self._session(sid)
         sess.connected_to_server = False
+        sess.paired = None
         sess.pending_level = None
         sess.connected_server_url = None
         sess.connected_server_id = None
@@ -2282,11 +2305,21 @@ class SendspinManager:
                     "busy",
                     409,
                 )
+            epoch = self._session(sid).connection_epoch
             try:
                 async with asyncio.timeout(3):
-                    return await self._transport.pairing(sid, str(action), request_id)
+                    result = await self._transport.pairing(sid, str(action), request_id)
             except (OSError, RuntimeError, TimeoutError):
                 raise Fault("sendspin_not_ready", 409) from None
+            cur = self._sessions.get(sid)
+            if (
+                cur is not None
+                and cur.connection_epoch == epoch
+                and isinstance(result, dict)
+                and result.get("status") == "paired"
+            ):
+                self._on_pairing_changed(sid, True)
+            return result
 
     async def reject_request(self, request_id: str, reason: str | None = None) -> dict:
         uuid(request_id)
@@ -2648,6 +2681,7 @@ class SendspinManager:
             transport_ok = not self._transport.is_connected(sid)
         if sess is not None and transport_ok:
             sess.connected_to_server = False
+            sess.paired = None
             sess.connected_server_url = None
             sess.connected_server_id = None
             sess.connected_route_id = None
