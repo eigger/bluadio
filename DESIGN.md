@@ -567,3 +567,4 @@ Bluetooth는 경로별 최초 재생에서 출력 연결 예산 1.8초를 더해
 
 - `sendspin_discovery` capability를 광고하고 발견 경로 `/v1/sendspin/discover`(`GET`, `_sendspin-server._tcp.local.` mDNS 탐색)와 조회 경로 `/v1/sendspin/probe`(`POST`, 임시 키 Noise 핸드셰이크 + `server/hello` 조회 후 `client/hello` 없이 즉시 종료)를 제공한다. 두 응답과 `/pairing` 응답은 `Cache-Control: no-store`로 반환하며 URL·`server_id`·토큰을 로그나 진단에 남기지 않는다.
 - Sendspin 클라이언트는 `pairing_support`를 생략해 `PairMethod.PAIRING_PSK`만 광고한다. `/pairing`의 `start`는 메모리에만 보관하는 5분 유효 일회용 `SP:0...` 토큰을 즉시 발급하고, 페어링 완료(감시 태스크)·만료·연결 해제·재연결·명시적 취소 시 저장소의 Pairing PSK를 즉시 삭제한다.
+- 스피커 Sendspin 상태(`/sendspin/state`, `sendspin.state_changed`)에 `paired`(`true`/`false`/`null`)를 노출하며, 서버 연결 해제·재연결 시 갱신하고 페어링 완료가 감지되는 즉시 `sendspin.state_changed`로 푸시한다. 토큰·비밀값은 상태나 이벤트에 포함하지 않는다.

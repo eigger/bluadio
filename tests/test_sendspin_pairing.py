@@ -34,7 +34,15 @@ async def test_pair_and_reconnect(tmp_path, mode, monkeypatch):
 
     async with TestServer(app) as ws:
         url = str(ws.make_url("/sendspin").with_scheme("ws"))
-        args = (sid, db.sendspin_client_id(sid), "Test Speaker", url, ident.peer_id, {})
+        paired_events: list[bool] = []
+        args = (
+            sid,
+            db.sendspin_client_id(sid),
+            "Test Speaker",
+            url,
+            ident.peer_id,
+            {"pairing_changed": paired_events.append},
+        )
         try:
             async with asyncio.timeout(12):
                 if mode == "expire":
@@ -42,6 +50,7 @@ async def test_pair_and_reconnect(tmp_path, mode, monkeypatch):
                         "bluadio.sendspin_client.PAIRING_TOKEN_SECONDS", 0.2
                     )
                 await transport.connect(*args)
+                assert transport.is_paired(sid) is False
                 client = transport._clients[sid]
                 assert client.implemented_pair_methods == frozenset(
                     {PairMethod.PAIRING_PSK}
@@ -95,16 +104,25 @@ async def test_pair_and_reconnect(tmp_path, mode, monkeypatch):
                         pairing_psk=tok.pairing_psk,
                     ),
                 )
+                # Background watcher pushes pairing_changed(True) without polling status.
+                async with asyncio.timeout(3):
+                    while paired_events != [True]:
+                        await asyncio.sleep(0.05)
+                assert transport.is_paired(sid) is True
+                assert await client.pairing_store.pairing_psk() is None
                 assert await transport.pairing(sid, "status", flow) == {
                     "status": "paired"
                 }
-                assert await client.pairing_store.pairing_psk() is None
+                assert paired_events == [True]
                 await transport.disconnect(sid)
+                assert transport.is_paired(sid) is None
                 transport = AioSendspinTransport(db, state_dir=tmp_path)
                 await transport.connect(*args)
+                assert transport.is_paired(sid) is True
                 assert await transport.pairing(sid, "start", str(uuid4())) == {
                     "status": "paired"
                 }
+                assert paired_events == [True]
                 assert transport.protocol_client_id(sid) == cid
         finally:
             await transport.disconnect(sid)

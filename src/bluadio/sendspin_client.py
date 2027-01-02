@@ -80,7 +80,7 @@ CLIENT_BUFFER_BYTES = 3 * 44100 * 2 * 2
 PAIRING_TOKEN_SECONDS = 300
 SENDSPIN_SERVER_SERVICE = "_sendspin-server._tcp.local."
 MAX_DISCOVERED_SERVERS = 32
-_PAIRING_POLL_SECONDS = 1.0
+_PAIRING_POLL_SECONDS = 0.5
 
 
 def _persistent_identity(db: Database, speaker_id: str, _client_id: str) -> Any:
@@ -317,6 +317,8 @@ class AioSendspinTransport:
         self._clients: dict[str, Any] = {}
         self._connected_targets: dict[str, tuple[str, str]] = {}
         self._protocol_ids: dict[str, str] = {}
+        self._paired: dict[str, bool] = {}
+        self._paired_callbacks: dict[str, Callable[[bool], None]] = {}
         self._connect_locks: dict[str, asyncio.Lock] = {}
 
     def _schedule_cleanup(self, coro: Any) -> None:
@@ -595,20 +597,34 @@ class AioSendspinTransport:
                 client.add_server_command_listener(_on_cmd)
 
             disc_cb = callbacks.get("disconnect")
+            disconnected_during_connect = False
 
             def disconnected(*args: Any) -> None:
+                nonlocal disconnected_during_connect
                 if self._clients.get(speaker_id) is client:
                     sess = self._pairing_sessions.pop(speaker_id, None)
                     if sess is not None:
                         sess.clear()
+                    self._paired.pop(speaker_id, None)
+                    self._paired_callbacks.pop(speaker_id, None)
                     with contextlib.suppress(RuntimeError):
                         self._schedule_cleanup(self._clear_store_psk(pairing_store))
                     if disc_cb:
                         disc_cb(*args)
+                else:
+                    disconnected_during_connect = True
 
             client.add_disconnect_listener(disconnected)
             try:
                 await client.connect(server_url, expected_server_id=server_id)
+                try:
+                    rec = await pairing_store.record_by_server_id(server_id)
+                except Exception:
+                    paired_val: bool | None = None
+                else:
+                    paired_val = rec is not None
+                if disconnected_during_connect:
+                    raise RuntimeError("Sendspin client disconnected during connect")
             except BaseException:
                 with contextlib.suppress(Exception):
                     await pairing_store.clear_pairing_psk()
@@ -618,6 +634,25 @@ class AioSendspinTransport:
             self._clients[speaker_id] = client
             self._connected_targets[speaker_id] = (server_url, server_id)
             self._protocol_ids[speaker_id] = str(identity.peer_id)
+            if type(paired_val) is bool:
+                self._paired[speaker_id] = paired_val
+            else:
+                self._paired.pop(speaker_id, None)
+            paired_cb = callbacks.get("pairing_changed")
+            if callable(paired_cb):
+                self._paired_callbacks[speaker_id] = paired_cb
+            else:
+                self._paired_callbacks.pop(speaker_id, None)
+
+    def _set_paired(self, speaker_id: str, client: Any, value: bool) -> None:
+        current = self._clients.get(speaker_id)
+        if current is None or current is not client or not current.connected:
+            return
+        if self._paired.get(speaker_id) is value:
+            return
+        self._paired[speaker_id] = value
+        if cb := self._paired_callbacks.get(speaker_id):
+            cb(value)
 
     async def _clear_store_psk(
         self,
@@ -654,6 +689,12 @@ class AioSendspinTransport:
                 )
             else:
                 await self._clear_store_psk(active_client.pairing_store)
+            if (
+                not active_client.connected
+                or self._clients.get(speaker_id) is not client
+            ):
+                return {"status": "disconnected"}
+            self._set_paired(speaker_id, client, True)
             return {"status": "paired"}
         loop = asyncio.get_running_loop()
         if action == "start":
@@ -681,6 +722,14 @@ class AioSendspinTransport:
             await active_client.pairing_store.set_pairing_psk(
                 PairingPsk(psk_id=psk_id, psk=psk)
             )
+            if (
+                not active_client.connected
+                or self._clients.get(speaker_id) is not client
+            ):
+                await self._clear_store_psk(
+                    active_client.pairing_store, expected_psk_id=psk_id
+                )
+                return {"status": "disconnected"}
             token = encode_psk_token(
                 PSKPairingToken(
                     client_id=str(active_client.identity.peer_id),
@@ -731,6 +780,7 @@ class AioSendspinTransport:
                             await self._clear_store_psk(
                                 active_client.pairing_store, expected_psk_id=psk_id
                             )
+                            self._set_paired(speaker_id, client, True)
                             return
                 except asyncio.CancelledError:
                     raise
@@ -832,6 +882,11 @@ class AioSendspinTransport:
         client = self._clients.get(speaker_id)
         return bool(client is not None and client.connected)
 
+    def is_paired(self, speaker_id: str) -> bool | None:
+        if not self.is_connected(speaker_id):
+            return None
+        return self._paired.get(speaker_id)
+
     def connected_server(self, speaker_id: str) -> tuple[str, str] | None:
         if not self.is_connected(speaker_id):
             return None
@@ -862,6 +917,8 @@ class AioSendspinTransport:
         client = self._clients.get(speaker_id)
         if client is None:
             self._connected_targets.pop(speaker_id, None)
+            self._paired.pop(speaker_id, None)
+            self._paired_callbacks.pop(speaker_id, None)
             return
         pairing_store = getattr(client, "pairing_store", None)
         if pairing_store is not None:
@@ -871,6 +928,8 @@ class AioSendspinTransport:
             raise RuntimeError("Sendspin client remained connected after disconnect")
         self._clients.pop(speaker_id, None)
         self._connected_targets.pop(speaker_id, None)
+        self._paired.pop(speaker_id, None)
+        self._paired_callbacks.pop(speaker_id, None)
 
     async def disconnect(self, speaker_id: str) -> None:
         lock = self._connect_locks.setdefault(speaker_id, asyncio.Lock())
