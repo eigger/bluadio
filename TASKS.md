@@ -863,3 +863,13 @@ M1–M5 검증 기록
 - [x] `tools/audio_smoke.py`의 실제 mpv·PipeWire 가상 출력에서 단일 출력 혼합과 프로세스 종료 확인. 최초 컨테이너의 종료 프로세스 회수 시간 초과는 tini 하위에서 재시험해 통과했다. Linux ARM64 빌드와 `tools/package_smoke.py` 통과.
 - [x] HA 변경과 함께 2026.8.0 및 2026.10.4에서 각각 전체 636건 통과. 양쪽 v1 예제 일치 확인.
 - [ ] 실제 Music Assistant와 Bluetooth 스피커에서 음소거·재연결·지연을 검증한다.
+
+### Sendspin 재생 시작과 음량 동기화
+
+- [x] 44.1/48kHz 초기 버퍼, 대기·재생 중 음량과 음소거, 연결 세대 검증, 물리 음량 전환과 에코 억제를 반영했다. 독립 검토에서 지적된 필드별 갱신과 동일 음량 재쓰기 문제를 수정했다. 최종 선별 시험에서 Linux 서비스 10건과 HA 통합·교차 시험 7건이 통과했다. Bluetooth와 출력은 모의 환경이다.
+- [x] Raspberry Pi 3에서 서비스만 임시 적용했다. 첫 패킷 여유 728ms, 승인 후 671ms, 출력 연결 후 −1134ms를 측정했다. Bluetooth 시작 준비 시간을 늘리고 출력 활성 상태 변화를 알린 뒤 관련 시험 6건 통과. 실제 MA 환경음 재생, 양 채널 활성, HA→MA 15%와 MA→HA 16%, 물리 음량 스위치 활성화 가능 상태, 정지 후 ready를 확인했다.
+- [ ] 양쪽 수정본을 적용한 대기 중 동기화, 사용자 승인 후 물리 버튼 연동 및 장시간 음 끊김 여부는 별도로 확인한다.
+- [x] 연속 PCM 공급 여유 150ms를 적용하고 시작 시각·초기화·과부하 관련 시험 9건 통과. Raspberry Pi 3에서 44.1kHz 환경음 재생 중 약 15초간 pw-cat 오류 누계 99 유지, Bluetooth 출력 오류 0. 시작 구간의 오류와 장기 청취 품질은 별도 확인이 필요하다.
+- 재현 환경은 Linux Python 3.14 및 잠금 파일의 aiosendspin 14.0.2다. `python -m pytest -q tests/test_sendspin.py tests/test_avrcp_bluez.py -k "negotiated_burst or output_delay_measurement or negotiates_volume or bluez_media1"` 6건, 연속 공급 변경 후 `python -m pytest -q tests/test_sendspin.py -k "negotiated_burst or stream_clear_active or idle_sendspin_start or active_buffer_overflow"` 9건이 통과했다. 청취상 끊김은 개선됐으나 완전 해소는 미확인이다.
+- [x] 승인 요청부터 실제 출력 확인까지 측정해 다음 재생 준비 시간을 조절하고 같은 그룹 정지와 스트림 종료가 함께 오면 남은 출력을 취소한다. Linux Python 3.14에서 `python -m pytest -q tests/test_sendspin.py tests/test_runtime.py -k "test_examples or idle_sendspin_start or output_delay_measurement or negotiated_burst or handoff_blocks_ambiguous"` 12건 통과. 변경 전 실기기에서 일시정지 신호 뒤 약 2.78초의 잔여 재생을 확인했다. 변경 후 실기기 시간은 미측정이다.
+- 독립 검토 후 승인 만료나 선행 시간 부족 시 다음 재생의 초기 준비 예산을 복원한다. 위 12건 재검증 통과.

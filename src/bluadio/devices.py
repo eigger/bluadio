@@ -1948,6 +1948,19 @@ class DeviceManager:
         rec = self._find_by_addr(adapter_id, address)
         if rec is None:
             return
+        if kind == "avrcp_transport_state":
+            if rec.connected and "avrcp" in rec.enabled_features:
+                report = self._volume_status(rec)
+                if (
+                    report["available"]
+                    and report["connection_epoch"] == rec.connection_epoch
+                ):
+                    self._emit(
+                        rec.device_id,
+                        "avrcp.volume_changed",
+                        {**report, "source": "bluez_media_transport1", "echo": False},
+                    )
+            return
         if kind == "avrcp_volume_changed":
             ev, _ = self.avrcp.observe_volume(
                 rec.device_id,
@@ -2844,6 +2857,12 @@ class DeviceManager:
         self.avrcp.set_write_support(rec.device_id, supported)
         return self.avrcp.get_volume(rec.device_id)
 
+    def device_volume_report(self, lease: dict, address: str) -> dict:
+        rec = self._find_by_addr(lease["adapter_id"], address)
+        if not rec or rec.device_key != lease["device_key"] or not rec.connected:
+            return {}
+        return self._volume_status(rec)
+
     def mark_mpv_volume(self, adapter: str, address: str) -> None:
         rec = self._find_by_addr(adapter, address)
         if rec:
@@ -2910,6 +2929,18 @@ class DeviceManager:
             self.avrcp.finish_write(did, epoch, actual)
         if actual != raw:
             raise Fault("volume_changed", 409)
+        if lease.get("source") == "sendspin" and current():
+            # AVRCP suppresses matching write echoes. Publish the confirmed value
+            # for controllers that did not initiate the server-side adjustment.
+            self._emit(
+                did,
+                "avrcp.volume_changed",
+                {
+                    **self._volume_status(rec),
+                    "source": "bluez_media_transport1",
+                    "echo": False,
+                },
+            )
 
     def record_avrcp_target_volume(
         self,

@@ -54,9 +54,12 @@ try:
 except ImportError:  # pragma: no cover - optional runtime guard
     HAS_AIOSENDSPIN = False
 
-# Must cover preemption lead budget (600 ms) + default output delay (50 ms) + margin.
-CLIENT_REQUIRED_LEAD_TIME_MS = 800.0
+# Reserve time for cold Bluetooth and PipeWire startup before the first frame.
+CLIENT_REQUIRED_LEAD_TIME_MS = 2600.0
 CLIENT_MIN_BUFFER_MS = 500.0
+# Leave room for clock lead and packet boundaries inside the six-second window.
+# The slowest advertised PCM format consumes 44,100 stereo frames per second.
+CLIENT_BUFFER_BYTES = 3 * 44100 * 2 * 2
 PAIRING_DISPLAY_SECONDS = 120
 
 
@@ -144,7 +147,7 @@ class AioSendspinTransport:
             ]
             player_support = ClientHelloPlayerSupport(
                 supported_formats=supported_formats,
-                buffer_capacity=4 * 1024 * 1024,
+                buffer_capacity=CLIENT_BUFFER_BYTES,
                 supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
             )
             display = _PairingDisplay()
