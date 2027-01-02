@@ -175,6 +175,10 @@ class _SpeakerSession:
     last_sent_volume_until: float = 0.0
     last_sent_muted: bool | None = None
     last_sent_muted_until: float = 0.0
+    startup_ms: float | None = None
+    startup_route: str | None = None
+    start_requested_at: float | None = None
+    group_stopped: bool = False
     reported_lead_time_ms: float | None = None
     announcing: bool = False
     announce_task: asyncio.Task | None = None
@@ -470,12 +474,16 @@ class SendspinManager:
         if not callable(setter):
             return
         delay_ms, source = self._measure_output_delay(sid)
-        link_ms = 0.0 if source == "pipewire_estimated" else BLUETOOTH_LINK_BUDGET_MS
+        route = self._speakers_cfg.get(sid, {}).get("route_id")
+        if source == "pipewire_estimated":
+            budget = 750.0
+        elif sess.startup_route == route and sess.startup_ms is not None:
+            budget = sess.startup_ms + 350.0
+        else:
+            budget = BLUETOOTH_LINK_BUDGET_MS + 750.0
         target = max(
             MIN_REQUIRED_LEAD_TIME_MS,
-            min(
-                MAX_REQUIRED_LEAD_TIME_MS, round(600.0 + link_ms + delay_ms + 150.0, 1)
-            ),
+            min(MAX_REQUIRED_LEAD_TIME_MS, round(budget + delay_ms, 1)),
         )
         if (
             sess.reported_lead_time_ms is None
@@ -1220,6 +1228,7 @@ class SendspinManager:
         if sess.report_rejection:
             return
         sess.ending = False
+        sess.group_stopped = False
         self._sync_lead_time(sid)
         # Already playing under a Sendspin lease: in-place format change, no preemption.
         if sess.state == "playing" and sess.active_lease is not None:
@@ -1301,6 +1310,7 @@ class SendspinManager:
             if sess.state == "playing" and not sess.ending:
                 sess.invalidate_announcement()
                 sess.ending = True
+                self._stop_ended_group(sess)
                 sess.active_buffer_event.set()
         else:
             sess.state = "idle"
@@ -1436,6 +1446,7 @@ class SendspinManager:
             route = found[0]
             deadline_offset = min(APPROVAL_TIMEOUT_S, remaining_lead_ms / 1000.0)
             req_id = str(uuid4())
+            sess.start_requested_at = now
             sess.pending_request = {
                 "request_id": req_id,
                 "speaker_id": sid,
@@ -1462,8 +1473,41 @@ class SendspinManager:
         sess.prebuffer.append((server_timestamp_us, payload, dict(audio_format)))
         sess.prebuffer_bytes += len(payload)
 
+    def _stop_ended_group(self, sess: _SpeakerSession) -> None:
+        # End alone drains a natural tail. A matching group stop cancels playout.
+        if not (
+            sess.group_stopped
+            and sess.ending
+            and sess.active_lease
+            and sess.state == "playing"
+        ):
+            return
+        proxy = self._proxy_provider()
+        if not proxy or not proxy.book.valid(sess.active_lease["lease_id"]):
+            return
+        self._clear_active_buffer(sess, None)
+        sess.active_buffer_closed = True
+        proxy.release(sess.active_lease)
+        self._emit(
+            "sendspin.stream_ended",
+            {
+                "speaker_id": sess.speaker_id,
+                "stream_generation": sess.stream_generation,
+            },
+            speaker_id=sess.speaker_id,
+        )
+
     def _on_group_update(self, sid: str, data: dict) -> None:
         sess = self._session(sid)
+        same_group = bool(sess.group_id and sess.group_id == data.get("group_id"))
+        if not same_group or data.get("playback_state") == "playing":
+            sess.group_stopped = False
+        elif (
+            data.get("playback_state") == "stopped"
+            and sess.server_playback_state == "playing"
+        ):
+            sess.group_stopped = True
+            self._stop_ended_group(sess)
         sess.group_id = data.get("group_id")
         scope = data.get("group_scope")
         sess.group_scope = scope if scope in ("single", "group") else "unknown"
@@ -1922,6 +1966,19 @@ class SendspinManager:
                     valid=valid,
                     on_error=on_error,
                 )
+                if valid() and sess.start_requested_at is not None:
+                    # Measure HA approval plus verified output startup. Keep the
+                    # cold-start budget until the first measurement for this route.
+                    elapsed = max(0.0, (self._clock() - sess.start_requested_at) * 1000)
+                    previous = (
+                        sess.startup_ms
+                        if sess.startup_route == lease["route_id"]
+                        else None
+                    )
+                    sess.startup_route = lease["route_id"]
+                    sess.startup_ms = max(elapsed, (previous or 0.0) * 0.8)
+                    sess.start_requested_at = None
+                    self._sync_lead_time(sid)
                 if proxy is not None and valid():
                     proxy.speakers.setdefault(sid, {}).update(
                         playback="playing",

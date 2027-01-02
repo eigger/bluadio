@@ -342,7 +342,8 @@ async def test_default_off_and_idle_zero_leases(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "ending", ["natural", "clock_lost", "restart", "frozen", "future"]
+    "ending",
+    ["natural", "clock_lost", "restart", "frozen", "future", "pause", "stop_first"],
 )
 async def test_idle_sendspin_start_volume_echo_and_group_block(
     tmp_path, ending, monkeypatch
@@ -495,7 +496,20 @@ async def test_idle_sendspin_start_volume_echo_and_group_block(
         db.db.close()
         return
     cbs["audio_chunk"](2_500_000, b"T" * 16, fmt)
+    stopped = {"group_id": "g1", "group_scope": "single", "playback_state": "stopped"}
+    if ending == "stop_first":
+        cbs["group_update"](stopped)
+        assert ctrl.proxy.book.live()
     cbs["stream_end"](["player"])
+    if ending in ("pause", "stop_first"):
+        if ending == "pause":
+            cbs["group_update"](stopped)
+        await asyncio.sleep(0.05)
+        assert not ctrl.proxy.book.live() and outputs[0].stopped
+        assert not outputs[0].finished and b"T" * 16 not in outputs[0].chunks
+        await ctrl.sendspin.stop()
+        db.db.close()
+        return
     cbs["audio_chunk"](2_510_000, b"X" * 16, fmt)
     await asyncio.sleep(0.02)
     assert ctrl.proxy.book.live() and not outputs[0].finished
@@ -2782,6 +2796,14 @@ async def test_output_delay_measurement_and_lead_time_sync(tmp_path):
     state = manager.state()["speakers"][0]
     assert state["output_delay_ms"] == 205.0
     assert state["output_delay_source"] == "a2dp_reported"
+    assert lead_updates[-1] == (SID, 2755.0)
+    sess = manager._session(SID)
+    sess.startup_route = ROUTE
+    sess.startup_ms = 520.0
+    manager.tick()
+    assert lead_updates[-1] == (SID, 1075.0)
+    sess.startup_route = "other"
+    manager.tick()
     assert lead_updates[-1] == (SID, 2755.0)
 
     # Unavailable / malformed / negative / excessive delay falls back to 50 ms.
