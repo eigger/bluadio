@@ -14,7 +14,7 @@ dependencies = ["aiohttp>=3.12,<4", "yarl>=1.18,<2", "zeroconf>=0.140,<1", "ifad
 bluadio = "bluadio.cli:main"
 
 [dependency-groups]
-dev = ["pytest", "pytest-asyncio", "ruff", "mypy"]
+dev = ["aiosendspin[server]>=14.0,<15", "pytest", "pytest-asyncio", "ruff", "mypy"]
 bundle = ["pyinstaller==6.22.3"]
 
 [tool.pytest.ini_options]

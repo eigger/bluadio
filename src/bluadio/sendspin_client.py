@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import os
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from .runtime import Database
 
 try:
     from aiosendspin.client import SendspinClient
-    from aiosendspin.client.models import AudioFormat
+    from aiosendspin.client.models import AudioFormat, PairingSupport
     from aiosendspin.models.core import (
         DeviceInfo,
         GroupUpdatePayload,
@@ -50,6 +51,7 @@ except ImportError:  # pragma: no cover - optional runtime guard
 # Must cover preemption lead budget (600 ms) + default output delay (50 ms) + margin.
 CLIENT_REQUIRED_LEAD_TIME_MS = 800.0
 CLIENT_MIN_BUFFER_MS = 500.0
+PAIRING_DISPLAY_SECONDS = 120
 
 
 def _persistent_identity(db: Database, speaker_id: str, _client_id: str) -> Any:
@@ -65,12 +67,33 @@ def _persistent_identity(db: Database, speaker_id: str, _client_id: str) -> Any:
     return Identity.from_private_bytes(seed)
 
 
+@dataclass
+class _PairingDisplay:
+    """Keep the current round in memory only, scoped to one client connection."""
+
+    request_id: str | None = field(default=None, repr=False)
+    code: str | None = field(default=None, repr=False)
+    expiry: asyncio.TimerHandle | None = None
+    cancelling: asyncio.Task[None] | None = None
+
+    def clear(self) -> None:
+        if self.expiry is not None:
+            self.expiry.cancel()
+            self.expiry = None
+        self.code = self.request_id = None
+
+    async def display(self, pairing_code: str | None, *, grouped: str | None) -> None:
+        if self.request_id:
+            self.code = grouped if pairing_code else None
+
+
 class AioSendspinTransport:
     """Wraps one SendspinClient per speaker for client-initiated server sessions."""
 
     def __init__(self, db: Database, state_dir: Path | None = None) -> None:
         self._db = db
         self._state_dir = state_dir
+        self._displays: dict[str, _PairingDisplay] = {}
         self._clients: dict[str, Any] = {}
         self._connected_targets: dict[str, tuple[str, str]] = {}
         self._protocol_ids: dict[str, str] = {}
@@ -118,11 +141,13 @@ class AioSendspinTransport:
                 buffer_capacity=4 * 1024 * 1024,
                 supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
             )
+            display = _PairingDisplay()
             client = SendspinClient(
                 identity,
                 client_name,
                 [Roles.PLAYER, Roles.METADATA, Roles.CONTROLLER],
                 pairing_store=pairing_store,
+                pairing_support=PairingSupport(pairing_code_display=display.display),
                 device_info=DeviceInfo(product_name="Bluadio"),
                 player_support=player_support,
                 initial_volume=50,
@@ -298,13 +323,74 @@ class AioSendspinTransport:
                 client.add_server_command_listener(_on_cmd)
 
             disc_cb = callbacks.get("disconnect")
-            if disc_cb is not None:
-                client.add_disconnect_listener(disc_cb)
 
-            await client.connect(server_url, expected_server_id=server_id)
+            def disconnected(*args: Any) -> None:
+                display.clear()
+                if disc_cb and self._clients.get(speaker_id) is client:
+                    disc_cb(*args)
+
+            client.add_disconnect_listener(disconnected)
+            try:
+                await client.connect(server_url, expected_server_id=server_id)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
+                raise
+            self._displays[speaker_id] = display
             self._clients[speaker_id] = client
             self._connected_targets[speaker_id] = (server_url, server_id)
             self._protocol_ids[speaker_id] = str(identity.peer_id)
+
+    async def pairing(self, speaker_id: str, action: str, request_id: str) -> dict:
+        """Expose a code only to the flow that opened this window."""
+        display = self._displays.get(speaker_id)
+        target = self.connected_server(speaker_id)
+        if display is None or target is None or speaker_id not in self._clients:
+            return {"status": "disconnected"}
+        client: SendspinClient = self._clients[speaker_id]
+        paired = await client.pairing_store.record_by_server_id(target[1])
+        if not client.connected or self._displays.get(speaker_id) is not display:
+            return {"status": "disconnected"}
+        if paired is not None:
+            client.close_pairing_window()
+            display.clear()
+            return {"status": "paired"}
+        if display.cancelling is not None:
+            return {"status": "expired"}
+        if action == "start" and not display.request_id:
+            client.open_pairing_window()
+            display.request_id = request_id
+
+            async def cancel_expired() -> None:
+                try:
+                    await client.cancel_pairing()
+                except Exception:
+                    # Never reuse a client whose previous attempt may still be active.
+                    if self._displays.get(speaker_id) is display:
+                        self._displays.pop(speaker_id)
+                    with contextlib.suppress(Exception):
+                        await client.disconnect()
+                finally:
+                    display.cancelling = None
+
+            def expire() -> None:
+                display.clear()
+                client.close_pairing_window()
+                display.cancelling = asyncio.create_task(cancel_expired())
+
+            display.expiry = asyncio.get_running_loop().call_later(
+                PAIRING_DISPLAY_SECONDS, expire
+            )
+        if request_id != display.request_id:
+            return {"status": "expired"}
+        if action == "cancel":
+            display.clear()
+            client.close_pairing_window()
+            await client.cancel_pairing()
+            return {"status": "cancelled"}
+        if display.code:
+            return {"status": "code", "code": display.code}
+        return {"status": "waiting"}
 
     async def send_player_state(
         self,
@@ -386,6 +472,9 @@ class AioSendspinTransport:
         return None
 
     async def _disconnect_unlocked(self, speaker_id: str) -> None:
+        display = self._displays.pop(speaker_id, None)
+        if display:
+            display.clear()
         client = self._clients.get(speaker_id)
         if client is None:
             self._connected_targets.pop(speaker_id, None)
