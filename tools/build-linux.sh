@@ -7,7 +7,7 @@ out=${BLUADIO_OUT:-$PWD}
 if [ -n "${BLUADIO_TRUST:-}" ]; then
     set -- --add-data "$(realpath "$BLUADIO_TRUST"):bluadio"
 fi
-exec uv run --locked --group bundle pyinstaller --clean --noconfirm --onefile \
+exec uv run --locked --no-dev --group bundle pyinstaller --clean --noconfirm --onefile \
     --name bluadio --copy-metadata bluadio --collect-all zeroconf --collect-all dbus_fast \
     --exclude-module readline \
     --specpath "$out/build" --distpath "$out/dist" --workpath "$out/build/work" \

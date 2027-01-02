@@ -20,6 +20,12 @@ from .runtime import Database
 try:
     from aiosendspin.client import SendspinClient
     from aiosendspin.client.models import AudioFormat, PairingSupport
+    from aiosendspin.models.artwork import (
+        ArtworkChannel,
+        ArtworkSource,
+        ArtworkStatePayload,
+        PictureFormat,
+    )
     from aiosendspin.models.core import (
         DeviceInfo,
         GroupUpdatePayload,
@@ -142,16 +148,28 @@ class AioSendspinTransport:
                 supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
             )
             display = _PairingDisplay()
+            artwork_state = ArtworkStatePayload(
+                channels=[
+                    ArtworkChannel(
+                        source=ArtworkSource.ALBUM,
+                        format=PictureFormat.JPEG,
+                        width=512,
+                        height=512,
+                    )
+                ]
+            )
             client = SendspinClient(
                 identity,
                 client_name,
-                [Roles.PLAYER, Roles.METADATA, Roles.CONTROLLER],
+                [Roles.PLAYER, Roles.METADATA, Roles.CONTROLLER, Roles.ARTWORK],
                 pairing_store=pairing_store,
                 pairing_support=PairingSupport(pairing_code_display=display.display),
                 device_info=DeviceInfo(product_name="Bluadio"),
                 player_support=player_support,
+                artwork_state=artwork_state,
                 initial_volume=50,
                 initial_muted=False,
+                output_delay_ms=0.0,
                 state_supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
                 required_lead_time_ms=CLIENT_REQUIRED_LEAD_TIME_MS,
                 min_buffer_ms=CLIENT_MIN_BUFFER_MS,
@@ -176,29 +194,56 @@ class AioSendspinTransport:
                 client.add_stream_start_listener(_on_start)
 
             clear_cb = callbacks.get("stream_clear")
-            if clear_cb is not None:
+            artwork_clear_cb = callbacks.get("artwork_clear")
+            if clear_cb is not None or artwork_clear_cb is not None:
 
                 def _on_clear(msg: StreamClearMessage) -> None:
                     roles = getattr(msg.payload, "roles", None)
-                    if roles is not None and "player" not in [
-                        getattr(r, "value", str(r)) for r in roles
-                    ]:
+                    role_names = (
+                        [getattr(r, "value", str(r)) for r in roles]
+                        if roles is not None
+                        else None
+                    )
+                    if artwork_clear_cb is not None and (
+                        role_names is None or "artwork" in role_names
+                    ):
+                        artwork_clear_cb()
+                    if clear_cb is None:
+                        return
+                    if role_names is not None and "player" not in role_names:
                         return
                     clear_cb(getattr(msg.payload, "from_timestamp", None))
 
                 client.add_stream_clear_listener(_on_clear)
 
             end_cb = callbacks.get("stream_end")
-            if end_cb is not None:
+            if end_cb is not None or artwork_clear_cb is not None:
 
                 def _on_end(roles: list[str] | None) -> None:
-                    if roles is not None and "player" not in [
-                        getattr(r, "value", str(r)) for r in roles
-                    ]:
+                    role_names = (
+                        [getattr(r, "value", str(r)) for r in roles]
+                        if roles is not None
+                        else None
+                    )
+                    if artwork_clear_cb is not None and (
+                        role_names is None or "artwork" in role_names
+                    ):
+                        artwork_clear_cb()
+                    if end_cb is None:
+                        return
+                    if role_names is not None and "player" not in role_names:
                         return
                     end_cb(roles)
 
                 client.add_stream_end_listener(_on_end)
+
+            artwork_cb = callbacks.get("artwork")
+            if artwork_cb is not None:
+
+                def _on_artwork(channel: int, payload: bytes) -> None:
+                    artwork_cb(channel, payload)
+
+                client.add_artwork_listener(_on_artwork)
 
             chunk_cb = callbacks.get("audio_chunk")
             if chunk_cb is not None:
@@ -424,6 +469,13 @@ class AioSendspinTransport:
         else:  # pragma: no cover
             cmd = command
         await client.send_group_command(cmd, **kwargs)
+
+    def set_required_lead_time_ms(self, speaker_id: str, lead_time_ms: float) -> bool:
+        client = self._clients.get(speaker_id)
+        if client is None or not client.connected:
+            return False
+        client.set_required_lead_time_ms(float(lead_time_ms))
+        return True
 
     def compute_play_time_us(
         self, speaker_id: str, server_timestamp_us: int

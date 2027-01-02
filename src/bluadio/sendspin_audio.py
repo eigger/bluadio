@@ -108,6 +108,7 @@ class PipeWireSendspinOutput:
         self._closed = True
         self._error: str | None = None
         self._volume = 0.5
+        self._duck_factor = 1.0
         self._muted = False
         self._bit_depth = 16
         self._finishing = False
@@ -279,10 +280,41 @@ class PipeWireSendspinOutput:
             self._valid = valid
             self._on_error = on_error
             self._bit_depth = bit_depth
+            self._duck_factor = 1.0
             self._adapter_id = adapter_id
             self._address = address
             self._audio_format = dict(audio_format)
+            self._delay_ms = self._estimate_delay_ms(graph, sink, adapter_id, rate)
             await self._spawn_and_verify(sink, rate, channels, pw_format)
+
+    @staticmethod
+    def _estimate_delay_ms(
+        graph: Graph, sink: Sink, adapter_id: str, rate: int
+    ) -> float:
+        if not adapter_id.startswith("pw-"):
+            return 50.0
+        objects = getattr(graph, "objects", None)
+        entry = objects.get(sink.id) if isinstance(objects, dict) else None
+        info = entry.get("info") if isinstance(entry, dict) else None
+        props = (info.get("props") if isinstance(info, dict) else None) or {}
+        latency = props.get("node.latency")
+        if isinstance(latency, str) and "/" in latency:
+            num_s, _, den_s = latency.partition("/")
+            try:
+                num, den = int(num_s), int(den_s)
+                if num > 0 and den > 0:
+                    return max(10.0, min(200.0, round(num / den * 1000.0, 1)))
+            except ValueError:
+                pass
+        quantum = props.get("clock.quantum")
+        if (
+            isinstance(quantum, int)
+            and not isinstance(quantum, bool)
+            and quantum > 0
+            and rate > 0
+        ):
+            return max(10.0, min(200.0, round(quantum / rate * 1000.0, 1)))
+        return 25.0
 
     async def write_pcm(self, data: bytes) -> None:
         epoch = self._clear_epoch
@@ -299,7 +331,9 @@ class PipeWireSendspinOutput:
             if not self._valid():
                 self._fail("disconnected")
                 return
-            scaled = scale_pcm(data, self._bit_depth, self._volume, self._muted)
+            scaled = scale_pcm(
+                data, self._bit_depth, self._volume * self._duck_factor, self._muted
+            )
             if (
                 self._clear_epoch != epoch
                 or self._closed
@@ -317,6 +351,10 @@ class PipeWireSendspinOutput:
     def set_volume(self, volume: float) -> float:
         self._volume = max(0.0, min(1.0, float(volume)))
         return self._volume
+
+    def set_duck(self, factor: float) -> float:
+        self._duck_factor = max(0.0, min(1.0, float(factor)))
+        return self._duck_factor
 
     def set_mute(self, muted: bool) -> bool:
         self._muted = bool(muted)
@@ -367,6 +405,7 @@ class PipeWireSendspinOutput:
     async def stop(self) -> bool:
         self._clear_epoch += 1
         self._closed = True
+        self._duck_factor = 1.0
         async with self._io_lock:
             confirmed = await self._stop_process()
             if confirmed:

@@ -17,7 +17,7 @@ from yarl import URL
 from .ble import BleProxy
 from .bluez import SINK, BlueZ
 from .devices import DeviceManager
-from .ledger import Fault, require
+from .ledger import Fault, require, uuid
 from .maintenance import Maintenance
 from .proxy import Proxy
 from .runtime import Database, Runtime, Session
@@ -206,6 +206,8 @@ class Control:
                 transport=runtime.sendspin_transport,
                 output_factory=runtime.sendspin_audio,
                 proxy_provider=lambda: self.proxy,
+                output_delay=runtime.output_delay,
+                audio_provider=lambda: self.runtime.audio,
                 has_session=lambda: bool(self.session and self.session.token_hash),
                 has_subscribers=lambda: bool(
                     self.queues
@@ -452,7 +454,9 @@ class Control:
             if self.proxy and self.proxy.finite_device_valid:
                 capabilities.append("finite_headset_resume")
         if self.sendspin:
-            capabilities.extend(["sendspin", "sendspin_pairing"])
+            capabilities.extend(["sendspin", "sendspin_pairing", "sendspin_artwork"])
+            if self.sendspin.can_local_announce():
+                capabilities.append("sendspin_local_announce")
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
@@ -817,6 +821,21 @@ class Control:
                 return web.json_response(result, headers={"Cache-Control": "no-store"})
             if r.path == "/v1/sendspin/state":
                 return web.json_response(self.sendspin.state())
+            if (
+                r.method == "GET"
+                and r.path.startswith("/v1/sendspin/speakers/")
+                and r.path.endswith("/artwork")
+            ):
+                sid = uuid(r.match_info["id"])
+                artwork = self.sendspin.get_artwork(sid)
+                if artwork is None:
+                    return error(404, "not_found")
+                data, ctype = artwork
+                return web.Response(
+                    body=data,
+                    content_type=ctype,
+                    headers={"Cache-Control": "no-store"},
+                )
             if r.path.startswith("/v1/sendspin/requests/") and r.path.endswith(
                 "/reject"
             ):
@@ -1119,6 +1138,11 @@ class Control:
             "/v1/sendspin/requests/{request_id}/reject", self.sendspin_http
         )
         app.router.add_post("/v1/sendspin/speakers/{id}/pairing", self.sendspin_http)
+        app.router.add_get(
+            "/v1/sendspin/speakers/{id}/artwork",
+            self.sendspin_http,
+            allow_head=False,
+        )
         app.router.add_post("/v1/sendspin/speakers/{id}/commands", self.sendspin_http)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)

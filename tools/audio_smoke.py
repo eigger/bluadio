@@ -633,6 +633,46 @@ async def scenarios(lab):
     await service(lab, base)
     print("ok service releases the lease after a natural end and a denied source")
 
+    from bluadio.sendspin_audio import PipeWireSendspinOutput
+
+    ss_out = PipeWireSendspinOutput(lambda a: ADAPTER)
+    ss_errors = []
+    mark = len(lab.seen)
+    pcm_chunk = tone(0.1)[44:]
+    await ss_out.start(
+        "adapter",
+        SPEAKERS["A"],
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+        valid=lambda: True,
+        on_error=ss_errors.append,
+    )
+    feeding = True
+
+    async def feed_pcm():
+        while feeding:
+            await ss_out.write_pcm(pcm_chunk)
+            await asyncio.sleep(0.05)
+
+    feed_task = asyncio.create_task(feed_pcm())
+    try:
+        assert ss_out.set_duck(0.2) == 0.2
+        await player.play_overlay(
+            "A",
+            "adapter",
+            SPEAKERS["A"],
+            {"url": base + "/short", "volume": 1.0, "muted": False},
+            lambda: True,
+        )
+        assert ss_out.set_duck(1.0) == 1.0
+        assert ss_out.is_running() and not ss_errors
+        assert lab.targets(mark) == {"bluez_output.A.1"}, lab.targets(mark)
+    finally:
+        feeding = False
+        await asyncio.gather(feed_task, return_exceptions=True)
+        assert await ss_out.stop()
+    await finish()
+    print("ok Sendspin local announce mixing and ducking on sink A only")
+
     await lab.sink("B", 1)
     p = await asyncio.create_subprocess_exec(
         sys.executable,

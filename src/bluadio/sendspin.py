@@ -15,7 +15,9 @@ Enforces:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -47,8 +49,26 @@ MIN_PREEMPT_LEAD_MS = 600.0
 MIN_LINK_VERIFY_LEAD_MS = 50.0
 APPROVAL_TIMEOUT_S = 4.0
 DEFAULT_OUTPUT_DELAY_MS = 50.0
+PIPEWIRE_BASE_DELAY_MS = 25.0
+WIRED_OUTPUT_DELAY_MS = 25.0
+MAX_OUTPUT_DELAY_MS = 2000.0
+MIN_REQUIRED_LEAD_TIME_MS = 800.0
+MAX_REQUIRED_LEAD_TIME_MS = 3000.0
+ECHO_SUPPRESS_WINDOW_S = 2.0
+MAX_ARTWORK_BYTES = 1024 * 1024
 RECONNECT_BASE_S = 1.0
 RECONNECT_MAX_S = 60.0
+
+
+def _detect_image_type(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    return None
+
 
 GROUP_COMMANDS = (
     "play",
@@ -134,10 +154,19 @@ class _SpeakerSession:
     controller_active: bool = False
     supported_commands: list[str] = field(default_factory=list)
     metadata: dict | None = None
+    artwork_bytes: bytes | None = field(default=None, repr=False)
+    artwork_content_type: str | None = None
+    artwork_hash: str | None = None
     volume: float = 0.5
     muted: bool = False
     last_sent_volume: int | None = None
+    last_sent_volume_until: float = 0.0
     last_sent_muted: bool | None = None
+    last_sent_muted_until: float = 0.0
+    reported_lead_time_ms: float | None = None
+    announcing: bool = False
+    announce_task: asyncio.Task | None = None
+    announce_epoch: int = 0
     failure_reason: str | None = None
     draining_until_end: bool = False
     writer_task: asyncio.Task | None = None
@@ -175,6 +204,13 @@ class _SpeakerSession:
         finally:
             self.write_timeout = None
 
+    def invalidate_announcement(self) -> None:
+        """Invalidate delayed requests too, even when a clear keeps the same lease."""
+        self.announce_epoch += 1
+        task = self.announce_task
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
+
     def request_output_clear(self) -> None:
         self.pending_output_clear_epoch += 1
         self.latest_output_ts = None
@@ -199,6 +235,8 @@ class SendspinManager:
         is_maintenance: Callable[[], bool],
         has_session: Callable[[], bool] | None = None,
         audio_input_busy: Callable[[str], bool] | None = None,
+        output_delay: Callable[[str, str], dict | None] | None = None,
+        audio_provider: Callable[[], Any] | None = None,
         epoch: str = "",
     ) -> None:
         self._db = db
@@ -206,6 +244,8 @@ class SendspinManager:
         self._transport = transport
         self._output_factory = output_factory
         self._proxy_provider = proxy_provider
+        self._output_delay = output_delay
+        self._audio_provider = audio_provider
         self._has_subscribers = has_subscribers
         self._has_session = has_session or (lambda: True)
         self._is_maintenance = is_maintenance
@@ -326,10 +366,104 @@ class SendspinManager:
                 return lease
         return None
 
+    def can_local_announce(self) -> bool:
+        if self._audio_provider is None:
+            return False
+        audio = self._audio_provider()
+        return (
+            audio is not None
+            and callable(getattr(audio, "play_overlay", None))
+            and bool(getattr(audio, "can_overlay", True))
+        )
+
+    def is_announcing(self, sid: str) -> bool:
+        sess = self._sessions.get(sid)
+        return bool(sess is not None and sess.announcing)
+
+    def get_artwork(self, sid: str) -> tuple[bytes, str] | None:
+        sess = self._sessions.get(sid)
+        if (
+            sess is None
+            or not sess.artwork_bytes
+            or not sess.artwork_content_type
+            or not sess.artwork_hash
+        ):
+            return None
+        return sess.artwork_bytes, sess.artwork_content_type
+
+    def _clear_artwork(self, sess: _SpeakerSession) -> bool:
+        had = sess.artwork_hash is not None or sess.artwork_bytes is not None
+        sess.artwork_bytes = None
+        sess.artwork_content_type = None
+        sess.artwork_hash = None
+        return had
+
+    def _measure_output_delay(self, sid: str) -> tuple[float, str]:
+        sess = self._sessions.get(sid)
+        found = self._route_for(sid)
+        if found is not None:
+            route, address = found
+            adapter_id = str(route.get("adapter_id", ""))
+            if adapter_id.startswith("pw-"):
+                if sess is not None and sess.output is not None:
+                    raw_out = sess.output.output_delay_ms()
+                    if (
+                        isinstance(raw_out, (int, float))
+                        and not isinstance(raw_out, bool)
+                        and math.isfinite(raw_out)
+                        and 10.0 <= float(raw_out) <= 200.0
+                    ):
+                        return float(raw_out), "pipewire_estimated"
+                return WIRED_OUTPUT_DELAY_MS, "pipewire_estimated"
+            if self._output_delay is not None:
+                info = self._output_delay(adapter_id, address)
+                if isinstance(info, dict) and info.get("reporting") == "available":
+                    raw = info.get("current_ms")
+                    if (
+                        isinstance(raw, (int, float))
+                        and not isinstance(raw, bool)
+                        and math.isfinite(raw)
+                        and 0.0 <= float(raw) <= MAX_OUTPUT_DELAY_MS
+                    ):
+                        total = min(
+                            MAX_OUTPUT_DELAY_MS,
+                            round(PIPEWIRE_BASE_DELAY_MS + float(raw), 1),
+                        )
+                        return total, "a2dp_reported"
+        if sess is not None and sess.output is not None:
+            raw_out = sess.output.output_delay_ms()
+            if (
+                isinstance(raw_out, (int, float))
+                and not isinstance(raw_out, bool)
+                and math.isfinite(raw_out)
+                and 0.0 <= float(raw_out) <= MAX_OUTPUT_DELAY_MS
+            ):
+                return float(raw_out), "default_fallback"
+        return DEFAULT_OUTPUT_DELAY_MS, "default_fallback"
+
     def _output_delay_ms(self, sess: _SpeakerSession) -> float:
-        if sess.output is not None:
-            return float(sess.output.output_delay_ms())
-        return DEFAULT_OUTPUT_DELAY_MS
+        return self._measure_output_delay(sess.speaker_id)[0]
+
+    def _sync_lead_time(self, sid: str) -> None:
+        if self._transport is None:
+            return
+        sess = self._sessions.get(sid)
+        if sess is None or not sess.connected_to_server:
+            return
+        setter = getattr(self._transport, "set_required_lead_time_ms", None)
+        if not callable(setter):
+            return
+        delay_ms, _ = self._measure_output_delay(sid)
+        target = max(
+            MIN_REQUIRED_LEAD_TIME_MS,
+            min(MAX_REQUIRED_LEAD_TIME_MS, round(600.0 + delay_ms + 150.0, 1)),
+        )
+        if (
+            sess.reported_lead_time_ms is None
+            or abs(target - sess.reported_lead_time_ms) >= 5.0
+        ):
+            if setter(sid, target) is not False:
+                sess.reported_lead_time_ms = target
 
     def _pending_disables_or_changes_speaker(self, sid: str) -> bool:
         if sid in self._pending_teardown:
@@ -520,6 +654,7 @@ class SendspinManager:
             pending["expires_in_s"] = max(
                 0.0, round(sess.pending_request["deadline"] - self._clock(), 3)
             )
+        delay_ms, delay_source = self._measure_output_delay(sid)
         return {
             "speaker_id": sid,
             "client_id": sess.client_id,
@@ -542,6 +677,11 @@ class SendspinManager:
             "controller_active": sess.controller_active,
             "supported_commands": list(sess.supported_commands),
             "metadata": dict(sess.metadata) if sess.metadata else None,
+            "artwork_hash": sess.artwork_hash,
+            "output_delay_ms": delay_ms,
+            "output_delay_source": delay_source,
+            "announcing": sess.announcing,
+            "announce_epoch": sess.announce_epoch,
             "volume": sess.volume,
             "muted": sess.muted,
             "failure_reason": sess.failure_reason,
@@ -934,10 +1074,12 @@ class SendspinManager:
         sess.connection_epoch = str(uuid4())
         sess.report_rejection = False
         sess.available_reported = None
+        sess.reported_lead_time_ms = None
         sess.reconnect_backoff_s = RECONNECT_BASE_S
         sess.reconnect_at = 0.0
         if sess.failure_reason in ("server_connect_failed", "server_disconnected"):
             sess.failure_reason = None
+        self._sync_lead_time(sid)
         await self._push_availability(sid, force=True)
         self._emit(
             "sendspin.state_changed",
@@ -967,6 +1109,8 @@ class SendspinManager:
             ),
             "group_update": lambda data: self._on_group_update(sid, data),
             "metadata": lambda data: self._on_metadata(sid, data),
+            "artwork": lambda ch, payload: self._on_artwork(sid, ch, payload),
+            "artwork_clear": lambda: self._on_artwork_clear(sid),
             "controller_state": lambda data: self._on_controller_state(sid, data),
             "server_command": lambda data: self._on_server_command(sid, data),
             "disconnect": lambda: self._on_disconnect(sid),
@@ -1053,8 +1197,10 @@ class SendspinManager:
         if sess.report_rejection:
             return
         sess.ending = False
+        self._sync_lead_time(sid)
         # Already playing under a Sendspin lease: in-place format change, no preemption.
         if sess.state == "playing" and sess.active_lease is not None:
+            sess.invalidate_announcement()
             sess.audio_format = {"codec": "pcm", **audio_format}
             sess.stream_generation += 1
             self._clear_active_buffer(sess, None)
@@ -1090,6 +1236,13 @@ class SendspinManager:
                 invalidates_pending = not kept or (
                     isinstance(first_ts, int) and from_timestamp_us <= first_ts
                 )
+        if sess.state == "playing":
+            sess.invalidate_announcement()
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
         if invalidates_pending:
             sess.pending_request = None
             sess.stream_generation += 1
@@ -1123,11 +1276,13 @@ class SendspinManager:
             return
         if sess.active_lease is not None:
             if sess.state == "playing" and not sess.ending:
+                sess.invalidate_announcement()
                 sess.ending = True
                 sess.active_buffer_event.set()
         else:
             sess.state = "idle"
             sess.metadata = None
+            self._clear_artwork(sess)
 
     def _on_audio_chunk(
         self, sid: str, server_timestamp_us: int, payload: bytes, audio_format: dict
@@ -1293,6 +1448,7 @@ class SendspinManager:
         sess.server_playback_state = pb if isinstance(pb, str) else None
         if sess.server_playback_state == "stopped":
             sess.metadata = None
+            self._clear_artwork(sess)
         self._emit(
             "sendspin.state_changed",
             self._public_speaker_state(sid),
@@ -1303,6 +1459,7 @@ class SendspinManager:
         sess = self._session(sid)
         if data is None:
             sess.metadata = None
+            self._clear_artwork(sess)
         else:
             sess.metadata = {
                 "timestamp": data.get("timestamp"),
@@ -1318,6 +1475,48 @@ class SendspinManager:
             self._public_speaker_state(sid),
             speaker_id=sid,
         )
+
+    def _on_artwork(self, sid: str, channel: int, payload: bytes) -> None:
+        if channel != 0:
+            return
+        sess = self._session(sid)
+        if not payload:
+            if self._clear_artwork(sess):
+                self._emit(
+                    "sendspin.state_changed",
+                    self._public_speaker_state(sid),
+                    speaker_id=sid,
+                )
+            return
+        if (
+            not isinstance(payload, (bytes, bytearray))
+            or len(payload) > MAX_ARTWORK_BYTES
+        ):
+            return
+        raw = bytes(payload)
+        ctype = _detect_image_type(raw)
+        if ctype is None:
+            return
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        if digest == sess.artwork_hash and ctype == sess.artwork_content_type:
+            return
+        sess.artwork_bytes = raw
+        sess.artwork_content_type = ctype
+        sess.artwork_hash = digest
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+
+    def _on_artwork_clear(self, sid: str) -> None:
+        sess = self._session(sid)
+        if self._clear_artwork(sess):
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
 
     def _on_controller_state(self, sid: str, data: dict | None) -> None:
         sess = self._session(sid)
@@ -1346,8 +1545,11 @@ class SendspinManager:
                 and 0 <= raw <= 100
             ):
                 vol_int = int(round(raw))
-                if sess.last_sent_volume == vol_int:
-                    sess.last_sent_volume = None
+                expected = sess.last_sent_volume
+                until = sess.last_sent_volume_until
+                sess.last_sent_volume = None
+                sess.last_sent_volume_until = 0.0
+                if expected == vol_int and self._clock() <= until:
                     return
                 sess.volume = round(vol_int / 100.0, 4)
                 if sess.output is not None:
@@ -1360,9 +1562,14 @@ class SendspinManager:
         elif cmd == "mute":
             raw = data.get("mute")
             if type(raw) is bool:
-                if sess.last_sent_muted == raw:
-                    sess.last_sent_muted = None
+                expected_muted = sess.last_sent_muted
+                until = sess.last_sent_muted_until
+                sess.last_sent_muted = None
+                sess.last_sent_muted_until = 0.0
+                if expected_muted is raw and self._clock() <= until:
                     return
+                if raw:
+                    sess.invalidate_announcement()
                 sess.muted = raw
                 if sess.output is not None:
                     sess.muted = sess.output.set_mute(sess.muted)
@@ -1379,11 +1586,18 @@ class SendspinManager:
         sess.connected_server_id = None
         sess.connected_route_id = None
         sess.available_reported = None
+        sess.reported_lead_time_ms = None
+        sess.last_sent_volume = None
+        sess.last_sent_volume_until = 0.0
+        sess.last_sent_muted = None
+        sess.last_sent_muted_until = 0.0
         sess.metadata = None
+        self._clear_artwork(sess)
         sess.server_playback_state = None
         sess.group_scope = "unknown"
         sess.controller_active = False
         sess.supported_commands = []
+        sess.invalidate_announcement()
         if self._can_connect_speaker(sid):
             sess.reconnect_at = self._clock() + sess.reconnect_backoff_s
         self._cancel_pending(sess, reason="server_disconnected")
@@ -1457,6 +1671,8 @@ class SendspinManager:
         if not self._enabled or not cfg or not cfg.get("enabled"):
             raise Fault("preemption_blocked", 409)
         sess = self._session(sid)
+        if sess.announcing:
+            raise Fault("preemption_blocked", 409)
         if target_source == "mpv":
             if not cfg.get("allow_ha_preempt_sendspin"):
                 raise Fault("preemption_blocked", 409)
@@ -1696,20 +1912,38 @@ class SendspinManager:
         sess.active_buffer_closed = True
         self._clear_active_buffer(sess, None)
         sess.pending_request = None
+        sess.invalidate_announcement()
+        if sess.announce_task is not None and not sess.announce_task.done():
+            await asyncio.gather(sess.announce_task, return_exceptions=True)
+        sess.announce_task = None
+        overlay_ok = True
+        audio = self._audio_provider() if self._audio_provider else None
+        stop_overlay = getattr(audio, "stop_overlay", None)
+        if callable(stop_overlay):
+            try:
+                overlay_ok = bool(await stop_overlay(sid))
+            except Exception:
+                overlay_ok = False
         if sess.writer_task is not None and not sess.writer_task.done():
             sess.writer_task.cancel()
             await asyncio.gather(sess.writer_task, return_exceptions=True)
         sess.writer_task = None
-        confirmed = True
+        output_ok = True
         if sess.output is not None:
-            confirmed = await sess.output.stop()
-            if confirmed:
+            try:
+                output_ok = bool(await sess.output.stop())
+            except Exception:
+                output_ok = False
+            if output_ok:
                 sess.output = None
+        confirmed = overlay_ok and output_ok
         if confirmed:
             sess.active_lease = None
             sess.state = "idle"
             sess.draining_until_end = False
+            sess.announcing = False
             sess.metadata = None
+            self._clear_artwork(sess)
             await self._push_availability(sid, force=True)
             self._emit(
                 "sendspin.state_changed",
@@ -1777,7 +2011,16 @@ class SendspinManager:
         sess.volume = round(level, 4)
         vol_int = max(0, min(100, round(sess.volume * 100)))
         sess.last_sent_volume = vol_int
-        await self._push_availability(sid, force=True)
+        sess.last_sent_volume_until = self._clock() + ECHO_SUPPRESS_WINDOW_S
+        try:
+            await self._push_availability(sid, force=True)
+        except BaseException:
+            sess.last_sent_volume = None
+            sess.last_sent_volume_until = 0.0
+            raise
+        if not sess.connected_to_server or sess.available_reported is None:
+            sess.last_sent_volume = None
+            sess.last_sent_volume_until = 0.0
         self._emit(
             "sendspin.state_changed",
             self._public_speaker_state(sid),
@@ -1793,14 +2036,132 @@ class SendspinManager:
         if sess.output is not None:
             muted = sess.output.set_mute(muted)
         sess.muted = muted
+        if muted:
+            sess.invalidate_announcement()
         sess.last_sent_muted = muted
-        await self._push_availability(sid, force=True)
+        sess.last_sent_muted_until = self._clock() + ECHO_SUPPRESS_WINDOW_S
+        try:
+            await self._push_availability(sid, force=True)
+        except BaseException:
+            sess.last_sent_muted = None
+            sess.last_sent_muted_until = 0.0
+            raise
+        if not sess.connected_to_server or sess.available_reported is None:
+            sess.last_sent_muted = None
+            sess.last_sent_muted_until = 0.0
         self._emit(
             "sendspin.state_changed",
             self._public_speaker_state(sid),
             speaker_id=sid,
         )
         return {"volume": sess.volume, "muted": sess.muted}
+
+    async def announce(self, lease: dict, args: dict) -> dict:
+        """Duck active Sendspin PCM output and mix a local mpv announcement overlay."""
+        sid = lease["speaker_id"]
+        lid = lease["lease_id"]
+        sess = self._session(sid)
+        require(self.can_local_announce(), "unsupported_feature", 409)
+        require(
+            args.get("lease_id") == lid
+            and type(args.get("generation")) is int
+            and args["generation"] == lease["generation"]
+            and type(args.get("stream_generation")) is int
+            and args["stream_generation"] == sess.stream_generation
+            and type(args.get("announce_epoch")) is int
+            and args["announce_epoch"] == sess.announce_epoch
+            and not sess.muted
+            and not sess.ending,
+            "lease_expired",
+            409,
+        )
+        require(not sess.announcing, "busy", 409)
+        output = sess.output
+        require(
+            sess.active_lease is not None
+            and sess.active_lease["lease_id"] == lid
+            and output is not None
+            and output.is_running()
+            and not sess.draining_until_end,
+            "playback_failed",
+            409,
+        )
+        found = self._route_for(sid)
+        require(found is not None, "route_missing", 409)
+        assert found is not None
+        route, address = found
+        adapter = str(route["adapter_id"])
+        proxy = self._proxy_provider()
+        audio = self._audio_provider() if self._audio_provider else None
+        require(proxy is not None and audio is not None, "unsupported_feature", 409)
+        assert audio is not None
+
+        url = args["url"]
+        ann_vol = float(args.get("announcement_volume", sess.volume))
+        duck_ratio = float(args.get("duck_ratio", 0.2))
+        fade_ms = int(args.get("fade_ms", 300))
+
+        def valid() -> bool:
+            return (
+                proxy is not None
+                and proxy.book.valid(lid)
+                and sess.active_lease is not None
+                and sess.active_lease["lease_id"] == lid
+                and sess.active_lease["generation"] == args["generation"]
+                and sess.stream_generation == args["stream_generation"]
+                and sess.announce_epoch == args["announce_epoch"]
+                and not sess.muted
+                and not sess.ending
+                and sess.output is output
+                and not sess.draining_until_end
+            )
+
+        def set_duck(level: float) -> None:
+            setter = getattr(output, "set_duck", None)
+            if callable(setter):
+                setter(level)
+
+        async def ramp(start: float, end: float) -> None:
+            steps = max(1, fade_ms // 25)
+            for step in range(1, steps + 1):
+                if fade_ms:
+                    await asyncio.sleep(fade_ms / steps / 1000.0)
+                if not valid():
+                    return
+                val = end if step == steps else start + (end - start) * step / steps
+                set_duck(val)
+
+        sess.announcing = True
+        sess.announce_task = asyncio.current_task()
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+        result: dict = {}
+        try:
+            await ramp(1.0, duck_ratio)
+            require(valid(), "lease_expired", 409)
+            result = await audio.play_overlay(
+                sid,
+                adapter,
+                address,
+                {"url": url, "volume": ann_vol, "muted": sess.muted},
+                valid,
+            )
+            if valid():
+                await ramp(duck_ratio, 1.0)
+        finally:
+            set_duck(1.0)
+            sess.announcing = False
+            if sess.announce_task is asyncio.current_task():
+                sess.announce_task = None
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
+        return {"status": "finished", "result": result}
 
     async def command(self, sid: str, body: dict) -> dict:
         uuid(sid)
@@ -1817,6 +2178,33 @@ class SendspinManager:
         if cmd == "mute_set":
             require(type(body.get("muted")) is bool)
             return await self.set_mute(lease, body)
+        if cmd == "announce":
+            url = body.get("url")
+            require(isinstance(url, str) and bool(url.strip()))
+            if "announcement_volume" in body:
+                v = body["announcement_volume"]
+                require(type(v) in (int, float) and 0 <= v <= 1)
+            if "duck_ratio" in body:
+                d = body["duck_ratio"]
+                require(type(d) in (int, float) and 0 <= d <= 1)
+            if "fade_ms" in body:
+                f = body["fade_ms"]
+                require(type(f) is int and 0 <= f <= 2000)
+            # Keep cancellation of the overlay separate from the HTTP handler.
+            task = asyncio.create_task(self.announce(lease, body))
+            try:
+                return await task
+            except TimeoutError:
+                raise Fault(
+                    "playback_failed",
+                    504,
+                    recovery="Check the speaker before starting another announcement.",
+                ) from None
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+                raise Fault("lease_expired", 409) from None
         if cmd in GROUP_COMMANDS:
             sess = self._session(sid)
             if (
@@ -1851,17 +2239,39 @@ class SendspinManager:
         sess = self._sessions.get(sid)
         if sess is not None:
             self._cancel_pending(sess)
+            sess.invalidate_announcement()
+            if sess.announce_task is not None and not sess.announce_task.done():
+                await asyncio.gather(sess.announce_task, return_exceptions=True)
+            sess.announce_task = None
+            audio = self._audio_provider() if self._audio_provider else None
+            stop_overlay = getattr(audio, "stop_overlay", None)
+            if callable(stop_overlay):
+                try:
+                    output_ok = bool(await stop_overlay(sid)) and output_ok
+                except Exception:
+                    output_ok = False
             if release_lease and sess.active_lease is not None:
                 proxy = self._proxy_provider()
                 if proxy is not None:
                     proxy.release(sess.active_lease)
-                output_ok = await self.stop_lease(sess.active_lease)
+                output_ok = bool(await self.stop_lease(sess.active_lease)) and output_ok
             elif sess.output is not None:
-                output_ok = await sess.output.stop()
-                if output_ok:
+                try:
+                    stopped = bool(await sess.output.stop())
+                except Exception:
+                    stopped = False
+                output_ok = stopped and output_ok
+                if stopped:
                     sess.output = None
             sess.available_reported = None
+            sess.reported_lead_time_ms = None
+            sess.last_sent_volume = None
+            sess.last_sent_volume_until = 0.0
+            sess.last_sent_muted = None
+            sess.last_sent_muted_until = 0.0
+            sess.announcing = False
             sess.metadata = None
+            self._clear_artwork(sess)
         transport_ok = True
         if self._transport is not None:
             await self._transport.disconnect(sid)
@@ -1963,15 +2373,13 @@ class SendspinManager:
                 self._reconnect_tasks[sid] = asyncio.create_task(
                     self._reconnect_speaker(sid)
                 )
-            elif (
-                sess.connected_to_server
-                and not sess.availability_lock.locked()
-                and (
+            elif sess.connected_to_server:
+                self._sync_lead_time(sid)
+                if not sess.availability_lock.locked() and (
                     sess.report_rejection
                     or sess.available_reported != self._compute_available(sid)
-                )
-            ):
-                asyncio.create_task(self._push_availability(sid))
+                ):
+                    asyncio.create_task(self._push_availability(sid))
 
     async def on_session_change(self, *, authorized: bool) -> None:
         if not authorized:

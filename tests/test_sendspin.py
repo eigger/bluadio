@@ -2714,3 +2714,483 @@ async def test_tick_during_server_switch_cannot_cancel_replacement(tmp_path):
     assert transport.connected[SID]["server_id"] == "new"
     await manager.stop()
     db.db.close()
+
+
+async def test_volume_and_mute_echo_suppression_window(tmp_path):
+    """Stale echo markers must never swallow subsequent server volume/mute commands."""
+    ctrl, db, _, _, transport, _, now = _make_control(tmp_path)
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    await manager.apply_config(_server_config("ma"))
+    cbs = transport.callbacks[SID]
+    sess = manager._session(SID)
+    lease = {"speaker_id": SID, "lease_id": str(uuid4()), "source": "sendspin"}
+
+    # 1. HA sets 20% -> server sets 80% -> server sets 20% -> must end at 20%.
+    await manager.set_volume(lease, {"volume": 0.2})
+    assert sess.volume == 0.2
+    cbs["server_command"]({"command": "volume", "volume": 80})
+    assert sess.volume == 0.8
+    cbs["server_command"]({"command": "volume", "volume": 20})
+    assert sess.volume == 0.2
+
+    # 2. Immediate server echo of HA's 20% within window is suppressed.
+    events = []
+    orig_emit = manager._emit
+    manager._emit = lambda kind, data, speaker_id=None: (
+        events.append((kind, data)),
+        orig_emit(kind, data, speaker_id=speaker_id),
+    )[1]
+    await manager.set_volume(lease, {"volume": 0.35})
+    events.clear()
+    cbs["server_command"]({"command": "volume", "volume": 35})
+    assert not events
+    assert sess.volume == 0.35
+
+    # 3. After ECHO_SUPPRESS_WINDOW_S expires, same value from server is processed.
+    await manager.set_volume(lease, {"volume": 0.4})
+    events.clear()
+    now[0] += 3.0
+    cbs["server_command"]({"command": "volume", "volume": 40})
+    assert events
+    assert sess.volume == 0.4
+
+    # 4. HA mutes -> server unmutes -> server mutes again -> must end muted.
+    await manager.set_mute(lease, {"muted": True})
+    assert sess.muted is True
+    cbs["server_command"]({"command": "mute", "mute": False})
+    assert sess.muted is False
+    cbs["server_command"]({"command": "mute", "mute": True})
+    assert sess.muted is True
+
+    await manager.stop()
+    db.db.close()
+
+
+async def test_output_delay_measurement_and_lead_time_sync(tmp_path):
+    """BlueZ A2DP delay reporting adjusts scheduling and required_lead_time_ms."""
+    ctrl, db, _, _, transport, _, _ = _make_control(tmp_path)
+    lead_updates = []
+    transport.set_required_lead_time_ms = lambda sid, ms: lead_updates.append((sid, ms))
+    delay_info = [{"reporting": "available", "current_ms": 180.0}]
+    ctrl.sendspin._output_delay = lambda _adapter, _addr: delay_info[0]
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    await manager.apply_config(_server_config("ma"))
+
+    state = manager.state()["speakers"][0]
+    assert state["output_delay_ms"] == 205.0
+    assert state["output_delay_source"] == "a2dp_reported"
+    assert lead_updates[-1] == (SID, 955.0)
+
+    # Unavailable / malformed / negative / excessive delay falls back to 50 ms.
+    for bad in (
+        None,
+        {"reporting": "unavailable", "current_ms": 180.0},
+        {"reporting": "available", "current_ms": -5.0},
+        {"reporting": "available", "current_ms": 5000.0},
+        {"reporting": "available", "current_ms": True},
+        {"reporting": "available", "current_ms": float("nan")},
+    ):
+        delay_info[0] = bad
+        state = manager.state()["speakers"][0]
+        assert state["output_delay_ms"] == 50.0
+        assert state["output_delay_source"] == "default_fallback"
+
+    # Wired route uses pipewire_estimated (25 ms default).
+    with db.db:
+        row = db.db.execute("SELECT body FROM routes WHERE sid=?", (SID,)).fetchone()
+        body = json.loads(row[0])
+        body["adapter_id"] = "pw-wired-demo"
+        db.db.execute("UPDATE routes SET body=? WHERE sid=?", (json.dumps(body), SID))
+    state = manager.state()["speakers"][0]
+    assert state["output_delay_ms"] == 25.0
+    assert state["output_delay_source"] == "pipewire_estimated"
+
+    await manager.stop()
+    db.db.close()
+
+
+async def test_local_announce_duck_restore_and_guards(tmp_path):
+    """Local announce ducks PCM output, plays overlay, restores on success/error."""
+    ctrl, db, _, _, transport, outputs, _ = _make_control(tmp_path)
+    overlay_calls = []
+    overlay_mode = ["ok"]
+    overlay_started = asyncio.Event()
+    overlay_release = asyncio.Event()
+
+    class OverlayAudio(FakeAudio):
+        async def play_overlay(self, sid, adapter, address, args, valid):
+            overlay_calls.append((sid, adapter, address, dict(args)))
+            overlay_started.set()
+            if overlay_mode[0] == "block":
+                await overlay_release.wait()
+            if overlay_mode[0] == "fail":
+                raise Fault("playback_failed", 409)
+            return {"ended": True}
+
+        async def stop_overlay(self, sid):
+            overlay_release.set()
+            return True
+
+    overlay_audio = OverlayAudio()
+    ctrl.sendspin._audio_provider = lambda: overlay_audio
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    assert manager.can_local_announce()
+    assert "sendspin_local_announce" in ctrl.state()["capabilities"]
+    await manager.apply_config(_server_config("ma"))
+
+    # Acquire a live Sendspin lease.
+    cbs = transport.callbacks[SID]
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x01\x00" * 16,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    req_id = manager.state()["speakers"][0]["pending_request"]["request_id"]
+    lease_body = {
+        "controller_id": CONTROLLER,
+        "bridge_id": db.identity(),
+        "speaker_id": SID,
+        "device_key": KEY,
+        "adapter_id": ADAPTER,
+        "lease_id": str(uuid4()),
+        "generation": 2,
+        "purpose": "playback",
+        "route_id": ROUTE,
+        "request_id": str(uuid4()),
+        "source": "sendspin",
+        "source_request_id": req_id,
+    }
+    ctrl.proxy.acquire(lease_body, CONTROLLER)
+    await asyncio.sleep(0.02)
+    out = outputs[-1]
+    duck_history = []
+    out.set_duck = lambda f: (duck_history.append(f), f)[1]
+
+    sess = manager._sessions[SID]
+    target = {
+        "lease_id": lease_body["lease_id"],
+        "generation": 2,
+        "stream_generation": sess.stream_generation,
+        "announce_epoch": sess.announce_epoch,
+    }
+    for field in target:
+        stale = {
+            **target,
+            field: 99,
+            "command": "announce",
+            "url": "https://ha.example/old",
+        }
+        with pytest.raises(Fault) as denied:
+            await manager.command(SID, stale)
+        assert denied.value.code == "lease_expired"
+    assert not overlay_calls
+
+    # User changes volume during ducking; base volume updates independently.
+    res = await manager.command(
+        SID,
+        {
+            **target,
+            "command": "announce",
+            "url": "https://ha.example/tts.mp3",
+            "announcement_volume": 0.9,
+            "duck_ratio": 0.25,
+            "fade_ms": 0,
+        },
+    )
+    assert res["status"] == "finished"
+    assert duck_history[0] == 0.25
+    assert duck_history[-1] == 1.0
+    assert overlay_calls[-1][3]["volume"] == 0.9
+    assert not manager.is_announcing(SID)
+
+    # Error inside overlay still restores duck_factor to 1.0.
+    duck_history.clear()
+    overlay_mode[0] = "fail"
+    with pytest.raises(Fault) as exc:
+        await manager.command(
+            SID,
+            {
+                **target,
+                "command": "announce",
+                "url": "https://ha.example/fail.mp3",
+                "duck_ratio": 0.1,
+                "fade_ms": 0,
+            },
+        )
+    assert exc.value.code == "playback_failed"
+    assert duck_history[-1] == 1.0
+    assert not manager.is_announcing(SID)
+
+    # Concurrent announce is rejected with 409 busy.
+    overlay_mode[0] = "block"
+    overlay_started.clear()
+    overlay_release.clear()
+    task = asyncio.create_task(
+        manager.command(
+            SID,
+            {
+                **target,
+                "command": "announce",
+                "url": "https://ha.example/slow.mp3",
+                "fade_ms": 0,
+            },
+        )
+    )
+    await asyncio.wait_for(overlay_started.wait(), 2)
+    assert manager.is_announcing(SID)
+    with pytest.raises(Fault) as busy_exc:
+        await manager.command(
+            SID,
+            {
+                **target,
+                "command": "announce",
+                "url": "https://ha.example/dup.mp3",
+                "fade_ms": 0,
+            },
+        )
+    assert busy_exc.value.code == "busy"
+    overlay_release.set()
+    await task
+
+    for trigger in ("ha_mute", "server_mute", "clear", "restart"):
+        overlay_started.clear()
+        overlay_release.clear()
+        request = {
+            **target,
+            "command": "announce",
+            "url": "https://ha.example/slow",
+            "fade_ms": 0,
+        }
+        active = asyncio.create_task(manager.command(SID, request))
+        await asyncio.wait_for(overlay_started.wait(), 2)
+        if trigger == "ha_mute":
+            await manager.set_mute(lease_body, {"muted": True})
+        elif trigger == "server_mute":
+            cbs["server_command"]({"command": "mute", "mute": True})
+        elif trigger == "clear":
+            cbs["stream_clear"](None)
+        else:
+            cbs["stream_start"](
+                {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+            )
+        with pytest.raises(Fault) as cancelled:
+            await asyncio.wait_for(active, 1)
+        assert cancelled.value.code == "lease_expired"
+        assert not manager.is_announcing(SID)
+        assert duck_history[-1] == 1.0
+        if sess.muted:
+            await manager.set_mute(lease_body, {"muted": False})
+        with pytest.raises(Fault):
+            await manager.command(SID, request)
+        target.update(
+            announce_epoch=sess.announce_epoch, stream_generation=sess.stream_generation
+        )
+
+    # stop_lease cancels active announce cleanly.
+    overlay_started.clear()
+    overlay_release.clear()
+    task2 = asyncio.create_task(
+        manager.command(
+            SID,
+            {
+                **target,
+                "command": "announce",
+                "url": "https://ha.example/stop.mp3",
+                "fade_ms": 0,
+            },
+        )
+    )
+    await asyncio.wait_for(overlay_started.wait(), 2)
+    assert await manager.stop_lease(ctrl.proxy.book.get(lease_body["lease_id"]))
+    await asyncio.gather(task2, return_exceptions=True)
+    assert not manager.is_announcing(SID)
+
+    await manager.stop()
+    db.db.close()
+
+
+async def test_artwork_validation_and_lifecycle(tmp_path):
+    """Accept valid JPEG/PNG/BMP artwork in memory only and clear on reset/disconnect."""
+    ctrl, db, _, _, transport, _, _ = _make_control(tmp_path)
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    assert "sendspin_artwork" in ctrl.state()["capabilities"]
+    await manager.apply_config(_server_config("ma"))
+    cbs = transport.callbacks[SID]
+
+    jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    # Invalid magic bytes and oversized payloads are ignored.
+    cbs["artwork"](0, b"NOT_AN_IMAGE")
+    assert manager.get_artwork(SID) is None
+    cbs["artwork"](0, b"\xff\xd8\xff" + b"\x00" * (1024 * 1024 + 1))
+    assert manager.get_artwork(SID) is None
+    # Non-zero channels ignored.
+    cbs["artwork"](1, jpeg)
+    assert manager.get_artwork(SID) is None
+
+    # Valid JPEG stored in memory and hash exposed.
+    cbs["artwork"](0, jpeg)
+    assert manager.get_artwork(SID) == (jpeg, "image/jpeg")
+    h1 = manager.state()["speakers"][0]["artwork_hash"]
+    assert isinstance(h1, str) and len(h1) == 16
+
+    # Valid PNG updates hash and content type.
+    cbs["artwork"](0, png)
+    assert manager.get_artwork(SID) == (png, "image/png")
+    h2 = manager.state()["speakers"][0]["artwork_hash"]
+    assert h2 != h1
+
+    # Empty payload clears artwork.
+    cbs["artwork"](0, b"")
+    assert manager.get_artwork(SID) is None
+    assert manager.state()["speakers"][0]["artwork_hash"] is None
+
+    # artwork_clear callback clears artwork.
+    cbs["artwork"](0, jpeg)
+    assert manager.get_artwork(SID) is not None
+    cbs["artwork_clear"]()
+    assert manager.get_artwork(SID) is None
+
+    # Disconnect clears artwork.
+    cbs["artwork"](0, jpeg)
+    cbs["disconnect"]()
+    assert manager.get_artwork(SID) is None
+
+    await manager.stop()
+    db.db.close()
+
+
+async def test_stop_overlay_timeout_retains_entry_and_stops_output(tmp_path):
+    """stop_overlay must keep unconfirmed overlays and stop_lease must stop PCM output."""
+    from types import SimpleNamespace
+
+    from bluadio.player import Player
+
+    player = Player(lambda _a: "/org/bluez/hci0", lambda: [])
+    attempts = [0]
+
+    async def flaky_close():
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise TimeoutError("mpv hung")
+        overlay.process.returncode = 0
+
+    overlay = SimpleNamespace(
+        process=SimpleNamespace(returncode=None), close=flaky_close
+    )
+    direct = object()
+    player.overlays[SID] = direct
+    player.sendspin_overlays[SID] = overlay
+
+    # First stop_overlay fails -> entry stays in self.sendspin_overlays!
+    assert await player.stop_overlay(SID) is False
+    assert player.sendspin_overlays.get(SID) is overlay
+
+    # stop_lease must still stop Sendspin PCM output even when overlay cleanup fails.
+    ctrl, db, _, _, transport, outputs, _ = _make_control(tmp_path)
+    ctrl.sendspin._audio_provider = lambda: player
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    await manager.apply_config(_server_config("ma"))
+    cbs = transport.callbacks[SID]
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x01\x00" * 16,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    req_id = manager.state()["speakers"][0]["pending_request"]["request_id"]
+    lease_body = {
+        "controller_id": CONTROLLER,
+        "bridge_id": db.identity(),
+        "speaker_id": SID,
+        "device_key": KEY,
+        "adapter_id": ADAPTER,
+        "lease_id": str(uuid4()),
+        "generation": 2,
+        "purpose": "playback",
+        "route_id": ROUTE,
+        "request_id": str(uuid4()),
+        "source": "sendspin",
+        "source_request_id": req_id,
+    }
+    ctrl.proxy.acquire(lease_body, CONTROLLER)
+    await asyncio.sleep(0.02)
+    out = outputs[-1]
+    attempts[0] = 0
+    assert (
+        await manager.stop_lease(ctrl.proxy.book.get(lease_body["lease_id"])) is False
+    )
+    assert out.stopped is True
+    assert player.sendspin_overlays.get(SID) is overlay
+
+    # Retry succeeds and clears overlay + lease.
+    assert await manager.stop_lease(ctrl.proxy.book.get(lease_body["lease_id"])) is True
+    assert SID not in player.sendspin_overlays
+    assert player.overlays[SID] is direct
+
+    await manager.stop()
+    assert player.overlays[SID] is direct
+    db.db.close()
+
+
+async def test_artwork_http_endpoint_auth_and_cache_headers(tmp_path):
+    """GET /v1/sendspin/speakers/{id}/artwork enforces auth, UUID, no-store, no HEAD."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    ctrl, db, _, _, transport, _, _ = _make_control(tmp_path)
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    await manager.apply_config(_server_config("ma"))
+    cbs = transport.callbacks[SID]
+    token_headers = {"Authorization": "Bearer test-token"}
+    ctrl.authorized = lambda r: r.headers.get("Authorization") == "Bearer test-token"
+
+    async with TestClient(TestServer(ctrl.app())) as client:
+        # Unauthenticated -> 401
+        r = await client.get(f"/v1/sendspin/speakers/{SID}/artwork")
+        assert r.status == 401
+
+        # Invalid UUID -> 422
+        r = await client.get(
+            "/v1/sendspin/speakers/not-a-uuid/artwork", headers=token_headers
+        )
+        assert r.status == 422
+
+        # Empty -> 404
+        r = await client.get(
+            f"/v1/sendspin/speakers/{SID}/artwork", headers=token_headers
+        )
+        assert r.status == 404
+
+        # Valid JPEG -> 200 with image/jpeg and Cache-Control: no-store
+        jpeg = b"\xff\xd8\xff\xe0" + b"\x42" * 24
+        cbs["artwork"](0, jpeg)
+        r = await client.get(
+            f"/v1/sendspin/speakers/{SID}/artwork", headers=token_headers
+        )
+        assert r.status == 200
+        assert r.content_type == "image/jpeg"
+        assert r.headers.get("Cache-Control") == "no-store"
+        assert await r.read() == jpeg
+
+        # HEAD disallowed -> 405
+        r = await client.head(
+            f"/v1/sendspin/speakers/{SID}/artwork", headers=token_headers
+        )
+        assert r.status == 405
+
+    await manager.stop()
+    db.db.close()

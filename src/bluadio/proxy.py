@@ -684,6 +684,9 @@ class Proxy:
                 )
             check = getattr(self.sendspin, "check_handoff", None)
             assert callable(check)
+            is_announcing = getattr(self.sendspin, "is_announcing", None)
+            if callable(is_announcing) and is_announcing(sid):
+                raise Fault("preemption_blocked", 409)
             check(lease, target_source, target_request_id)
             with self.db:
                 self.book.record(rid, fp, "handoff", lid)
