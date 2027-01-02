@@ -562,3 +562,8 @@ Bluetooth는 경로별 최초 재생에서 출력 연결 예산 1.8초를 더해
 첫 PCM 블록과 불연속 구간은 서버 재생 시각을 지킨다. 직전 블록의 샘플 수로 예상한 다음 시작 시각과 1ms 이내로 이어질 때만 PipeWire에 최대 150ms 먼저 공급한다. 출력 초기화 후에는 다시 첫 블록 시각을 기다린다.
 
 같은 경로의 다음 시작은 HA 승인 요청부터 출력 연결 확인까지 걸린 시간에 350ms와 출력 지연을 더해 0.8~3초 사이로 요청한다. 이전 측정값의 80%보다 작게 내려가지 않도록 하며 재시작 시 초기화한다. 첫 블록은 서버 시각에 맞춘다. 같은 그룹에서 재생→정지 전환과 스트림 종료를 모두 확인하면 대기 중인 출력을 폐기한다. 종료만 받으면 마지막 블록까지 재생한다.
+
+### Sendspin 서버 발견과 일회용 토큰 페어링
+
+- `sendspin_discovery` capability를 광고하고 `GET /v1/sendspin/discover`(`_sendspin-server._tcp.local.` mDNS 탐색)와 `POST /v1/sendspin/probe`(임시 키 Noise 핸드셰이크 + `server/hello` 조회 후 `client/hello` 없이 즉시 종료)를 제공한다. 두 응답과 `/pairing` 응답은 `Cache-Control: no-store`로 반환하며 URL·`server_id`·토큰을 로그나 진단에 남기지 않는다.
+- Sendspin 클라이언트는 `pairing_support`를 생략해 `PairMethod.PAIRING_PSK`만 광고한다. `/pairing`의 `start`는 메모리에만 보관하는 5분 유효 일회용 `SP:0...` 토큰을 즉시 발급하고, 페어링 완료(감시 태스크)·만료·연결 해제·재연결·명시적 취소 시 저장소의 Pairing PSK를 즉시 삭제한다.

@@ -155,6 +155,33 @@ class FakeSendspinTransport:
         self.now_val_us = 1_000_000
         self.synced = True
         self.reject_connect = False
+        self.discovered: list[dict] = []
+        self.probe_result: dict | None = None
+        self.probe_error: Exception | None = None
+        self.pairing_result: dict = {
+            "status": "token",
+            "token": "SP:0DEMO",
+            "expires_in": 300,
+        }
+
+    async def discover_servers(self) -> list[dict]:
+        return list(self.discovered)
+
+    async def probe_server(self, url: str) -> dict:
+        if self.probe_error is not None:
+            raise self.probe_error
+        if self.probe_result is not None:
+            return dict(self.probe_result)
+        return {"server_id": "probed-server", "url": url, "name": "Music Assistant"}
+
+    def connected_server(self, speaker_id: str) -> tuple[str, str] | None:
+        rec = self.connected.get(speaker_id)
+        if not rec:
+            return None
+        return (rec["server_url"], rec["server_id"])
+
+    async def pairing(self, _speaker_id: str, _action: str, _request_id: str) -> dict:
+        return dict(self.pairing_result)
 
     async def connect(
         self,
@@ -1083,6 +1110,158 @@ async def test_sendspin_http_and_ws_endpoints(tmp_path):
                 assert resp.status == 200
                 assert (await resp.json())["status"] == "rejected"
             await ws.close()
+    finally:
+        await server.close()
+        db.db.close()
+
+
+async def test_sendspin_discover_probe_and_token_pairing_endpoints(tmp_path):
+    import importlib.util
+
+    from aiohttp import ClientSession
+    from aiohttp.test_utils import TestServer
+
+    spec = importlib.util.spec_from_file_location(
+        "test_devices_ssl_helper", Path("tests/test_devices.py")
+    )
+    assert spec and spec.loader
+    dev_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dev_mod)
+
+    context, fingerprint = dev_mod._make_ssl(tmp_path)
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(
+        tmp_path, enrolled=False
+    )
+    assert ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    transport.discovered = [
+        {
+            "server_id": "ma-1",
+            "url": "ws://192.0.2.10:8927/sendspin",
+            "name": "Music Assistant",
+            "host": "192.0.2.10",
+            "port": 8927,
+            "path": "/sendspin",
+        },
+        {
+            "server_id": "bad",
+            "url": "http://192.0.2.10:8927/sendspin",
+            "name": "Ignored",
+        },
+    ]
+    server = TestServer(ctrl.app())
+    await server.start_server(ssl=context)
+    try:
+        async with ClientSession() as http:
+            enrollment, _ = await dev_mod._enroll(http, server, fingerprint, ctrl)
+            headers = {"Authorization": f"Bearer {enrollment['token']}"}
+            base = str(server.make_url("/")).rstrip("/")
+            assert "sendspin_discovery" in ctrl.state()["capabilities"]
+
+            async with http.get(
+                f"{base}/v1/sendspin/discover", ssl=fingerprint
+            ) as unauth:
+                assert unauth.status == 401
+            async with http.post(
+                f"{base}/v1/sendspin/probe",
+                ssl=fingerprint,
+                json={"url": "ws://192.0.2.10:8927/sendspin"},
+            ) as unauth:
+                assert unauth.status == 401
+
+            async with http.get(
+                f"{base}/v1/sendspin/discover", ssl=fingerprint, headers=headers
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("Cache-Control") == "no-store"
+                data = await resp.json()
+                assert data == {
+                    "servers": [
+                        {
+                            "server_id": "ma-1",
+                            "url": "ws://192.0.2.10:8927/sendspin",
+                            "name": "Music Assistant",
+                            "host": "192.0.2.10",
+                            "port": 8927,
+                            "path": "/sendspin",
+                        }
+                    ]
+                }
+
+            async with http.post(
+                f"{base}/v1/sendspin/probe",
+                ssl=fingerprint,
+                headers=headers,
+                json={"url": "http://bad.example/sendspin"},
+            ) as bad:
+                assert bad.status == 422
+
+            async with http.post(
+                f"{base}/v1/sendspin/probe",
+                ssl=fingerprint,
+                headers=headers,
+                json={"url": "ws://192.0.2.10:8927/sendspin"},
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("Cache-Control") == "no-store"
+                assert await resp.json() == {
+                    "server_id": "probed-server",
+                    "url": "ws://192.0.2.10:8927/sendspin",
+                    "name": "Music Assistant",
+                }
+
+            transport.probe_error = RuntimeError("unreachable")
+            async with http.post(
+                f"{base}/v1/sendspin/probe",
+                ssl=fingerprint,
+                headers=headers,
+                json={"url": "ws://192.0.2.10:8927/sendspin"},
+            ) as fail:
+                assert fail.status == 502
+                assert (await fail.json())["error_code"] == "sendspin_probe_failed"
+
+            rev = str(uuid4())
+            async with http.put(
+                f"{base}/v1/sendspin/config",
+                ssl=fingerprint,
+                headers=headers,
+                json={
+                    "enabled": True,
+                    "config_revision": rev,
+                    "server": {
+                        "url": "ws://192.0.2.10:8927/sendspin",
+                        "server_id": "ma-1",
+                    },
+                    "speakers": {
+                        SID: {
+                            "enabled": True,
+                            "route_id": ROUTE,
+                            "allow_ha_preempt_sendspin": False,
+                            "allow_sendspin_preempt_ha": False,
+                        }
+                    },
+                },
+            ) as resp:
+                assert resp.status == 200
+            async with http.post(
+                f"{base}/v1/sendspin/speakers/{SID}/pairing",
+                ssl=fingerprint,
+                headers=headers,
+                json={
+                    "route_id": ROUTE,
+                    "server_id": "ma-1",
+                    "config_revision": rev,
+                    "request_id": str(uuid4()),
+                    "action": "start",
+                },
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("Cache-Control") == "no-store"
+                assert await resp.json() == {
+                    "status": "token",
+                    "token": "SP:0DEMO",
+                    "expires_in": 300,
+                }
     finally:
         await server.close()
         db.db.close()

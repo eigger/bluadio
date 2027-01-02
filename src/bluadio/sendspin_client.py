@@ -9,17 +9,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from ipaddress import AddressValueError, IPv4Address
 from pathlib import Path
 from typing import Any
+
+import aiohttp
+from yarl import URL
+from zeroconf import IPVersion, ServiceStateChange, Zeroconf
+from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 from .runtime import Database
 
 try:
     from aiosendspin.client import SendspinClient
-    from aiosendspin.client.models import AudioFormat, PairingSupport
+    from aiosendspin.client.models import AudioFormat
     from aiosendspin.models.artwork import (
         ArtworkChannel,
         ArtworkSource,
@@ -44,10 +51,20 @@ try:
         PlayerCommand,
         Roles,
     )
-    from aiosendspin.noise.keys import Identity
+    from aiosendspin.noise.driver import (
+        SENTINEL_PSK,
+        HandshakeAbortedError,
+        NoiseCipherSuite,
+        run_handshake_client,
+    )
+    from aiosendspin.noise.keys import Identity, generate_psk, psk_id_for
+    from aiosendspin.noise.pairing_token import PSKPairingToken, encode_psk_token
     from aiosendspin.noise.trust_store import (
         FileClientPairingStore,
         InMemoryClientPairingStore,
+        PairingPsk,
+        PskCategory,
+        ResolvedPsk,
     )
 
     HAS_AIOSENDSPIN = True
@@ -60,7 +77,10 @@ CLIENT_MIN_BUFFER_MS = 500.0
 # Leave room for clock lead and packet boundaries inside the six-second window.
 # The slowest advertised PCM format consumes 44,100 stereo frames per second.
 CLIENT_BUFFER_BYTES = 3 * 44100 * 2 * 2
-PAIRING_DISPLAY_SECONDS = 120
+PAIRING_TOKEN_SECONDS = 300
+SENDSPIN_SERVER_SERVICE = "_sendspin-server._tcp.local."
+MAX_DISCOVERED_SERVERS = 32
+_PAIRING_POLL_SECONDS = 1.0
 
 
 def _persistent_identity(db: Database, speaker_id: str, _client_id: str) -> Any:
@@ -76,24 +96,214 @@ def _persistent_identity(db: Database, speaker_id: str, _client_id: str) -> Any:
     return Identity.from_private_bytes(seed)
 
 
+def _clean_text(value: object, *, limit: int = 64) -> str:
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in value if ch.isprintable()).strip()[:limit]
+
+
+def _pick_ipv4(addresses: list[str]) -> str | None:
+    fallback: str | None = None
+    for raw in addresses:
+        try:
+            ip = IPv4Address(raw)
+        except AddressValueError:
+            continue
+        if ip.is_unspecified or ip.is_multicast:
+            continue
+        if not ip.is_loopback and not ip.is_link_local:
+            return str(ip)
+        if ip.is_loopback and fallback is None:
+            fallback = str(ip)
+    return fallback
+
+
+def _parse_server_info(info: AsyncServiceInfo) -> dict[str, Any] | None:
+    suffix = f".{SENDSPIN_SERVER_SERVICE}"
+    if not info.name.endswith(suffix):
+        return None
+    server_id = info.name[: -len(suffix)].strip()
+    if (
+        not server_id
+        or not server_id.isascii()
+        or any(ch.isspace() or ord(ch) < 32 for ch in server_id)
+    ):
+        return None
+    host = _pick_ipv4(info.parsed_addresses(IPVersion.V4Only))
+    port = info.port
+    if not host or type(port) is not int or not (1 <= port <= 65535):
+        return None
+    props: dict[str, str] = {}
+    if info.properties:
+        for raw_k, raw_v in info.properties.items():
+            key = (
+                raw_k.decode("utf-8", errors="ignore")
+                if isinstance(raw_k, bytes)
+                else str(raw_k)
+            )
+            if raw_v is None:
+                continue
+            val = (
+                raw_v.decode("utf-8", errors="ignore")
+                if isinstance(raw_v, bytes)
+                else str(raw_v)
+            )
+            props[key] = val
+    path = props.get("path") or "/sendspin"
+    if (
+        not path.startswith("/")
+        or any(ch.isspace() or ord(ch) < 32 for ch in path)
+        or "#" in path
+    ):
+        return None
+    url = str(URL.build(scheme="ws", host=host, port=port, path=path))
+    if any(ch.isspace() or ord(ch) < 32 for ch in url) or "#" in url:
+        return None
+    name = _clean_text(props.get("name")) or "Sendspin Server"
+    return {
+        "server_id": server_id,
+        "url": url,
+        "name": name,
+        "host": host,
+        "port": port,
+        "path": path,
+    }
+
+
+async def discover_sendspin_servers(timeout_s: float = 2.5) -> list[dict[str, Any]]:
+    """Browse `_sendspin-server._tcp.local.` without connecting or approving."""
+    timeout_s = max(0.1, min(4.5, float(timeout_s)))
+    names: set[str] = set()
+
+    def _on_state_change(
+        zeroconf: Zeroconf,
+        service_type: str,
+        name: str,
+        state_change: ServiceStateChange,
+    ) -> None:
+        del zeroconf, service_type
+        if state_change in (ServiceStateChange.Added, ServiceStateChange.Updated):
+            names.add(name)
+        elif state_change is ServiceStateChange.Removed:
+            names.discard(name)
+
+    try:
+        async with AsyncZeroconf(ip_version=IPVersion.V4Only) as azc:
+            browser = AsyncServiceBrowser(
+                azc.zeroconf,
+                SENDSPIN_SERVER_SERVICE,
+                handlers=[_on_state_change],
+            )
+            try:
+                await asyncio.sleep(timeout_s)
+                found: list[dict[str, Any]] = []
+                seen: set[tuple[str, str]] = set()
+                for name in sorted(names):
+                    info = AsyncServiceInfo(SENDSPIN_SERVER_SERVICE, name)
+                    if not await info.async_request(azc.zeroconf, 1500):
+                        continue
+                    parsed = _parse_server_info(info)
+                    if parsed is None:
+                        continue
+                    key = (parsed["server_id"], parsed["url"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    found.append(parsed)
+                    if len(found) >= MAX_DISCOVERED_SERVERS:
+                        break
+            finally:
+                await browser.async_cancel()
+    except (OSError, RuntimeError):
+        return []
+    found.sort(key=lambda item: (item["name"].lower(), item["url"]))
+    return found
+
+
+async def probe_sendspin_server(url: str, timeout_s: float = 4.0) -> dict[str, str]:
+    """Read server_id and friendly name via Noise + server/hello without registering."""
+    if not HAS_AIOSENDSPIN:
+        raise RuntimeError("aiosendspin is not installed")
+    timeout_s = max(0.5, min(5.5, float(timeout_s)))
+    sentinel_id = psk_id_for(SENTINEL_PSK)
+
+    async def _sentinel_only(psk_id: str, category: PskCategory) -> ResolvedPsk | None:
+        if category is PskCategory.SENTINEL and psk_id == sentinel_id:
+            return ResolvedPsk(psk_id, SENTINEL_PSK, PskCategory.SENTINEL)
+        return None
+
+    ephemeral = Identity.generate()
+    encrypted_ws: Any = None
+    raw_ws: aiohttp.ClientWebSocketResponse | None = None
+    try:
+        async with (
+            asyncio.timeout(timeout_s),
+            aiohttp.ClientSession() as session,
+        ):
+            raw_ws = await session.ws_connect(url, heartbeat=None)
+            try:
+                result = await run_handshake_client(
+                    raw_ws,
+                    local_identity=ephemeral,
+                    suite=NoiseCipherSuite.CHACHAPOLY,
+                    psk_resolver=_sentinel_only,
+                    expected_server_id=None,
+                    timeout_s=timeout_s,
+                )
+                encrypted_ws = result.encrypted_ws
+                server_id = str(result.peer_id)
+                if not server_id:
+                    raise HandshakeAbortedError("missing server_id")
+                name = ""
+                try:
+                    async with asyncio.timeout(min(1.5, timeout_s)):
+                        msg = await encrypted_ws.receive()
+                    if msg.type is aiohttp.WSMsgType.TEXT:
+                        payload = json.loads(msg.data)
+                        if (
+                            isinstance(payload, dict)
+                            and payload.get("type") == "server/hello"
+                            and isinstance(payload.get("payload"), dict)
+                        ):
+                            name = _clean_text(payload["payload"].get("name"))
+                except (TimeoutError, ValueError, TypeError, HandshakeAbortedError):
+                    name = ""
+                return {"server_id": server_id, "url": url, "name": name}
+            finally:
+                # Never send client/hello so the server never registers a phantom client.
+                if encrypted_ws is not None:
+                    with contextlib.suppress(Exception):
+                        await encrypted_ws.close()
+                elif raw_ws is not None:
+                    with contextlib.suppress(Exception):
+                        await raw_ws.close()
+    except (aiohttp.ClientError, HandshakeAbortedError, ValueError) as exc:
+        raise RuntimeError("Sendspin probe failed") from exc
+
+
 @dataclass
-class _PairingDisplay:
-    """Keep the current round in memory only, scoped to one client connection."""
+class _PairingTokenSession:
+    """In-memory one-time Pairing PSK session scoped to one client connection."""
 
     request_id: str | None = field(default=None, repr=False)
-    code: str | None = field(default=None, repr=False)
+    token: str | None = field(default=None, repr=False)
+    psk_id: str | None = field(default=None, repr=False)
+    expires_at: float | None = None
     expiry: asyncio.TimerHandle | None = None
-    cancelling: asyncio.Task[None] | None = None
+    watcher: asyncio.Task[None] | None = None
 
-    def clear(self) -> None:
+    def clear(self, *, cancel_watcher: bool = True) -> None:
         if self.expiry is not None:
             self.expiry.cancel()
             self.expiry = None
-        self.code = self.request_id = None
-
-    async def display(self, pairing_code: str | None, *, grouped: str | None) -> None:
-        if self.request_id:
-            self.code = grouped if pairing_code else None
+        if cancel_watcher and self.watcher is not None:
+            if self.watcher is not asyncio.current_task():
+                self.watcher.cancel()
+            self.watcher = None
+        self.request_id = None
+        self.token = None
+        self.psk_id = None
+        self.expires_at = None
 
 
 class AioSendspinTransport:
@@ -102,11 +312,23 @@ class AioSendspinTransport:
     def __init__(self, db: Database, state_dir: Path | None = None) -> None:
         self._db = db
         self._state_dir = state_dir
-        self._displays: dict[str, _PairingDisplay] = {}
+        self._pairing_sessions: dict[str, _PairingTokenSession] = {}
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._clients: dict[str, Any] = {}
         self._connected_targets: dict[str, tuple[str, str]] = {}
         self._protocol_ids: dict[str, str] = {}
         self._connect_locks: dict[str, asyncio.Lock] = {}
+
+    def _schedule_cleanup(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+
+    async def discover_servers(self, timeout_s: float = 2.5) -> list[dict[str, Any]]:
+        return await discover_sendspin_servers(timeout_s=timeout_s)
+
+    async def probe_server(self, url: str, timeout_s: float = 4.0) -> dict[str, str]:
+        return await probe_sendspin_server(url, timeout_s=timeout_s)
 
     def _pairing_path(self, client_id: str) -> Path | None:
         if self._state_dir is None:
@@ -136,6 +358,8 @@ class AioSendspinTransport:
                         pairing_path.chmod(0o600)
             else:
                 pairing_store = InMemoryClientPairingStore()
+            # Never leave a stale one-time Pairing PSK active after restart/reconnect.
+            await pairing_store.clear_pairing_psk()
             # Only advertise PCM formats we decode directly without extra libraries.
             supported_formats = [
                 SupportedAudioFormat(
@@ -150,7 +374,6 @@ class AioSendspinTransport:
                 buffer_capacity=CLIENT_BUFFER_BYTES,
                 supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
             )
-            display = _PairingDisplay()
             artwork_state = ArtworkStatePayload(
                 channels=[
                     ArtworkChannel(
@@ -161,12 +384,13 @@ class AioSendspinTransport:
                     )
                 ]
             )
+            # Omit pairing_support so only PairMethod.PAIRING_PSK is advertised.
+            # Music Assistant hides token entry if a PIN method is also advertised.
             client = SendspinClient(
                 identity,
                 client_name,
                 [Roles.PLAYER, Roles.METADATA, Roles.CONTROLLER, Roles.ARTWORK],
                 pairing_store=pairing_store,
-                pairing_support=PairingSupport(pairing_code_display=display.display),
                 device_info=DeviceInfo(product_name="Bluadio"),
                 player_support=player_support,
                 artwork_state=artwork_state,
@@ -373,72 +597,176 @@ class AioSendspinTransport:
             disc_cb = callbacks.get("disconnect")
 
             def disconnected(*args: Any) -> None:
-                display.clear()
-                if disc_cb and self._clients.get(speaker_id) is client:
-                    disc_cb(*args)
+                if self._clients.get(speaker_id) is client:
+                    sess = self._pairing_sessions.pop(speaker_id, None)
+                    if sess is not None:
+                        sess.clear()
+                    with contextlib.suppress(RuntimeError):
+                        self._schedule_cleanup(self._clear_store_psk(pairing_store))
+                    if disc_cb:
+                        disc_cb(*args)
 
             client.add_disconnect_listener(disconnected)
             try:
                 await client.connect(server_url, expected_server_id=server_id)
             except BaseException:
                 with contextlib.suppress(Exception):
+                    await pairing_store.clear_pairing_psk()
+                with contextlib.suppress(Exception):
                     await client.disconnect()
                 raise
-            self._displays[speaker_id] = display
             self._clients[speaker_id] = client
             self._connected_targets[speaker_id] = (server_url, server_id)
             self._protocol_ids[speaker_id] = str(identity.peer_id)
 
+    async def _clear_store_psk(
+        self,
+        store: Any,
+        *,
+        expected_psk_id: str | None = None,
+    ) -> None:
+        with contextlib.suppress(Exception):
+            if expected_psk_id is not None:
+                current = await store.pairing_psk()
+                if current is None or current.psk_id != expected_psk_id:
+                    return
+            await store.clear_pairing_psk()
+
     async def pairing(self, speaker_id: str, action: str, request_id: str) -> dict:
-        """Expose a code only to the flow that opened this window."""
-        display = self._displays.get(speaker_id)
+        """Issue or manage a one-time Pairing PSK token for the connected server."""
         target = self.connected_server(speaker_id)
-        if display is None or target is None or speaker_id not in self._clients:
+        client = self._clients.get(speaker_id)
+        if target is None or client is None or not client.connected:
             return {"status": "disconnected"}
-        client: SendspinClient = self._clients[speaker_id]
-        paired = await client.pairing_store.record_by_server_id(target[1])
-        if not client.connected or self._displays.get(speaker_id) is not display:
+        active_client: Any = client
+        paired = await active_client.pairing_store.record_by_server_id(target[1])
+        if not active_client.connected or self._clients.get(speaker_id) is not client:
             return {"status": "disconnected"}
+        assert active_client is not None
+        sess = self._pairing_sessions.get(speaker_id)
         if paired is not None:
-            client.close_pairing_window()
-            display.clear()
+            if sess is not None:
+                psk_id = sess.psk_id
+                sess.clear()
+                self._pairing_sessions.pop(speaker_id, None)
+                await self._clear_store_psk(
+                    active_client.pairing_store, expected_psk_id=psk_id
+                )
+            else:
+                await self._clear_store_psk(active_client.pairing_store)
             return {"status": "paired"}
-        if display.cancelling is not None:
-            return {"status": "expired"}
-        if action == "start" and not display.request_id:
-            client.open_pairing_window()
-            display.request_id = request_id
-
-            async def cancel_expired() -> None:
-                try:
-                    await client.cancel_pairing()
-                except Exception:
-                    # Never reuse a client whose previous attempt may still be active.
-                    if self._displays.get(speaker_id) is display:
-                        self._displays.pop(speaker_id)
-                    with contextlib.suppress(Exception):
-                        await client.disconnect()
-                finally:
-                    display.cancelling = None
-
-            def expire() -> None:
-                display.clear()
-                client.close_pairing_window()
-                display.cancelling = asyncio.create_task(cancel_expired())
-
-            display.expiry = asyncio.get_running_loop().call_later(
-                PAIRING_DISPLAY_SECONDS, expire
+        loop = asyncio.get_running_loop()
+        if action == "start":
+            if (
+                sess is not None
+                and sess.request_id == request_id
+                and sess.token is not None
+                and sess.expires_at is not None
+                and sess.expires_at > loop.time()
+            ):
+                return {
+                    "status": "token",
+                    "token": sess.token,
+                    "expires_in": max(1, int(sess.expires_at - loop.time())),
+                }
+            if sess is not None:
+                old_psk_id = sess.psk_id
+                sess.clear()
+                self._pairing_sessions.pop(speaker_id, None)
+                await self._clear_store_psk(
+                    active_client.pairing_store, expected_psk_id=old_psk_id
+                )
+            psk = generate_psk()
+            psk_id = psk_id_for(psk)
+            await active_client.pairing_store.set_pairing_psk(
+                PairingPsk(psk_id=psk_id, psk=psk)
             )
-        if request_id != display.request_id:
+            token = encode_psk_token(
+                PSKPairingToken(
+                    client_id=str(active_client.identity.peer_id),
+                    pairing_psk=psk,
+                )
+            )
+            new_sess = _PairingTokenSession(
+                request_id=request_id,
+                token=token,
+                psk_id=psk_id,
+                expires_at=loop.time() + PAIRING_TOKEN_SECONDS,
+            )
+            self._pairing_sessions[speaker_id] = new_sess
+
+            async def _expire_session() -> None:
+                if self._pairing_sessions.get(speaker_id) is not new_sess:
+                    return
+                if new_sess.psk_id != psk_id:
+                    return
+                new_sess.clear()
+                self._pairing_sessions.pop(speaker_id, None)
+                await self._clear_store_psk(
+                    active_client.pairing_store, expected_psk_id=psk_id
+                )
+
+            def _on_expire() -> None:
+                if self._pairing_sessions.get(speaker_id) is not new_sess:
+                    return
+                self._schedule_cleanup(_expire_session())
+
+            async def _watch_paired() -> None:
+                try:
+                    while (
+                        self._pairing_sessions.get(speaker_id) is new_sess
+                        and active_client.connected
+                        and self._clients.get(speaker_id) is client
+                    ):
+                        await asyncio.sleep(_PAIRING_POLL_SECONDS)
+                        if self._pairing_sessions.get(speaker_id) is not new_sess:
+                            return
+                        rec = await active_client.pairing_store.record_by_server_id(
+                            target[1]
+                        )
+                        if rec is not None:
+                            if self._pairing_sessions.get(speaker_id) is new_sess:
+                                new_sess.clear(cancel_watcher=False)
+                                self._pairing_sessions.pop(speaker_id, None)
+                            await self._clear_store_psk(
+                                active_client.pairing_store, expected_psk_id=psk_id
+                            )
+                            return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return
+
+            new_sess.expiry = loop.call_later(PAIRING_TOKEN_SECONDS, _on_expire)
+            new_sess.watcher = asyncio.create_task(_watch_paired())
+            return {
+                "status": "token",
+                "token": token,
+                "expires_in": PAIRING_TOKEN_SECONDS,
+            }
+        if sess is None or request_id != sess.request_id or sess.token is None:
             return {"status": "expired"}
         if action == "cancel":
-            display.clear()
-            client.close_pairing_window()
-            await client.cancel_pairing()
+            psk_id = sess.psk_id
+            sess.clear()
+            self._pairing_sessions.pop(speaker_id, None)
+            await self._clear_store_psk(
+                active_client.pairing_store, expected_psk_id=psk_id
+            )
             return {"status": "cancelled"}
-        if display.code:
-            return {"status": "code", "code": display.code}
-        return {"status": "waiting"}
+        if sess.expires_at is None or sess.expires_at <= loop.time():
+            psk_id = sess.psk_id
+            sess.clear()
+            self._pairing_sessions.pop(speaker_id, None)
+            await self._clear_store_psk(
+                active_client.pairing_store, expected_psk_id=psk_id
+            )
+            return {"status": "expired"}
+        return {
+            "status": "token",
+            "token": sess.token,
+            "expires_in": max(0, int(sess.expires_at - loop.time())),
+        }
 
     async def send_player_state(
         self,
@@ -527,13 +855,17 @@ class AioSendspinTransport:
         return None
 
     async def _disconnect_unlocked(self, speaker_id: str) -> None:
-        display = self._displays.pop(speaker_id, None)
-        if display:
-            display.clear()
+        sess = self._pairing_sessions.pop(speaker_id, None)
+        psk_id = sess.psk_id if sess is not None else None
+        if sess is not None:
+            sess.clear()
         client = self._clients.get(speaker_id)
         if client is None:
             self._connected_targets.pop(speaker_id, None)
             return
+        pairing_store = getattr(client, "pairing_store", None)
+        if pairing_store is not None:
+            await self._clear_store_psk(pairing_store, expected_psk_id=psk_id)
         await client.disconnect()
         if client.connected:
             raise RuntimeError("Sendspin client remained connected after disconnect")

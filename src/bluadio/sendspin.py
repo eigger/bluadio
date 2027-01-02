@@ -2181,8 +2181,79 @@ class SendspinManager:
             )
         return confirmed
 
+    async def discover_servers(self) -> dict:
+        """Browse local Sendspin servers without connecting or approving."""
+        discover = getattr(self._transport, "discover_servers", None)
+        if not callable(discover):
+            return {"servers": []}
+        try:
+            async with asyncio.timeout(5):
+                raw = await discover()
+        except (OSError, RuntimeError, TimeoutError):
+            return {"servers": []}
+        if not isinstance(raw, list):
+            return {"servers": []}
+        servers: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get("server_id")
+            raw_url = item.get("url")
+            if not isinstance(sid, str) or not sid or not isinstance(raw_url, str):
+                continue
+            try:
+                url = validate_server_url(raw_url)
+            except Fault:
+                continue
+            key = (sid, url)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry: dict = {"server_id": sid, "url": url}
+            if isinstance(item.get("name"), str) and item["name"]:
+                entry["name"] = item["name"][:64]
+            if isinstance(item.get("host"), str) and item["host"]:
+                entry["host"] = item["host"]
+            if type(item.get("port")) is int and 1 <= item["port"] <= 65535:
+                entry["port"] = item["port"]
+            if isinstance(item.get("path"), str) and item["path"].startswith("/"):
+                entry["path"] = item["path"]
+            servers.append(entry)
+            if len(servers) >= 32:
+                break
+        return {"servers": servers}
+
+    async def probe_server(self, body: dict) -> dict:
+        """Fetch server_id and friendly name for a user-supplied URL."""
+        url = validate_server_url(body.get("url"))
+        probe = getattr(self._transport, "probe_server", None)
+        if not callable(probe):
+            raise Fault("unsupported_feature", 409)
+        try:
+            async with asyncio.timeout(6):
+                raw = await probe(url)
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            raise Fault("sendspin_probe_failed", 502, retryable=True) from None
+        if not isinstance(raw, dict):
+            raise Fault("sendspin_probe_failed", 502, retryable=True)
+        server_id = raw.get("server_id")
+        if (
+            not isinstance(server_id, str)
+            or not server_id
+            or any(ch.isspace() or ord(ch) < 32 for ch in server_id)
+        ):
+            raise Fault("sendspin_probe_failed", 502, retryable=True)
+        name = raw.get("name")
+        clean_name = (
+            "".join(ch for ch in name if ch.isprintable()).strip()[:64]
+            if isinstance(name, str)
+            else ""
+        )
+        return {"server_id": server_id, "url": url, "name": clean_name}
+
     async def pairing(self, sid: str, body: dict) -> dict:
-        """Restrict a display gesture to the approved route and configuration."""
+        """Issue or manage a one-time pairing token for the approved route."""
         request_id = uuid(body.get("request_id", ""))
         action = body.get("action")
         require(action in ("start", "status", "cancel"))

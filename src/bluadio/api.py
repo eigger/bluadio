@@ -455,7 +455,14 @@ class Control:
             if self.proxy and self.proxy.finite_device_valid:
                 capabilities.append("finite_headset_resume")
         if self.sendspin:
-            capabilities.extend(["sendspin", "sendspin_pairing", "sendspin_artwork"])
+            capabilities.extend(
+                [
+                    "sendspin",
+                    "sendspin_discovery",
+                    "sendspin_pairing",
+                    "sendspin_artwork",
+                ]
+            )
             if self.sendspin.can_local_announce():
                 capabilities.append("sendspin_local_announce")
         payload = {
@@ -815,6 +822,16 @@ class Control:
                 if r.method == "GET":
                     return web.json_response(self.sendspin.public_config())
                 return web.json_response(await self.sendspin.apply_config(b))
+            if r.method == "GET" and r.path == "/v1/sendspin/discover":
+                result = await self.sendspin.discover_servers()
+                if not self.authorized(r):
+                    return error(401, "unauthorized")
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
+            if r.method == "POST" and r.path == "/v1/sendspin/probe":
+                result = await self.sendspin.probe_server(b)
+                if not self.authorized(r):
+                    return error(401, "unauthorized")
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
             if r.path.endswith("/pairing"):
                 result = await self.sendspin.pairing(r.match_info["id"], b)
                 if not self.authorized(r):
@@ -1133,6 +1150,10 @@ class Control:
         app.router.add_post("/v1/audio-input/sessions/{id}/mute", self.devices_http)
         app.router.add_get("/v1/sendspin/config", self.sendspin_http, allow_head=False)
         app.router.add_put("/v1/sendspin/config", self.sendspin_http)
+        app.router.add_get(
+            "/v1/sendspin/discover", self.sendspin_http, allow_head=False
+        )
+        app.router.add_post("/v1/sendspin/probe", self.sendspin_http)
         app.router.add_get("/v1/sendspin/state", self.sendspin_http, allow_head=False)
         app.router.add_get("/v1/sendspin/events", self.sendspin_http, allow_head=False)
         app.router.add_post(
