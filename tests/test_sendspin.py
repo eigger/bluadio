@@ -1800,3 +1800,71 @@ async def test_pipewire_output_clear_respawns_and_blocks_queued_write(monkeypatc
     second.returncode = -9
     second._exited.set()
     assert await out.stop() is True
+
+
+async def test_config_revision_persisted_and_distinguishes_url_only_updates(tmp_path):
+    """S-R10: config_revision persists across restart and tracks URL-only updates."""
+    from bluadio.sendspin import SendspinManager
+
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    res1 = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-1",
+            "server": {"url": "ws://old.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    assert res1["config_revision"] == "rev-1"
+    assert "url" not in (res1.get("server") or {})
+
+    # Persisted across restart without leaking server URL.
+    reloaded = SendspinManager(
+        db,
+        lambda: 100.0,
+        transport=transport,
+        output_factory=None,
+        proxy_provider=lambda: ctrl.proxy,
+        has_subscribers=lambda: False,
+        is_maintenance=lambda: False,
+    )
+    pub = reloaded.public_config()
+    assert pub["config_revision"] == "rev-1"
+    assert "url" not in (pub.get("server") or {})
+
+    # URL-only change (same server_id & speakers) updates config_revision.
+    res2 = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-2",
+            "server": {"url": "ws://new.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    assert res2["config_revision"] == "rev-2"
+
+    # Invalid config_revision values are rejected with 422.
+    for bad in ("", "bad\nrev", 123):
+        with pytest.raises(Fault) as exc:
+            await ctrl.sendspin.apply_config(
+                {"enabled": False, "config_revision": bad, "speakers": {}}
+            )
+        assert exc.value.status == 422
+    await ctrl.sendspin.stop()
+    db.db.close()

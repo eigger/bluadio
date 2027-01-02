@@ -176,6 +176,7 @@ class SendspinManager:
         self._enabled = False
         self._server: dict | None = None
         self._speakers_cfg: dict[str, dict] = {}
+        self._config_revision: str | None = None
         self._sessions: dict[str, _SpeakerSession] = {}
         self._clients: set[web.WebSocketResponse] = set()
         self._queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
@@ -197,6 +198,8 @@ class SendspinManager:
             self._server = None
         raw_speakers = body.get("speakers", {})
         self._speakers_cfg = {}
+        rev = body.get("config_revision")
+        self._config_revision = rev if isinstance(rev, str) and rev else None
         if isinstance(raw_speakers, dict):
             for sid, cfg in raw_speakers.items():
                 if isinstance(sid, str) and isinstance(cfg, dict):
@@ -217,6 +220,7 @@ class SendspinManager:
             {
                 "server": self._server,
                 "speakers": self._speakers_cfg,
+                "config_revision": self._config_revision,
             },
         )
 
@@ -357,6 +361,7 @@ class SendspinManager:
         return {
             "enabled": self._enabled,
             "server": server,
+            "config_revision": self._config_revision,
             "speakers": {
                 sid: {
                     "enabled": cfg["enabled"],
@@ -525,9 +530,18 @@ class SendspinManager:
             != self._speakers_cfg.get(sid, {}).get("route_id")
             or new_server != self._server
         ]
+        rev = body.get("config_revision")
+        if rev is not None:
+            require(
+                isinstance(rev, str)
+                and 1 <= len(rev) <= 128
+                and not any(ord(c) < 32 for c in rev)
+            )
+            assert isinstance(rev, str)
         self._enabled = enabled
         self._server = new_server
         self._speakers_cfg = new_speakers
+        self._config_revision = rev
         self._save_config()
         for sid in removed_or_disabled:
             await self._teardown_speaker(sid, release_lease=True)

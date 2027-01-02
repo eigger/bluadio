@@ -782,3 +782,9 @@ M1–M5 검증 기록
 - **S-R9 (실제 PipeWire 출력 버퍼 초기화):** `PipeWireSendspinOutput`에 `_io_lock`을 도입해 `clear()` 시 `_clear_epoch`를 선증가해 대기 중인 `write_pcm`을 건너뛰고, 기존 `pw-cat` 프로세스를 종료 확인한 뒤 같은 검증 싱크에 새 `pw-cat`을 재기동한다(종료 미확인 시 중복 실행 없이 `sink_missing` 실패). `_play_loop`가 `pending_output_clear_epoch`를 직렬 실행한다.
 - **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 5개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **611 passed in 41.53s**.
 - **미검증 범위:** 실제 MA 서버 협상, 실물 Bluetooth A2DP·호스트 PipeWire 출력(`pw-cat` 재기동 시 실제 오디오 끊김·지연 실측 포함), 장시간 재생·시계 드리프트 안정성.
+
+### PR #71 3차 독립 리뷰 조치 (S-R10)
+
+- **S-R10 (`config_revision` 영속 저장 및 공개 응답):** `PUT /v1/sendspin/config`에 선택적 `config_revision`(문자열 1..128자, 제어 문자 금지)을 받아 SQLite에 영속 저장하고 `GET`/`PUT` 응답(`public_config()`)에 포함했다. 서버 URL은 계속 노출하지 않는다. 양쪽 `v1.json`의 `GET`/`PUT /v1/sendspin/config` 응답에 `config_revision: null`을 추가했다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 2개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **612 passed in 53.07s**.
+- **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
