@@ -1584,10 +1584,11 @@ async def test_aiosendspin_client_negotiates_volume_mute_and_lead_time(
     client, url, expected_id = captured[0]
     assert url == "ws://ma.local:8927/sendspin"
     assert expected_id == "ma-1"
+    assert client.player_support.buffer_capacity == 529200
     cmds = client.state_supported_commands
     assert PlayerCommand.VOLUME in cmds and PlayerCommand.MUTE in cmds
     assert client.required_lead_time_ms == CLIENT_REQUIRED_LEAD_TIME_MS
-    assert client.required_lead_time_ms >= 800.0
+    assert client.required_lead_time_ms == 2600.0
     assert client.min_buffer_ms == CLIENT_MIN_BUFFER_MS
     assert client.min_buffer_ms >= 500.0
     await transport.disconnect(SID)
@@ -2781,7 +2782,7 @@ async def test_output_delay_measurement_and_lead_time_sync(tmp_path):
     state = manager.state()["speakers"][0]
     assert state["output_delay_ms"] == 205.0
     assert state["output_delay_source"] == "a2dp_reported"
-    assert lead_updates[-1] == (SID, 955.0)
+    assert lead_updates[-1] == (SID, 2755.0)
 
     # Unavailable / malformed / negative / excessive delay falls back to 50 ms.
     for bad in (
@@ -2806,6 +2807,8 @@ async def test_output_delay_measurement_and_lead_time_sync(tmp_path):
     state = manager.state()["speakers"][0]
     assert state["output_delay_ms"] == 25.0
     assert state["output_delay_source"] == "pipewire_estimated"
+    manager.tick()
+    assert lead_updates[-1] == (SID, 800.0)
 
     await manager.stop()
     db.db.close()
@@ -3192,5 +3195,151 @@ async def test_artwork_http_endpoint_auth_and_cache_headers(tmp_path):
         )
         assert r.status == 405
 
+    await manager.stop()
+    db.db.close()
+
+
+@pytest.mark.parametrize("rate", [44100, 48000])
+async def test_negotiated_burst_and_levels(tmp_path, rate):
+    from bluadio.sendspin_client import CLIENT_BUFFER_BYTES
+
+    ctrl, db, _, _, transport, outputs, _ = _make_control(tmp_path)
+    await ctrl.proxy.refresh()
+    manager = ctrl.sendspin
+    manager._has_subscribers = lambda: True
+    await manager.apply_config(_server_config("ma"))
+    sess = manager._session(SID)
+    idle = {
+        "idle": True,
+        "connection_epoch": sess.connection_epoch,
+        "route_id": ROUTE,
+        "command": "volume_set",
+        "volume": 0.21,
+    }
+    with pytest.raises(Fault):
+        await manager.command(SID, {**idle, "connection_epoch": "old"})
+    await manager.command(SID, idle)
+    assert transport.states[-1][2:] == (21, False)
+    assert not ctrl.proxy.book.live()
+    cbs = transport.callbacks[SID]
+    cbs["server_command"]({"command": "volume", "volume": 32})
+    cbs["server_command"]({"command": "mute", "mute": True})
+    await sess.report_task
+    assert transport.states[-1][2:] == (32, True)
+    fmt = {"codec": "pcm", "channels": 2, "sample_rate": rate, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    chunk = bytes(rate * 4 // 50)
+    for i in range(CLIENT_BUFFER_BYTES // len(chunk)):
+        cbs["audio_chunk"](2000000 + i * 20000, chunk, fmt)
+    pending = sess.pending_request
+    assert pending and not sess.failure_reason
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    assert lease["source"] == "sendspin"
+    await asyncio.sleep(0.05)
+
+    assert not outputs[0].chunks
+    transport.now_val_us = 1_950_000
+    sess.active_buffer_event.set()
+    await asyncio.sleep(0.02)
+    # First frame is due. Keep seven more 20 ms blocks ready, not the whole burst.
+    assert len(outputs[0].chunks) == 8
+    assert outputs[0].volume == 0.32 and outputs[0].muted
+    assert not sess.failure_reason
+    with pytest.raises(Fault):
+        await manager.command(SID, idle)
+    from test_devices import FakeDeviceRadio
+
+    from bluadio.avrcp import normalize_volume
+    from bluadio.devices import DeviceManager, _DeviceRecord
+
+    radio = FakeDeviceRadio()
+    devices = DeviceManager(db.identity(), db, radio, lambda: 100.0)
+    did = str(uuid4())
+    devices._records[did] = _DeviceRecord(
+        did,
+        KEY,
+        ADAPTER,
+        ADDRESS,
+        SID,
+        False,
+        1,
+        "Speaker",
+        None,
+        ["avrcp"],
+        "off",
+        [],
+        connected=True,
+        connection_epoch="bt",
+    )
+    devices.avrcp.on_connected(did, "bt")
+    devices.observe_avrcp_volume(
+        did, connection_epoch="bt", raw_volume=72, available=True, signal_seq=1
+    )
+    radio.can_write_device_volume = lambda adapter, address: (
+        (adapter, address) == (ADAPTER, ADDRESS)
+    )
+    writes = []
+
+    async def write(adapter, address, raw, *, valid, before_write):
+        assert valid()
+        before_write()
+        writes.append(raw)
+        return raw
+
+    radio.write_device_volume = write
+    ctrl.proxy.device_volume_report = devices.device_volume_report
+    ctrl.proxy.set_device_volume = devices.set_device_volume
+    ctrl.proxy.mark_mpv_volume = devices.mark_mpv_volume
+    ctrl.proxy.command(
+        SID,
+        {
+            "lease_id": lease["lease_id"],
+            "generation": 10,
+            "request_id": str(uuid4()),
+            "command_seq": 1,
+            "command": "volume_set",
+            "args": {"volume": 0.57, "volume_axis": "device", "connection_epoch": "bt"},
+        },
+    )
+    await ctrl.proxy.work[lease["lease_id"]]
+    assert not writes
+    assert sess.reported_volume == normalize_volume(72) and outputs[0].volume == 0.32
+    cbs["server_command"]({"command": "volume", "volume": 42})
+    await sess.remote_volume_task
+    assert sess.reported_volume == normalize_volume(53) and outputs[0].volume == 0.32
+    devices.observe_avrcp_volume(
+        did, connection_epoch="bt", raw_volume=42, available=True, signal_seq=2
+    )
+    manager.tick()
+    await sess.report_task
+    assert transport.states[-1][2] == 33
+    reports = len(transport.states)
+    cbs["server_command"]({"command": "volume", "volume": 33})
+    cbs["server_command"]({"command": "mute", "mute": True})
+    await asyncio.sleep(0)
+    assert len(transport.states) == reports
+    with pytest.raises(Fault):
+        await manager.set_volume(
+            lease, {"volume_axis": "device", "volume": 0.95, "connection_epoch": "old"}
+        )
+    assert writes == [53]
+    await manager.set_volume(lease, {"volume": 0.32})
+    assert sess.device_epoch is None and sess.reported_volume == 0.32
     await manager.stop()
     db.db.close()

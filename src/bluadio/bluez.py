@@ -556,6 +556,17 @@ class BlueZ:
             if prev_dev_changed and prev is not None:
                 self._emit_volume_transition(prev["device"], before_old, seq)
             self._emit_volume_transition(device_path, before, seq)
+            # A2DP can become writable without a change to absolute volume.
+            if (prev or {}).get("state") != self.volumes[path]["state"]:
+                ident = self._device_identity(device_path)
+                if ident:
+                    self._notify_device(
+                        {
+                            "type": "avrcp_transport_state",
+                            "adapter_id": ident[0],
+                            "address": ident[1],
+                        }
+                    )
 
     def can_write_device_volume(self, adapter_id: str, address: str) -> bool:
         root = self.paths.get(adapter_id)

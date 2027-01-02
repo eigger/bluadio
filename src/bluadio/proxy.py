@@ -88,6 +88,7 @@ class Proxy:
         self.set_device_volume: (
             Callable[[dict, str, dict, Callable[[], bool]], Awaitable[None]] | None
         ) = None
+        self.device_volume_report: Callable[[dict, str], dict] | None = None
         self.mark_mpv_volume: Callable[[str, str], None] | None = None
         self.device_volume_leases: set[str] = set()
         self.finite_holds: dict[str, dict] = {}
@@ -1243,6 +1244,23 @@ class Proxy:
         if hold and audio and hasattr(audio, "suspended_finite"):
             audio.suspended_finite.pop(hold["speaker_id"], None)
 
+    def _validate_volume(self, lease: dict, args: dict) -> None:
+        require(isinstance(args, dict))
+        axis = args.get("volume_axis", "mpv")
+        require(axis in ("mpv", "device"))
+        if axis == "device":
+            require(
+                isinstance(args.get("connection_epoch"), str)
+                and bool(args["connection_epoch"])
+            )
+            require(
+                self.set_device_volume is not None
+                and not lease["adapter_id"].startswith("pw-"),
+                "volume_axis_locked",
+                409,
+            )
+        require(type(args.get("volume")) in (float, int) and 0 <= args["volume"] <= 1)
+
     def command(self, sid: str, b: dict) -> dict:
         rid = uuid(b["request_id"])
         fp = signature({"speaker": sid, "command": b})
@@ -1262,15 +1280,7 @@ class Proxy:
             if cmd not in ("stop", "disconnect", "switch_to", "volume_set", "mute_set"):
                 raise Fault("source_mismatch", 409)
             if cmd == "volume_set":
-                require(
-                    args.get("volume_axis", "mpv") == "mpv",
-                    "source_mismatch",
-                    409,
-                )
-                require(
-                    type(args.get("volume")) in (float, int)
-                    and 0 <= args["volume"] <= 1
-                )
+                self._validate_volume(lease, args)
             if cmd == "mute_set":
                 require(type(args.get("muted")) is bool)
             if cmd == "switch_to":
@@ -1378,20 +1388,7 @@ class Proxy:
             position = args["position"]
             require(type(position) in (float, int) and 0 <= position)
         if cmd == "volume_set":
-            axis = args.get("volume_axis", "mpv")
-            require(axis in ("mpv", "device"))
-            if axis == "device":
-                require(
-                    isinstance(args.get("connection_epoch"), str)
-                    and bool(args["connection_epoch"])
-                )
-                require(
-                    self.set_device_volume is not None
-                    and not lease["adapter_id"].startswith("pw-"),
-                    "volume_axis_locked",
-                    409,
-                )
-            require(type(args["volume"]) in (float, int) and 0 <= args["volume"] <= 1)
+            self._validate_volume(lease, args)
         if cmd == "mute_set":
             require(type(args["muted"]) is bool)
         if cmd in ("play_url", "announce"):

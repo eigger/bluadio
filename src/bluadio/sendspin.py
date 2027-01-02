@@ -40,6 +40,7 @@ MAX_PREBUFFER_SECONDS = 5.0
 MAX_ACTIVE_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_ACTIVE_BUFFER_SECONDS = 6.0
 MAX_LATE_FRAME_MS = 50.0
+PCM_WRITE_AHEAD_MS = 150.0
 OUTPUT_TIMEOUT_S = 10.0
 STATE_REPORT_TIMEOUT_S = 2.0
 CLOCK_RECHECK_S = 0.05
@@ -53,6 +54,7 @@ PIPEWIRE_BASE_DELAY_MS = 25.0
 WIRED_OUTPUT_DELAY_MS = 25.0
 MAX_OUTPUT_DELAY_MS = 2000.0
 MIN_REQUIRED_LEAD_TIME_MS = 800.0
+BLUETOOTH_LINK_BUDGET_MS = 1800.0
 MAX_REQUIRED_LEAD_TIME_MS = 3000.0
 ECHO_SUPPRESS_WINDOW_S = 2.0
 MAX_ARTWORK_BYTES = 1024 * 1024
@@ -157,7 +159,17 @@ class _SpeakerSession:
     artwork_bytes: bytes | None = field(default=None, repr=False)
     artwork_content_type: str | None = None
     artwork_hash: str | None = None
-    volume: float = 0.5
+    volume: float = 0.5  # PCM gain remains fixed while the device axis is selected.
+    device_epoch: str | None = None
+    device_level: float | None = None
+    level_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    report_task: asyncio.Task | None = None
+    report_dirty: bool = False
+    remote_volume_task: asyncio.Task | None = None
+    pending_level: float | None = None
+    volume_revision: int = 0
+    mute_revision: int = 0
+
     muted: bool = False
     last_sent_volume: int | None = None
     last_sent_volume_until: float = 0.0
@@ -186,6 +198,10 @@ class _SpeakerSession:
     dropped_late_frames: int = 0
     reconnect_at: float = 0.0
     reconnect_backoff_s: float = RECONNECT_BASE_S
+
+    @property
+    def reported_volume(self) -> float:
+        return self.volume if self.device_level is None else self.device_level
 
     @asynccontextmanager
     async def output_operation(self) -> AsyncIterator[None]:
@@ -453,10 +469,13 @@ class SendspinManager:
         setter = getattr(self._transport, "set_required_lead_time_ms", None)
         if not callable(setter):
             return
-        delay_ms, _ = self._measure_output_delay(sid)
+        delay_ms, source = self._measure_output_delay(sid)
+        link_ms = 0.0 if source == "pipewire_estimated" else BLUETOOTH_LINK_BUDGET_MS
         target = max(
             MIN_REQUIRED_LEAD_TIME_MS,
-            min(MAX_REQUIRED_LEAD_TIME_MS, round(600.0 + delay_ms + 150.0, 1)),
+            min(
+                MAX_REQUIRED_LEAD_TIME_MS, round(600.0 + link_ms + delay_ms + 150.0, 1)
+            ),
         )
         if (
             sess.reported_lead_time_ms is None
@@ -682,7 +701,10 @@ class SendspinManager:
             "output_delay_source": delay_source,
             "announcing": sess.announcing,
             "announce_epoch": sess.announce_epoch,
-            "volume": sess.volume,
+            "volume": sess.reported_volume,
+            "pcm_volume": sess.volume,
+            "volume_revision": sess.volume_revision,
+            "mute_revision": sess.mute_revision,
             "muted": sess.muted,
             "failure_reason": sess.failure_reason,
             "pending_request": pending,
@@ -1072,6 +1094,7 @@ class SendspinManager:
         pid = getter(sid) if callable(getter) else None
         sess.protocol_client_id = pid if isinstance(pid, str) and pid else None
         sess.connection_epoch = str(uuid4())
+        sess.volume_revision = sess.mute_revision = 0
         sess.report_rejection = False
         sess.available_reported = None
         sess.reported_lead_time_ms = None
@@ -1131,7 +1154,7 @@ class SendspinManager:
         avail = self._compute_available(sid)
         if not force and not sess.report_rejection and sess.available_reported == avail:
             return
-        vol_int = max(0, min(100, round(sess.volume * 100)))
+        vol_int = max(0, min(100, round(sess.reported_volume * 100)))
         try:
             async with asyncio.timeout(STATE_REPORT_TIMEOUT_S):
                 await self._transport.send_player_state(
@@ -1534,6 +1557,110 @@ class SendspinManager:
             speaker_id=sid,
         )
 
+    def _report_levels(self, sess: _SpeakerSession) -> None:
+        """Coalesce slider bursts without losing the final volume or mute."""
+        sess.report_dirty = True
+        if sess.report_task and not sess.report_task.done():
+            return
+
+        async def report() -> None:
+            while sess.report_dirty and sess.connected_to_server:
+                sess.report_dirty = False
+                await self._push_availability(sess.speaker_id, force=True)
+
+        sess.report_task = asyncio.create_task(report())
+
+    def _level_changed(self, sess: _SpeakerSession) -> None:
+        sid = sess.speaker_id
+        self._report_levels(sess)
+        self._emit(
+            "sendspin.state_changed", self._public_speaker_state(sid), speaker_id=sid
+        )
+
+    def _read_device_level(
+        self, sess: _SpeakerSession, lease: dict, address: str
+    ) -> None:
+        proxy = self._proxy_provider()
+        if not proxy or not proxy.device_volume_report:
+            return
+        report = proxy.device_volume_report(lease, address)
+        level = report.get("volume")
+        if (
+            report.get("connection_epoch") == sess.device_epoch
+            and report.get("volume_axis") == "device"
+            and report.get("available")
+            and type(level) in (float, int)
+            and 0 <= level <= 1
+            and level != sess.device_level
+        ):
+            sess.device_level = level
+            self._level_changed(sess)
+
+    async def _write_device_level(
+        self, sess: _SpeakerSession, lease: dict, args: dict
+    ) -> None:
+        proxy = self._proxy_provider()
+        route = self._route_for(sess.speaker_id)
+        if (
+            not proxy
+            or not proxy.set_device_volume
+            or not proxy.device_volume_report
+            or not route
+        ):
+            raise Fault("volume_axis_locked", 409)
+        lid = lease["lease_id"]
+        epoch = args["connection_epoch"]
+        address = route[1]
+        generation = sess.stream_generation
+
+        def valid() -> bool:
+            return bool(
+                sess.state == "playing"
+                and sess.connected_to_server
+                and not sess.draining_until_end
+                and sess.stream_generation == generation
+                and sess.active_lease
+                and sess.active_lease["lease_id"] == lid
+                and proxy.book.valid(lid)
+                and route[0]["route_id"] == lease["route_id"]
+                and sess.device_epoch in (None, epoch)
+            )
+
+        require(valid(), "volume_axis_locked", 409)
+        await proxy.set_device_volume(lease, address, args, valid)
+        require(valid(), "outcome_unknown", 409)
+        proxy.device_volume_leases.add(lid)
+        sess.device_epoch = epoch
+        sess.last_sent_volume = None
+        self._read_device_level(sess, lease, address)
+        require(sess.device_level is not None, "outcome_unknown", 409)
+
+    async def _server_device_volume(
+        self, sess: _SpeakerSession, lease: dict, epoch: str
+    ) -> None:
+        while sess.pending_level is not None:
+            async with sess.level_lock:
+                level, sess.pending_level = sess.pending_level, None
+                if sess.device_epoch != epoch or level is None:
+                    return
+                if round(sess.reported_volume * 100) == round(level * 100):
+                    continue
+                try:
+                    await self._write_device_level(
+                        sess, lease, {"volume": level, "connection_epoch": epoch}
+                    )
+                except Exception:
+                    sess.pending_level = None
+                    self._emit(
+                        "sendspin.error",
+                        {
+                            "speaker_id": sess.speaker_id,
+                            "error_code": "volume_axis_locked",
+                        },
+                        speaker_id=sess.speaker_id,
+                    )
+                self._report_levels(sess)
+
     def _on_server_command(self, sid: str, data: dict) -> None:
         sess = self._session(sid)
         cmd = data.get("command")
@@ -1551,14 +1678,33 @@ class SendspinManager:
                 sess.last_sent_volume_until = 0.0
                 if expected == vol_int and self._clock() <= until:
                     return
-                sess.volume = round(vol_int / 100.0, 4)
+                if vol_int == round(sess.reported_volume * 100) and not (
+                    sess.remote_volume_task and not sess.remote_volume_task.done()
+                ):
+                    # Echoes must not quantize an AVRCP readback to a new target.
+                    self._emit(
+                        "sendspin.state_changed",
+                        self._public_speaker_state(sid),
+                        speaker_id=sid,
+                    )
+                    return
+                level = round(vol_int / 100.0, 4)
+                if sess.draining_until_end or not sess.connected_to_server:
+                    return
+                if sess.device_epoch and sess.active_lease:
+                    sess.pending_level = level
+                    if not sess.remote_volume_task or sess.remote_volume_task.done():
+                        sess.remote_volume_task = asyncio.create_task(
+                            self._server_device_volume(
+                                sess, sess.active_lease, sess.device_epoch
+                            )
+                        )
+                    return
+                sess.volume_revision += 1
+                sess.volume = level
                 if sess.output is not None:
                     sess.volume = sess.output.set_volume(sess.volume)
-                self._emit(
-                    "sendspin.state_changed",
-                    self._public_speaker_state(sid),
-                    speaker_id=sid,
-                )
+                self._level_changed(sess)
         elif cmd == "mute":
             raw = data.get("mute")
             if type(raw) is bool:
@@ -1568,20 +1714,20 @@ class SendspinManager:
                 sess.last_sent_muted_until = 0.0
                 if expected_muted is raw and self._clock() <= until:
                     return
+                if raw == sess.muted:
+                    return
+                sess.mute_revision += 1
                 if raw:
                     sess.invalidate_announcement()
                 sess.muted = raw
                 if sess.output is not None:
                     sess.muted = sess.output.set_mute(sess.muted)
-                self._emit(
-                    "sendspin.state_changed",
-                    self._public_speaker_state(sid),
-                    speaker_id=sid,
-                )
+                self._level_changed(sess)
 
     def _on_disconnect(self, sid: str) -> None:
         sess = self._session(sid)
         sess.connected_to_server = False
+        sess.pending_level = None
         sess.connected_server_url = None
         sess.connected_server_id = None
         sess.connected_route_id = None
@@ -1792,11 +1938,13 @@ class SendspinManager:
                 if self._is_stale_frame(sess, first_ts):
                     on_error("sendspin_lead_time_insufficient")
                     return
+            next_pcm_us: int | None = None
             waiting_head = None
             wait_started = 0.0
             loop = asyncio.get_running_loop()
             while valid() and not sess.active_buffer_closed:
                 if sess.applied_output_clear_epoch < sess.pending_output_clear_epoch:
+                    next_pcm_us = None
                     target_clear = sess.pending_output_clear_epoch
                     if output is not None and valid():
                         next_format = sess.audio_format or active_format
@@ -1845,7 +1993,9 @@ class SendspinManager:
                     ):
                         await sess.active_buffer_event.wait()
                     continue
-                # Leave the head cancellable until the local playout deadline.
+                # Anchor the first frame and every discontinuity to server time.
+                # A continuous stream needs enough queued PCM for the next PipeWire
+                # read even when an event-loop wakeup is late.
                 # Recompute frequently because the server clock estimate can move.
                 head = sess.active_buffer[0]
                 if head is not waiting_head:
@@ -1853,17 +2003,23 @@ class SendspinManager:
                     wait_started = loop.time()
                 _, frame_ts, _ = head
                 lead = self._remaining_lead_ms(sess, frame_ts)
+                contiguous = (
+                    next_pcm_us is not None and abs(frame_ts - next_pcm_us) <= 1000
+                )
+                ahead = PCM_WRITE_AHEAD_MS if contiguous else 0.0
                 if (
                     lead is None
                     or lead > MAX_ACTIVE_BUFFER_SECONDS * 1000
-                    or (lead > 0 and loop.time() - wait_started >= MAX_CLOCK_WAIT_S)
+                    or (lead > ahead and loop.time() - wait_started >= MAX_CLOCK_WAIT_S)
                 ):
                     on_error("sendspin_lead_time_insufficient")
                     return
-                if lead > 0:
+                if lead > ahead:
                     sess.active_buffer_event.clear()
                     try:
-                        async with asyncio.timeout(min(lead / 1000, CLOCK_RECHECK_S)):
+                        async with asyncio.timeout(
+                            min((lead - ahead) / 1000, CLOCK_RECHECK_S)
+                        ):
                             await sess.active_buffer_event.wait()
                     except TimeoutError:
                         pass
@@ -1885,6 +2041,9 @@ class SendspinManager:
                         sess.latest_output_ts = frame_ts
                     async with sess.output_operation():
                         await output.write_pcm(chunk)
+                        next_pcm_us = frame_ts + round(
+                            len(chunk) * 1_000_000 / self._pcm_byte_rate(active_format)
+                        )
         except asyncio.CancelledError:
             raise
         except Fault as exc:
@@ -1908,6 +2067,13 @@ class SendspinManager:
             return True
         sess.state = "draining"
         sess.draining_until_end = True
+        sess.pending_level = None
+        if sess.remote_volume_task and not sess.remote_volume_task.done():
+            sess.remote_volume_task.cancel()
+            await asyncio.gather(sess.remote_volume_task, return_exceptions=True)
+        if sess.device_epoch:
+            sess.device_epoch = None
+            sess.device_level = None
         self._clear_prebuffer(sess)
         sess.active_buffer_closed = True
         self._clear_active_buffer(sess, None)
@@ -2005,11 +2171,43 @@ class SendspinManager:
         """Adjust only this speaker's individual output volume; suppress server echo."""
         sid = lease["speaker_id"]
         sess = self._session(sid)
+        async with sess.level_lock:
+            if sess.active_lease:
+                require(
+                    sess.active_lease["lease_id"] == lease["lease_id"]
+                    and not sess.draining_until_end,
+                    "lease_expired",
+                    409,
+                )
+            if args.get("volume_axis") == "device":
+                await self._write_device_level(sess, lease, args)
+                return {"volume": sess.volume, "muted": sess.muted}
+            if sess.device_epoch:
+                proxy = self._proxy_provider()
+                route = self._route_for(sid)
+                if not proxy or not route or not proxy.mark_mpv_volume:
+                    raise Fault("volume_axis_locked", 409)
+                require(
+                    args["volume"] == sess.volume
+                    and proxy.book.valid(lease["lease_id"]),
+                    "volume_axis_locked",
+                    409,
+                )
+                proxy.mark_mpv_volume(lease["adapter_id"], route[1])
+                proxy.device_volume_leases.discard(lease["lease_id"])
+                sess.device_epoch = None
+                sess.device_level = None
+                sess.pending_level = None
+            return await self._set_pcm_volume(sess, args)
+
+    async def _set_pcm_volume(self, sess: _SpeakerSession, args: dict) -> dict:
+        sid = sess.speaker_id
         level = max(0.0, min(1.0, float(args["volume"])))
         if sess.output is not None:
             level = sess.output.set_volume(level)
         sess.volume = round(level, 4)
-        vol_int = max(0, min(100, round(sess.volume * 100)))
+        sess.volume_revision += 1
+        vol_int = max(0, min(100, round(sess.reported_volume * 100)))
         sess.last_sent_volume = vol_int
         sess.last_sent_volume_until = self._clock() + ECHO_SUPPRESS_WINDOW_S
         try:
@@ -2032,10 +2230,15 @@ class SendspinManager:
         """Adjust only this speaker's individual output mute; suppress server echo."""
         sid = lease["speaker_id"]
         sess = self._session(sid)
+        return await self._set_session_mute(sess, args)
+
+    async def _set_session_mute(self, sess: _SpeakerSession, args: dict) -> dict:
+        sid = sess.speaker_id
         muted = bool(args["muted"])
         if sess.output is not None:
             muted = sess.output.set_mute(muted)
         sess.muted = muted
+        sess.mute_revision += 1
         if muted:
             sess.invalidate_announcement()
         sess.last_sent_muted = muted
@@ -2168,9 +2371,39 @@ class SendspinManager:
         cmd = body.get("command")
         require(isinstance(cmd, str))
         lease = self._active_lease_for(sid)
+        if "idle" in body:
+            require(body["idle"] is True and "volume_axis" not in body)
+            sess = self._sessions.get(sid)
+            if (
+                lease
+                or not sess
+                or not sess.connected_to_server
+                or sess.state != "idle"
+                or sess.active_lease
+                or sess.output
+                or not self._compute_ready(sid)[0]
+                or body.get("connection_epoch") != sess.connection_epoch
+                or body.get("route_id") != self._speakers_cfg[sid]["route_id"]
+                or cmd not in ("volume_set", "mute_set")
+            ):
+                raise Fault("source_mismatch", 409)
+            # No playback lease or device write is created by an idle level change.
+            if cmd == "volume_set":
+                require(
+                    type(body.get("volume")) in (int, float)
+                    and 0 <= body["volume"] <= 1
+                )
+                return await self._set_pcm_volume(sess, body)
+            require(type(body.get("muted")) is bool)
+            return await self._set_session_mute(sess, body)
         if not lease or lease.get("source") != "sendspin":
             raise Fault("source_mismatch", 409)
         if cmd == "volume_set":
+            require(
+                "volume_axis" not in body and not self._session(sid).device_epoch,
+                "volume_axis_locked",
+                409,
+            )
             require(
                 type(body.get("volume")) in (int, float) and 0 <= body["volume"] <= 1
             )
@@ -2239,6 +2472,9 @@ class SendspinManager:
         sess = self._sessions.get(sid)
         if sess is not None:
             self._cancel_pending(sess)
+            if sess.report_task and not sess.report_task.done():
+                sess.report_task.cancel()
+                await asyncio.gather(sess.report_task, return_exceptions=True)
             sess.invalidate_announcement()
             if sess.announce_task is not None and not sess.announce_task.done():
                 await asyncio.gather(sess.announce_task, return_exceptions=True)
@@ -2374,6 +2610,14 @@ class SendspinManager:
                     self._reconnect_speaker(sid)
                 )
             elif sess.connected_to_server:
+                if (
+                    sess.device_epoch
+                    and sess.active_lease
+                    and not sess.level_lock.locked()
+                ):
+                    route = self._route_for(sid)
+                    if route:
+                        self._read_device_level(sess, sess.active_lease, route[1])
                 self._sync_lead_time(sid)
                 if not sess.availability_lock.locked() and (
                     sess.report_rejection

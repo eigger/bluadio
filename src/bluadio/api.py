@@ -141,6 +141,7 @@ class Control:
             if self.devices:
                 self.proxy.device_busy = self.devices.busy_adapters
                 self.proxy.set_device_volume = self.devices.set_device_volume
+                self.proxy.device_volume_report = self.devices.device_volume_report
                 self.proxy.mark_mpv_volume = self.devices.mark_mpv_volume
                 if (
                     self.devices.profile_backend is not None
