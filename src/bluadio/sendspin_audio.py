@@ -110,6 +110,7 @@ class PipeWireSendspinOutput:
         self._volume = 0.5
         self._muted = False
         self._bit_depth = 16
+        self._finishing = False
         self._delay_ms = 50.0
         self._clear_epoch = 0
         self._io_lock = asyncio.Lock()
@@ -133,7 +134,7 @@ class PipeWireSendspinOutput:
             return
         if linked:
             self._verified.set()
-        elif self._verified.is_set():
+        elif self._verified.is_set() and not self._finishing:
             self._fail("sink_missing")
 
     def _fail(self, code: str) -> None:
@@ -159,6 +160,7 @@ class PipeWireSendspinOutput:
     async def _spawn_and_verify(
         self, sink: Sink, rate: int, channels: int, pw_format: str
     ) -> None:
+        self._finishing = False
         self._token = str(uuid4())
         self._graph = Graph()
         self._sink = sink
@@ -319,6 +321,17 @@ class PipeWireSendspinOutput:
     def set_mute(self, muted: bool) -> bool:
         self._muted = bool(muted)
         return self._muted
+
+    async def finish(self) -> None:
+        """Signal EOF and wait for pw-cat to drain before releasing the lease."""
+        async with self._io_lock:
+            proc = self._process
+            if proc is None or proc.stdin is None or not self._valid() or self._error:
+                raise Fault("playback_failed", 409)
+            self._finishing = True
+            proc.stdin.close()
+            if await proc.wait() != 0:
+                raise Fault("playback_failed", 409)
 
     async def clear(self) -> None:
         # Advance the clear epoch before locking so any queued write_pcm aborts.

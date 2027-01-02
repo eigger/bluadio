@@ -315,12 +315,14 @@ class AioSendspinTransport:
         muted: bool,
     ) -> None:
         client = self._clients.get(speaker_id)
-        if client is not None and client.connected:
-            await client.send_player_state(
-                available=available,
-                volume=max(0, min(100, int(volume))),
-                muted=bool(muted),
-            )
+        if client is None or not client.connected:
+            # The manager must not cache an unavailable report we never sent.
+            raise RuntimeError("Sendspin server not connected")
+        await client.send_player_state(
+            available=available,
+            volume=max(0, min(100, int(volume))),
+            muted=bool(muted),
+        )
 
     async def send_group_command(
         self,

@@ -208,7 +208,11 @@ class Control:
                 proxy_provider=lambda: self.proxy,
                 has_session=lambda: bool(self.session and self.session.token_hash),
                 has_subscribers=lambda: bool(
-                    self.clients and self.session and self.session.token_hash
+                    self.queues
+                    and self.session
+                    and self.session.token_hash
+                    and self.sendspin
+                    and self.sendspin.has_event_subscribers
                 ),
                 is_maintenance=lambda: bool(self.proxy and self.proxy.maintenance),
                 audio_input_busy=_audio_input_busy,
@@ -516,6 +520,8 @@ class Control:
         queue: asyncio.Queue = asyncio.Queue(128)
         self.queues[ws] = queue
         queue.put_nowait(self.event("snapshot", self.state()))
+        if self.sendspin and len(self.queues) == 1:
+            self.sendspin.controller_changed()
         sender = asyncio.create_task(self.send(ws, queue))
         try:
             async for _ in ws:
@@ -523,6 +529,8 @@ class Control:
         finally:
             self.clients.discard(ws)
             self.queues.pop(ws, None)
+            if self.sendspin and not self.queues:
+                self.sendspin.controller_changed()
             sender.cancel()
             await asyncio.gather(sender, return_exceptions=True)
         return ws

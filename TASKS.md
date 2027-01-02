@@ -816,3 +816,37 @@ M1–M5 검증 기록
 - S-R18 — 권한 철회 후 백그라운드 또는 재등록 중 종료가 확인되고 남은 출력·임대·연결이 없을 때만 종료 대기 기록을 삭제하고 저장한다. 미완료 설정의 비활성화·경로 변경 보호는 유지한다.
 - S-R19 — 설정 변경, 종료 재시도, 재등록과 장치 제거가 같은 잠금을 사용한다. 이전 세대의 재시도는 폐기한다. 종료와 서버 교체가 겹쳐도 새 연결을 취소하지 않는다.
 - 추가 회귀 3건은 수정 전 실패하고 수정 후 통과했다. Linux Docker Python 3.14 비root 환경에서 Ruff·mypy 및 서비스 전체 621건 통과. 첫 전체 실행에서 CLI 경로 누락으로 1건 실패 후 가상환경을 활성화해 전체 재검증했다. HA 2026.8.0·2026.10.4에서 각 25건의 Sendspin 시험(서비스 교차 시험 포함)이 통과했다. 별도 검토자 1명이 변경분을 검토해 차단 결함을 발견하지 못했다. 실제 MA·Bluetooth·PipeWire 출력은 미검증이다.
+
+### S-R11 부분 stream/clear 후속 작업
+
+- 쓰기 중인 청크를 포함해 출력에 제출한 최대 시작 시각이 취소 경계 이상이면 쓰기 대기를 중단하고 같은 재생 루프에서 출력을 초기화한다. 재생 여부가 불확실한 청크는 재전송하지 않는다.
+- 막힌 쓰기 중 취소 및 같은 시각의 대체 청크 재생 시험이 수정 전 시간 초과, 수정 후 통과했다. WSL Python 3.14에서 서비스 전체 621건과 HA 2026.10.4 Sendspin 25건(서비스 교차 시험 포함) 통과. 독립 정적 리뷰 1명, 차단 결함 없음.
+- 실제 PipeWire 및 Bluetooth에서 경계 직전 손실과 잔여 재생 시간은 미측정이다. 실시간 동기화, 자연 종료, 포맷 변경은 별도 후속 작업이다.
+
+### Sendspin 실시간 동기화·자연 종료·포맷 변경
+
+- [x] 동기화된 로컬 시각 기준으로 PCM을 전송한다. 대기 중 시계 보정, 동기화 상실, 과도한 미래 시각과 멈춘 시계, 대기 한도에 도달한 정상 청크를 모의 검증했다.
+- [x] 활성 재생의 마지막 예약 청크와 pw-cat EOF 완료까지 임대를 유지한다. EOF 도중 새 시작이 오면 이전 종료가 새 재생을 해제하지 않는다.
+- [x] 48→44.1→48kHz 전환 시 기존 임대에서 출력을 다시 시작하고 구 포맷 청크를 버린다. HA 공개 계약 변경 없음.
+- 독립 정적 리뷰 1명이 지적한 무기한 대기와 경계 조건을 수정했다. WSL Python 3.14 서비스 625건(Sendspin 35건 포함), HA 2026.10.4 Sendspin 25건(서비스 교차 시험 포함), Ruff 검사·포맷 및 변경 서비스 모듈 3개 mypy 통과.
+- [ ] 실제 Music Assistant와 PipeWire·Bluetooth에서 장시간 시차, 자연 종료의 마지막 음절, 포맷 전환 공백과 다른 방 오출력 여부를 측정한다. 현재 출력 지연은 50ms 추정치다.
+
+검증 명령은 각 저장소 루트에서 실행했다. 서비스는 WSL Python 3.14.7과 aiosendspin 14.0.2, HA는 2026.10.4 환경을 사용했다.
+
+- 서비스 전체 `python -m pytest -q`, 집중 시험 `python -m pytest tests/test_sendspin.py -q`
+- `ruff check src/bluadio/runtime.py src/bluadio/sendspin*.py tests/test_sendspin.py`, 동일 경로에 `ruff format --check`
+- `mypy src/bluadio/runtime.py src/bluadio/sendspin.py src/bluadio/sendspin_audio.py`
+- HA `BLUADIO_TEST_SERVICE=../bluadio PYTHONPATH=.:../bluadio/src python -m pytest tests/components/bluadio/test_sendspin*.py -q`
+
+### Sendspin 제어 채널과 상태 보고 복구
+
+- [x] 개인 스냅샷은 공유 이벤트 순번을 유지한다. 일반 이벤트와 Sendspin 이벤트 중 하나라도 구독자가 없으면 시작을 허용하지 않는다. 재구독해도 미승인 요청을 복원하지 않는다. 서버 재연결 성공 시 이전 단절 오류를 해제한다.
+- [x] 시작 거절·만료 후 참여 불가를 알린 뒤 다음 점검에서 가용성을 재평가한다. 미전송 거절이 남아 있으면 새 스트림을 받지 않는다. 연결이 없거나 2초 내 상태 보고에 실패하면 성공으로 기록하지 않는다. 양방향 선점은 단일 대상 검증 조건을 유지하고 mpv 재생 중 범위가 불명확하면 참여 가능으로 광고하지 않는다.
+- [x] 독립 정적 리뷰 1명이 지적한 새 재생과 이전 거절 보고 간 경합, 상태 보고 무기한 대기를 수정했다. 해당 조건과 실패 후 재시도, 단절 후 전송 실패 시험을 추가했다. 재검토에서 추가 차단 결함은 발견되지 않았다.
+- [ ] 실제 Music Assistant와 PipeWire·Bluetooth에서 단절·재연결, 음향 지연, 그룹 전환과 오출력 여부를 확인한다. 현재 group/update에는 구성원 수가 없으므로 단일 대상 전환을 검증하려면 서버 지원이 필요하다.
+
+검증은 WSL의 양쪽 로컬 작업본으로 진행했다. MA 서버·무선 장치·오디오 출력은 모의 구현이다.
+
+- 서비스 Python 3.14.7, aiosendspin 14.0.2에서 `python -m pytest -q` 628건 통과(Sendspin 38건 포함). `ruff check src tests`, `ruff format --check src tests`, `mypy src` 통과.
+- HA 2026.8.0과 2026.10.4에서 `BLUADIO_TEST_SERVICE=../bluadio PYTHONPATH=.:../bluadio/src python -m pytest -q tests/components/bluadio` 각각 627건 통과(Sendspin 교차 시험 11건 포함). `ruff check custom_components tests`, `ruff format --check custom_components tests` 통과.
+- 독립 정적 리뷰에서 이전 거절 보고와 신규 시작 간 경합, 상태 보고 대기 상한 누락을 발견해 수정했다. 재검토에서 추가 차단 결함은 발견되지 않았다.
