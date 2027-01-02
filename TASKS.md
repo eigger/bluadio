@@ -802,3 +802,11 @@ M1–M5 검증 기록
 - **S-R15 (전송 계층 연결 종료 확인):** `AioSendspinTransport._disconnect_unlocked()`에서 `disconnect()` 성공과 `client.connected is False`를 확인할 때까지 `_clients` 참조를 유지하고 예외를 상위로 전파하도록 수정했다.
 - **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 3개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **616 passed in 61.39s**.
 - **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
+
+### PR #71 6차 독립 리뷰 조치 (S-R16, S-R17)
+
+- **공통 연결 허용 게이트 도입:** `_pending_disables_or_changes_speaker()`와 `_can_connect_speaker()`를 단일 기준점으로 추가하고 `_connect_epoch`·`has_session`·`_revoked`·`_inflight_connects`·`_teardown_tasks`를 도입해 최초 연결, 자동 재연결(`tick()`·`_on_disconnect()`), 설정 변경, 서비스 재시작, 인증 복구(`on_session_change()`), 준비 판정(`_compute_ready()`) 경로가 모두 같은 허용 조건을 검사하도록 통합했다.
+- **S-R16 (비활성화 실패 후 재시작 재연결 차단):** `_pending_teardown` 대상 및 미완료 요청이 비활성화/변경하려는 스피커의 신규·자동 재연결을 금지하고, 미완료 정리를 `tick()`·`on_session_change(authorized=True)`에서 우선 재시도한다. 다른 정상 스피커의 연결·재생은 유지한다(`_pending_disables_or_changes_speaker()`).
+- **S-R17 (HA 권한 철회 후 재연결 차단):** `api.py`에서 `has_session`을 연결하고 `revoke()` 시 `_revoked=True` 및 `_connect_epoch` 선증가, `_reconnect_tasks`·`_inflight_connects`·`_teardown_tasks` 취소·수거, 미확인 종료 대상 영속화를 수행한다. 인증 복구(`has_session() == True` 및 `on_session_change(authorized=True)`) 전까지 신규 연결을 차단하며, 진행 중이던 연결이 완료 직후 무효화되면 즉시 해제한다. 사용자 설정과 페어링 키는 보존한다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 3개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **618 passed in 48.05s**. 상대 `hass-bluadio` Docker 교차 검증도 현재 HA **617 passed in 51.87s**, 최소 HA **617 passed in 50.63s** 통과.
+- **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.

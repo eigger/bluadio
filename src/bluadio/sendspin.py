@@ -164,6 +164,7 @@ class SendspinManager:
         proxy_provider: Callable[[], Any],
         has_subscribers: Callable[[], bool],
         is_maintenance: Callable[[], bool],
+        has_session: Callable[[], bool] | None = None,
         audio_input_busy: Callable[[str], bool] | None = None,
         epoch: str = "",
     ) -> None:
@@ -173,6 +174,7 @@ class SendspinManager:
         self._output_factory = output_factory
         self._proxy_provider = proxy_provider
         self._has_subscribers = has_subscribers
+        self._has_session = has_session or (lambda: True)
         self._is_maintenance = is_maintenance
         self._audio_input_busy = audio_input_busy
         self._epoch = epoch or str(uuid4())
@@ -185,12 +187,16 @@ class SendspinManager:
         self._pending_teardown: set[str] = set()
         self._config_status: str = "applied"
         self._config_lock = asyncio.Lock()
+        self._revoked: bool = False
+        self._connect_epoch: int = 0
         self._sessions: dict[str, _SpeakerSession] = {}
         self._clients: set[web.WebSocketResponse] = set()
         self._queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
         self._seq = 0
         self._stream_tasks: dict[str, asyncio.Task] = {}
         self._reconnect_tasks: dict[str, asyncio.Task] = {}
+        self._inflight_connects: dict[str, asyncio.Task] = {}
+        self._teardown_tasks: dict[str, asyncio.Task] = {}
         self._load_config()
 
     def _load_config(self) -> None:
@@ -292,7 +298,49 @@ class SendspinManager:
             return float(sess.output.output_delay_ms())
         return DEFAULT_OUTPUT_DELAY_MS
 
+    def _pending_disables_or_changes_speaker(self, sid: str) -> bool:
+        if sid in self._pending_teardown:
+            return True
+        if self._requested_config is None:
+            return self._config_status != "applied"
+        req = self._requested_config
+        if not req.get("enabled"):
+            return True
+        if req.get("server") != self._server:
+            return True
+        req_speakers = req.get("speakers")
+        if not isinstance(req_speakers, dict):
+            return True
+        req_spk = req_speakers.get(sid)
+        if not isinstance(req_spk, dict) or not req_spk.get("enabled"):
+            return True
+        cur_spk = self._speakers_cfg.get(sid) or {}
+        if req_spk.get("route_id") != cur_spk.get("route_id"):
+            return True
+        return False
+
+    def _can_connect_speaker(self, sid: str) -> bool:
+        if self._revoked or not self._has_session():
+            return False
+        if not self._transport or not self._enabled or not self._server:
+            return False
+        if self._pending_disables_or_changes_speaker(sid):
+            return False
+        cfg = self._speakers_cfg.get(sid)
+        if not cfg or not cfg.get("enabled"):
+            return False
+        found = self._route_for(sid)
+        if not found or found[0].get("route_id") != cfg.get("route_id"):
+            return False
+        return True
+
     def _compute_ready(self, sid: str) -> tuple[bool, str | None]:
+        if (
+            self._revoked
+            or not self._has_session()
+            or self._pending_disables_or_changes_speaker(sid)
+        ):
+            return False, "disabled"
         if not self._enabled or not self._server:
             return False, "disabled"
         cfg = self._speakers_cfg.get(sid)
@@ -597,6 +645,7 @@ class SendspinManager:
                     to_teardown.add(sid)
 
             # Phase 1: Persist requested transaction BEFORE mutating applied state.
+            self._connect_epoch += 1
             self._requested_revision = rev
             self._requested_config = {
                 "enabled": enabled,
@@ -730,60 +779,114 @@ class SendspinManager:
             proxy.release(sess.active_lease)
 
     async def _connect_speaker(self, sid: str) -> None:
-        if not self._transport or not self._enabled or not self._server:
+        if not self._can_connect_speaker(sid):
             return
-        cfg = self._speakers_cfg.get(sid)
-        if not cfg or not cfg.get("enabled"):
-            return
+        assert self._transport is not None and self._server is not None
+        cfg = self._speakers_cfg[sid]
         found = self._route_for(sid)
-        if not found or found[0].get("route_id") != cfg.get("route_id"):
-            return
+        assert found is not None
         sess = self._session(sid)
-        if self._transport.is_connected(sid):
+        if self._transport.is_connected(sid) or sid in self._inflight_connects:
             return
+        connect_epoch = self._connect_epoch
+        target_url = self._server["url"]
+        target_server_id = self._server["server_id"]
+        target_route_id = cfg.get("route_id")
         route = found[0]
         client_name = str(route.get("name") or "Bluadio Speaker")[:64]
         callbacks = self._build_callbacks(sid)
-        try:
-            await self._transport.connect(
+        task = asyncio.create_task(
+            self._transport.connect(
                 sid,
                 sess.client_id,
                 client_name,
-                self._server["url"],
-                self._server["server_id"],
+                target_url,
+                target_server_id,
                 callbacks,
             )
-            sess.connected_to_server = True
-            sess.connected_server_url = self._server["url"]
-            sess.connected_server_id = self._server["server_id"]
-            sess.connected_route_id = cfg.get("route_id")
-            getter = getattr(self._transport, "protocol_client_id", None)
-            pid = getter(sid) if callable(getter) else None
-            sess.protocol_client_id = pid if isinstance(pid, str) and pid else None
-            sess.connection_epoch = str(uuid4())
-            sess.available_reported = None
-            sess.reconnect_backoff_s = RECONNECT_BASE_S
-            sess.reconnect_at = 0.0
-            if sess.failure_reason == "server_connect_failed":
-                sess.failure_reason = None
-            await self._push_availability(sid, force=True)
-            self._emit(
-                "sendspin.state_changed",
-                self._public_speaker_state(sid),
-                speaker_id=sid,
-            )
+        )
+        self._inflight_connects[sid] = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                with suppress(Exception, asyncio.CancelledError):
+                    await task
+            if self._transport.is_connected(sid):
+                disconnect_failed = False
+                try:
+                    await self._transport.disconnect(sid)
+                except Exception:
+                    disconnect_failed = True
+                if disconnect_failed or self._transport.is_connected(sid):
+                    self._pending_teardown.add(sid)
+                    self._save_config()
+            sess.connected_to_server = False
+            sess.connected_server_url = None
+            sess.connected_server_id = None
+            sess.connected_route_id = None
+            raise
         except Exception:
             sess.connected_to_server = False
-            sess.failure_reason = "server_connect_failed"
-            sess.reconnect_at = self._clock() + sess.reconnect_backoff_s
-            sess.reconnect_backoff_s = min(
-                sess.reconnect_backoff_s * 2, RECONNECT_MAX_S
-            )
-            self._emit(
-                "sendspin.error",
-                {"speaker_id": sid, "error_code": "server_connect_failed"},
-                speaker_id=sid,
-            )
+            if self._can_connect_speaker(sid):
+                sess.failure_reason = "server_connect_failed"
+                sess.reconnect_at = self._clock() + sess.reconnect_backoff_s
+                sess.reconnect_backoff_s = min(
+                    sess.reconnect_backoff_s * 2, RECONNECT_MAX_S
+                )
+                self._emit(
+                    "sendspin.error",
+                    {"speaker_id": sid, "error_code": "server_connect_failed"},
+                    speaker_id=sid,
+                )
+            return
+        finally:
+            if self._inflight_connects.get(sid) is task:
+                self._inflight_connects.pop(sid, None)
+
+        still_valid = (
+            self._connect_epoch == connect_epoch
+            and self._can_connect_speaker(sid)
+            and self._server is not None
+            and self._server["url"] == target_url
+            and self._server["server_id"] == target_server_id
+            and self._speakers_cfg.get(sid, {}).get("route_id") == target_route_id
+        )
+        if not still_valid:
+            disconnect_failed = False
+            try:
+                await self._transport.disconnect(sid)
+            except Exception:
+                disconnect_failed = True
+            if disconnect_failed or self._transport.is_connected(sid):
+                self._pending_teardown.add(sid)
+                self._save_config()
+            sess.connected_to_server = False
+            sess.connected_server_url = None
+            sess.connected_server_id = None
+            sess.connected_route_id = None
+            return
+
+        sess.connected_to_server = True
+        sess.connected_server_url = target_url
+        sess.connected_server_id = target_server_id
+        sess.connected_route_id = target_route_id
+        getter = getattr(self._transport, "protocol_client_id", None)
+        pid = getter(sid) if callable(getter) else None
+        sess.protocol_client_id = pid if isinstance(pid, str) and pid else None
+        sess.connection_epoch = str(uuid4())
+        sess.available_reported = None
+        sess.reconnect_backoff_s = RECONNECT_BASE_S
+        sess.reconnect_at = 0.0
+        if sess.failure_reason == "server_connect_failed":
+            sess.failure_reason = None
+        await self._push_availability(sid, force=True)
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
 
     async def _reconnect_speaker(self, sid: str) -> None:
         try:
@@ -792,10 +895,8 @@ class SendspinManager:
             self._reconnect_tasks.pop(sid, None)
 
     async def _sync_connections(self) -> None:
-        if not self._transport or not self._enabled or not self._server:
-            return
-        for sid, cfg in list(self._speakers_cfg.items()):
-            if not cfg.get("enabled"):
+        for sid in list(self._speakers_cfg):
+            if not self._can_connect_speaker(sid):
                 continue
             await self._connect_speaker(sid)
 
@@ -1182,11 +1283,7 @@ class SendspinManager:
         sess.group_scope = "unknown"
         sess.controller_active = False
         sess.supported_commands = []
-        if (
-            self._enabled
-            and self._server
-            and self._speakers_cfg.get(sid, {}).get("enabled")
-        ):
+        if self._can_connect_speaker(sid):
             sess.reconnect_at = self._clock() + sess.reconnect_backoff_s
         self._cancel_pending(sess, reason="server_disconnected")
         if sess.active_lease is not None:
@@ -1571,6 +1668,9 @@ class SendspinManager:
         if rt := self._reconnect_tasks.pop(sid, None):
             rt.cancel()
             await asyncio.gather(rt, return_exceptions=True)
+        if ic := self._inflight_connects.pop(sid, None):
+            ic.cancel()
+            await asyncio.gather(ic, return_exceptions=True)
         output_ok = True
         sess = self._sessions.get(sid)
         if sess is not None:
@@ -1597,10 +1697,34 @@ class SendspinManager:
             sess.connected_route_id = None
         return output_ok and transport_ok
 
+    def _has_live_resources(self, sid: str) -> bool:
+        sess = self._sessions.get(sid)
+        if sess is not None and (
+            sess.connected_to_server
+            or sess.output is not None
+            or sess.active_lease is not None
+        ):
+            return True
+        return bool(self._transport is not None and self._transport.is_connected(sid))
+
+    async def _cleanup_pending_teardown(self) -> None:
+        for sid in sorted(list(self._pending_teardown)):
+            if self._has_live_resources(sid):
+                with suppress(Exception):
+                    await self._teardown_speaker(sid, release_lease=True)
+
+    async def _retry_teardown_speaker(self, sid: str) -> None:
+        try:
+            with suppress(Exception):
+                await self._teardown_speaker(sid, release_lease=True)
+        finally:
+            self._teardown_tasks.pop(sid, None)
+
     async def on_speaker_removed(self, sid: str, route_id: str) -> None:
         cfg = self._speakers_cfg.get(sid)
         if cfg and cfg.get("route_id") not in (None, route_id):
             return
+        self._connect_epoch += 1
         if cfg is not None:
             self._speakers_cfg.pop(sid, None)
             self._save_config()
@@ -1622,6 +1746,11 @@ class SendspinManager:
 
     def tick(self) -> None:
         now = self._clock()
+        for sid in list(self._pending_teardown):
+            if self._has_live_resources(sid) and sid not in self._teardown_tasks:
+                self._teardown_tasks[sid] = asyncio.create_task(
+                    self._retry_teardown_speaker(sid)
+                )
         for sid, sess in list(self._sessions.items()):
             pending = sess.pending_request
             if pending is not None and now >= pending["deadline"]:
@@ -1633,12 +1762,10 @@ class SendspinManager:
                 )
             elif (
                 not sess.connected_to_server
-                and self._enabled
-                and self._server
-                and self._transport
-                and self._speakers_cfg.get(sid, {}).get("enabled")
+                and self._can_connect_speaker(sid)
                 and now >= sess.reconnect_at
                 and sid not in self._reconnect_tasks
+                and sid not in self._inflight_connects
             ):
                 self._reconnect_tasks[sid] = asyncio.create_task(
                     self._reconnect_speaker(sid)
@@ -1652,20 +1779,41 @@ class SendspinManager:
     async def on_session_change(self, *, authorized: bool) -> None:
         if not authorized:
             await self.revoke()
-        elif self._enabled and self._server:
-            await self._sync_connections()
+            return
+        if not self._has_session():
+            return
+        self._revoked = False
+        await self._cleanup_pending_teardown()
+        await self._sync_connections()
 
     async def revoke(self) -> None:
-        for rt in list(self._reconnect_tasks.values()):
-            rt.cancel()
-        if self._reconnect_tasks:
-            await asyncio.gather(
-                *self._reconnect_tasks.values(), return_exceptions=True
-            )
+        self._revoked = True
+        self._connect_epoch += 1
+        tasks = [
+            *self._reconnect_tasks.values(),
+            *self._inflight_connects.values(),
+            *self._teardown_tasks.values(),
+        ]
         self._reconnect_tasks.clear()
-        for sid in list(self._sessions):
-            with suppress(Exception):
-                await self._teardown_speaker(sid, release_lease=True)
+        self._inflight_connects.clear()
+        self._teardown_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        pending_added = False
+        for sid in sorted(
+            set(self._sessions) | set(self._speakers_cfg) | set(self._pending_teardown)
+        ):
+            try:
+                ok = await self._teardown_speaker(sid, release_lease=True)
+            except Exception:
+                ok = False
+            if not ok and sid not in self._pending_teardown:
+                self._pending_teardown.add(sid)
+                pending_added = True
+        if pending_added:
+            self._save_config()
         for ws in tuple(self._clients):
             with suppress(Exception):
                 await ws.close(code=1008)

@@ -206,6 +206,7 @@ class Control:
                 transport=runtime.sendspin_transport,
                 output_factory=runtime.sendspin_audio,
                 proxy_provider=lambda: self.proxy,
+                has_session=lambda: bool(self.session and self.session.token_hash),
                 has_subscribers=lambda: bool(
                     self.clients and self.session and self.session.token_hash
                 ),

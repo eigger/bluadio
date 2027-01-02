@@ -11,7 +11,7 @@ import pytest
 
 from bluadio.api import Control
 from bluadio.ledger import Fault
-from bluadio.runtime import Database, Runtime
+from bluadio.runtime import Database, Runtime, Session
 from bluadio.scans import device_key
 from bluadio.sendspin import validate_server_url
 from bluadio.sendspin_audio import scale_pcm
@@ -227,7 +227,9 @@ def _seed_route(db: Database, *, keep_connected: bool = True) -> None:
         )
 
 
-def _make_control(tmp_path: Path, *, keep_connected: bool = True):
+def _make_control(
+    tmp_path: Path, *, keep_connected: bool = True, enrolled: bool = True
+):
     now = [100.0]
     db = Database(tmp_path / "sendspin.sqlite")
     _seed_route(db, keep_connected=keep_connected)
@@ -251,6 +253,16 @@ def _make_control(tmp_path: Path, *, keep_connected: bool = True):
             sendspin_audio=make_output,
         )
     )
+    if enrolled:
+        ctrl.persist(
+            Session(
+                "00000000-0000-4000-8000-000000000009",
+                b"secret",
+                "token-hash",
+                [],
+                True,
+            )
+        )
     return ctrl, db, radio, audio, transport, outputs, now
 
 
@@ -890,7 +902,9 @@ async def test_sendspin_http_and_ws_endpoints(tmp_path):
     spec.loader.exec_module(dev_mod)
 
     context, fingerprint = dev_mod._make_ssl(tmp_path)
-    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(
+        tmp_path, enrolled=False
+    )
     assert ctrl.proxy is not None
     await ctrl.proxy.refresh()
     server = TestServer(ctrl.app())
@@ -2149,4 +2163,287 @@ async def test_aiosendspin_transport_disconnect_keeps_client_on_error(tmp_path):
     await transport.disconnect(SID)
     assert transport.is_connected(SID) is False
     assert transport.connected_server(SID) is None
+    db.db.close()
+
+
+async def test_failed_disable_after_sqlite_restart_blocks_reconnect_but_keeps_unrelated_speaker(
+    tmp_path,
+):
+    """S-R16: Failed disable/pending_teardown blocks reconnect after restart without blocking unrelated speakers."""
+
+    class FailingDisconnectTransport(FakeSendspinTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_disconnect: set[str] = set()
+
+        async def disconnect(self, speaker_id: str) -> None:
+            if speaker_id in self.fail_disconnect:
+                raise RuntimeError("disconnect failed")
+            await super().disconnect(speaker_id)
+
+    # Part 1: Global disable fails -> SQLite reopen -> tick & on_session_change MUST NOT reconnect.
+    p1 = tmp_path / "p1"
+    p1.mkdir()
+    ctrl, db, radio, audio, _, _, now = _make_control(p1)
+    transport = FailingDisconnectTransport()
+    assert ctrl.sendspin is not None
+    ctrl.sendspin._transport = transport
+    await ctrl.proxy.refresh()
+    res = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-1",
+            "server": {"url": "ws://srv-a.local/sendspin", "server_id": "srv-a"},
+            "speakers": {SID: {"enabled": True, "route_id": ROUTE}},
+        }
+    )
+    assert res["config_status"] == "applied"
+    assert SID in transport.connected
+
+    transport.fail_disconnect.add(SID)
+    failed = await ctrl.sendspin.apply_config(
+        {
+            "enabled": False,
+            "config_revision": "rev-2",
+            "server": None,
+            "speakers": {},
+        }
+    )
+    assert failed["config_status"] == "failed"
+    assert SID in ctrl.sendspin._pending_teardown
+    db.db.close()
+
+    # Reopen SQLite in a brand new Control with enrolled session and fresh transport.
+    db2 = Database(p1 / "sendspin.sqlite")
+    t2 = FakeSendspinTransport()
+    ctrl2 = Control(
+        Runtime(
+            db2,
+            lambda: now[0],
+            radio,
+            audio,
+            sendspin_transport=t2,
+            sendspin_audio=FakeSendspinOutput,
+        )
+    )
+    ctrl2.persist(
+        Session(
+            "00000000-0000-4000-8000-000000000009", b"secret", "token-hash", [], True
+        )
+    )
+    await ctrl2.proxy.refresh()
+    assert ctrl2.sendspin is not None
+    assert ctrl2.sendspin.public_config()["config_status"] == "failed"
+    assert SID in ctrl2.sendspin._pending_teardown
+    ctrl2.sendspin._session(SID)
+    ctrl2.sendspin.tick()
+    await asyncio.sleep(0.05)
+    assert SID not in t2.connected
+    await ctrl2.sendspin.on_session_change(authorized=True)
+    assert SID not in t2.connected
+    db2.db.close()
+
+    # Part 2: Disabling ONLY SID fails while SID2 remains enabled -> after restart, SID stays blocked and SID2 connects.
+    p2 = tmp_path / "p2"
+    p2.mkdir()
+    sid2 = "00000000-0000-4000-8000-000000000013"
+    route2 = "00000000-0000-4000-8000-000000000014"
+    addr2 = "12:34:56:78:90:CD"
+    key2 = device_key(b"\x02" * 32, addr2)
+    ctrl_b, db_b, radio_b, audio_b, _, _, now_b = _make_control(p2)
+    with db_b.db:
+        db_b.db.execute(
+            "INSERT INTO routes VALUES(?,?,?,?,1)",
+            (
+                sid2,
+                key2,
+                json.dumps(
+                    {
+                        "adapter_id": ADAPTER,
+                        "device_key": key2,
+                        "speaker_id": sid2,
+                        "route_id": route2,
+                        "bond_state": "paired",
+                        "name_revision": 1,
+                        "device_name": "Kitchen",
+                        "display_name": "Kitchen",
+                        "name": "Kitchen",
+                        "connection": "connected",
+                        "keep_connected": True,
+                        "playback": "idle",
+                        "volume": 0.5,
+                        "muted": False,
+                        "error_code": None,
+                        "lease_id": None,
+                        "generation": None,
+                        "command_seq": None,
+                    }
+                ),
+                addr2,
+            ),
+        )
+    tb = FailingDisconnectTransport()
+    assert ctrl_b.sendspin is not None
+    ctrl_b.sendspin._transport = tb
+    await ctrl_b.proxy.refresh()
+    res_b = await ctrl_b.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-1",
+            "server": {"url": "ws://srv-a.local/sendspin", "server_id": "srv-a"},
+            "speakers": {
+                SID: {"enabled": True, "route_id": ROUTE},
+                sid2: {"enabled": True, "route_id": route2},
+            },
+        }
+    )
+    assert res_b["config_status"] == "applied"
+    assert SID in tb.connected and sid2 in tb.connected
+
+    tb.fail_disconnect.add(SID)
+    failed_b = await ctrl_b.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-2",
+            "server": {"url": "ws://srv-a.local/sendspin", "server_id": "srv-a"},
+            "speakers": {
+                SID: {"enabled": False, "route_id": ROUTE},
+                sid2: {"enabled": True, "route_id": route2},
+            },
+        }
+    )
+    assert failed_b["config_status"] == "failed"
+    assert SID in ctrl_b.sendspin._pending_teardown
+    assert sid2 not in ctrl_b.sendspin._pending_teardown
+    db_b.db.close()
+
+    db_b2 = Database(p2 / "sendspin.sqlite")
+    tb2 = FakeSendspinTransport()
+    ctrl_b2 = Control(
+        Runtime(
+            db_b2,
+            lambda: now_b[0],
+            radio_b,
+            audio_b,
+            sendspin_transport=tb2,
+            sendspin_audio=FakeSendspinOutput,
+        )
+    )
+    ctrl_b2.persist(
+        Session(
+            "00000000-0000-4000-8000-000000000009", b"secret", "token-hash", [], True
+        )
+    )
+    await ctrl_b2.proxy.refresh()
+    assert ctrl_b2.sendspin is not None
+    ctrl_b2.sendspin._session(SID)
+    ctrl_b2.sendspin._session(sid2)
+    await ctrl_b2.sendspin.on_session_change(authorized=True)
+    assert SID not in tb2.connected
+    assert sid2 in tb2.connected
+    ctrl_b2.sendspin.tick()
+    await asyncio.sleep(0.05)
+    assert SID not in tb2.connected
+    assert sid2 in tb2.connected
+    db_b2.db.close()
+
+
+async def test_revoke_blocks_reconnect_and_cancels_inflight_connect_until_reenroll(
+    tmp_path,
+):
+    """S-R17: Revoke/missing session blocks reconnect and cancels in-flight connects until re-enrolled."""
+    # Unenrolled Control never connects on tick even with saved enabled config.
+    p_un = tmp_path / "unenrolled"
+    p_un.mkdir()
+    ctrl_un, db_un, _, _, t_un, _, _ = _make_control(p_un, enrolled=False)
+    await ctrl_un.proxy.refresh()
+    assert ctrl_un.sendspin is not None
+    ctrl_un.sendspin._enabled = True
+    ctrl_un.sendspin._server = {
+        "url": "ws://srv-a.local/sendspin",
+        "server_id": "srv-a",
+    }
+    ctrl_un.sendspin._speakers_cfg = {SID: {"enabled": True, "route_id": ROUTE}}
+    ctrl_un.sendspin._save_config()
+    ctrl_un.sendspin._session(SID)
+    ctrl_un.sendspin.tick()
+    await asyncio.sleep(0.05)
+    assert SID not in t_un.connected
+    await ctrl_un.sendspin.on_session_change(authorized=True)
+    assert SID not in t_un.connected
+    db_un.db.close()
+
+    # Enrolled Control -> active connection -> revoke() -> tick() never reconnects.
+    p_en = tmp_path / "enrolled"
+    p_en.mkdir()
+    ctrl, db, _, _, _, _, now = _make_control(p_en, enrolled=True)
+
+    class GatedTransport(FakeSendspinTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate: asyncio.Event | None = None
+            self.entered = asyncio.Event()
+
+        async def connect(
+            self, speaker_id, client_id, client_name, server_url, server_id, callbacks
+        ) -> None:
+            if self.gate is not None:
+                self.entered.set()
+                await self.gate.wait()
+            await super().connect(
+                speaker_id, client_id, client_name, server_url, server_id, callbacks
+            )
+
+    transport = GatedTransport()
+    assert ctrl.sendspin is not None
+    ctrl.sendspin._transport = transport
+    await ctrl.proxy.refresh()
+    res = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-1",
+            "server": {"url": "ws://srv-a.local/sendspin", "server_id": "srv-a"},
+            "speakers": {SID: {"enabled": True, "route_id": ROUTE}},
+        }
+    )
+    assert res["config_status"] == "applied"
+    assert SID in transport.connected
+    orig_client_id = ctrl.sendspin._sessions[SID].client_id
+
+    await ctrl.revoke()
+    assert SID not in transport.connected
+    assert ctrl.session is not None and ctrl.session.token_hash == ""
+    for _ in range(3):
+        now[0] += 10.0
+        ctrl.sendspin.tick()
+        await asyncio.sleep(0.02)
+    assert SID not in transport.connected
+    # Calling on_session_change(True) while token_hash is still empty stays blocked.
+    await ctrl.sendspin.on_session_change(authorized=True)
+    assert SID not in transport.connected
+
+    # Re-enroll -> reconnects cleanly with preserved config & client identity.
+    ctrl.persist(
+        Session(
+            "00000000-0000-4000-8000-000000000009",
+            b"secret",
+            "new-token-hash",
+            [],
+            True,
+        )
+    )
+    await ctrl.sendspin.on_session_change(authorized=True)
+    assert SID in transport.connected
+    assert ctrl.sendspin._sessions[SID].client_id == orig_client_id
+
+    # In-flight connect suspended on gate is cancelled and left disconnected on revoke().
+    await transport.disconnect(SID)
+    ctrl.sendspin._sessions[SID].connected_to_server = False
+    transport.gate = asyncio.Event()
+    connect_task = asyncio.create_task(ctrl.sendspin._connect_speaker(SID))
+    await asyncio.wait_for(transport.entered.wait(), timeout=2.0)
+    await ctrl.revoke()
+    transport.gate.set()
+    await asyncio.gather(connect_task, return_exceptions=True)
+    assert SID not in transport.connected
     db.db.close()
