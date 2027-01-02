@@ -64,6 +64,7 @@ jobs:
         if: steps.scope.outputs.full != 'false'
         run: |
           .venv/bin/python -m pip check
+          .venv/bin/python -c "from aiosendspin.server import SendspinServer; from bluadio.sendspin_client import HAS_AIOSENDSPIN; assert HAS_AIOSENDSPIN"
           export PATH="$PWD/.venv/bin:$PATH"
           .venv/bin/python -m pytest -q
       - name: Install wheel outside the source tree

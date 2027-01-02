@@ -234,6 +234,7 @@ class SendspinOutputStream(Protocol):
 
 
 class SendspinTransportBackend(Protocol):
+    def connected_server(self, speaker_id: str) -> tuple[str, str] | None: ...
     async def connect(
         self,
         speaker_id: str,
@@ -243,6 +244,7 @@ class SendspinTransportBackend(Protocol):
         server_id: str,
         callbacks: dict[str, Callable],
     ) -> None: ...
+    async def pairing(self, speaker_id: str, action: str, request_id: str) -> dict: ...
     async def send_player_state(
         self,
         speaker_id: str,

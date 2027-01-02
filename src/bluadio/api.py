@@ -452,7 +452,7 @@ class Control:
             if self.proxy and self.proxy.finite_device_valid:
                 capabilities.append("finite_headset_resume")
         if self.sendspin:
-            capabilities.append("sendspin")
+            capabilities.extend(["sendspin", "sendspin_pairing"])
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
@@ -810,6 +810,11 @@ class Control:
                 if r.method == "GET":
                     return web.json_response(self.sendspin.public_config())
                 return web.json_response(await self.sendspin.apply_config(b))
+            if r.path.endswith("/pairing"):
+                result = await self.sendspin.pairing(r.match_info["id"], b)
+                if not self.authorized(r):
+                    return error(401, "unauthorized")
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
             if r.path == "/v1/sendspin/state":
                 return web.json_response(self.sendspin.state())
             if r.path.startswith("/v1/sendspin/requests/") and r.path.endswith(
@@ -1113,6 +1118,7 @@ class Control:
         app.router.add_post(
             "/v1/sendspin/requests/{request_id}/reject", self.sendspin_http
         )
+        app.router.add_post("/v1/sendspin/speakers/{id}/pairing", self.sendspin_http)
         app.router.add_post("/v1/sendspin/speakers/{id}/commands", self.sendspin_http)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)

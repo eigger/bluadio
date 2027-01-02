@@ -1718,6 +1718,42 @@ class SendspinManager:
             )
         return confirmed
 
+    async def pairing(self, sid: str, body: dict) -> dict:
+        """Restrict a display gesture to the approved route and configuration."""
+        request_id = uuid(body.get("request_id", ""))
+        action = body.get("action")
+        require(action in ("start", "status", "cancel"))
+        async with self._config_lock:
+            require(
+                self._can_connect_speaker(sid)
+                and self._config_status == "applied"
+                and self._config_revision
+                and body.get("config_revision") == self._config_revision
+                and body.get("route_id") == self._speakers_cfg[sid].get("route_id"),
+                "sendspin_not_ready",
+                409,
+            )
+            assert self._transport is not None and self._server is not None
+            require(
+                body.get("server_id") == self._server["server_id"]
+                and self._transport.connected_server(sid)
+                == (self._server["url"], self._server["server_id"]),
+                "sendspin_not_ready",
+                409,
+            )
+            if action == "start":
+                require(
+                    not self._active_lease_for(sid)
+                    and self._session(sid).state == "idle",
+                    "busy",
+                    409,
+                )
+            try:
+                async with asyncio.timeout(3):
+                    return await self._transport.pairing(sid, str(action), request_id)
+            except (OSError, RuntimeError, TimeoutError):
+                raise Fault("sendspin_not_ready", 409) from None
+
     async def reject_request(self, request_id: str, reason: str | None = None) -> dict:
         uuid(request_id)
         for sess in self._sessions.values():
