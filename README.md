@@ -79,6 +79,8 @@ curl -fsSL https://raw.githubusercontent.com/eigger/bluadio/main/install.sh | sh
 
 ## Assist during playback
 
+If the connection drops during microphone setup, reconnect the original proxy and let the integration check the request. Services advertising `audio_input_cancel_missing` allow the integration to block a delayed request that never arrived. This does not cancel a request already in progress. If recovery stalls, check both versions and the original device’s output state.
+
 Use hass-bluadio 0.12.0 with Bluadio 0.14.1 for same-headset Assist during playback. Allow microphone capture and profile switching only on an approved headset. The controller can suspend a fully received, seekable track up to 8 MiB when the service reports `finite_headset_resume` and the track is ready. Only a previously playing track can resume after confirmed output recovery and a successful response. Pause, stop or a changed connection cancels automatic resumption. For other sources, stop playback first. On failure check `bluadio doctor`, reconnect the original headset and check its state before requesting recovery. Never repeat an unconfirmed command.
 
 ### Bluetooth HID

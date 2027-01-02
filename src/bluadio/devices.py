@@ -271,7 +271,6 @@ class DeviceManager:
         self._reg_targets: dict[str, tuple[str, str, str]] = {}
         self._ephemeral_pins: dict[str, dict] = {}
         self._cancelled_jobs: set[str] = set()
-        self._pending_ai_requests: set[str] = set()
         self._last_hid_rescan: float = 0.0
         self._op_tasks: dict[str, asyncio.Task] = {}
         self._reconnect_tasks: dict[str, asyncio.Task] = {}
@@ -280,6 +279,12 @@ class DeviceManager:
         self._clients: dict[web.WebSocketResponse, _DeviceClient] = {}
 
         with self.db:
+            # Only committed successes can have exposed a stream token.
+            self.db.execute(
+                "UPDATE device_requests SET result=json_set(result,'$.status','cancelled',"
+                "'$.error_code','cancelled') WHERE json_extract(result,'$.status')='pending' "
+                "AND json_extract(result,'$.kind')='audio_input_session'"
+            )
             self.db.execute(
                 "UPDATE device_requests SET result=json_set(result,'$.status','unknown') "
                 "WHERE json_extract(result,'$.status')='pending'"
@@ -2528,6 +2533,25 @@ class DeviceManager:
             )
         )
 
+    def cancel_missing_audio_input(self, body: dict) -> dict:
+        """Fence a delayed create without touching any existing operation."""
+        rid = uuid(body["request_id"])
+        did = uuid(body["device_id"])
+        fp = signature({"cancel_missing_audio_input": did})
+        try:
+            with self.db:
+                existing = self.request(rid, fp)
+                if existing is not None:
+                    return existing
+                self._record_request(rid, fp, "audio_input_session", device_id=did)
+                return self._finish_request(
+                    rid, "cancelled", "cancelled", request_id=rid
+                )
+        except sqlite3.IntegrityError as exc:
+            raise Fault("request_conflict", 409) from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise _storage_fault(exc) from exc
+
     async def create_audio_input_session(self, body: dict) -> dict:
         rid = uuid(body["request_id"])
         did = uuid(body["device_id"])
@@ -2582,8 +2606,15 @@ class DeviceManager:
 
         require(rec.adapter_id not in self.busy_adapters(), "busy", 409)
         assert rec.connection_epoch is not None
-        require(rid not in self._pending_ai_requests, "request_conflict", 409)
-        self._pending_ai_requests.add(rid)
+        # No await between lookup and reservation. A delayed cancellation
+        # cannot replace this request while the profile is switching.
+        try:
+            with self.db:
+                self._record_request(rid, fp, "audio_input_session", device_id=did)
+        except sqlite3.IntegrityError as exc:
+            raise Fault("request_conflict", 409) from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise _storage_fault(exc) from exc
         epoch = rec.connection_epoch
 
         def capture_valid() -> bool:
@@ -2599,6 +2630,7 @@ class DeviceManager:
                 )
             )
 
+        res = None
         prepared = False
         try:
             if same_headset:
@@ -2717,40 +2749,37 @@ class DeviceManager:
                 self._persist_transition(rec)
             try:
                 with self.db:
-                    self._record_request(
-                        rid,
-                        fp,
-                        "audio_input_session",
-                        device_id=rec.device_id,
-                        session_id=res["session_id"],
-                    )
                     self._finish_request(
                         rid,
                         "succeeded",
                         device_id=rec.device_id,
                         session_id=res["session_id"],
                     )
-            except sqlite3.IntegrityError as exc:
-                self._finite_capture_proofs.pop(did, None)
-                self.audio_input.abort_waiting(res["session_id"])
-                raise Fault("request_conflict", 409) from exc
             except (sqlite3.Error, OSError) as exc:
-                self._finite_capture_proofs.pop(did, None)
-                self.audio_input.abort_waiting(res["session_id"])
                 raise _storage_fault(exc) from exc
             if proof is not None and self.finite_capture_created:
                 self.finite_capture_created(proof, res["session_id"])
             prepared = False
             return res
         except BaseException as exc:
+            if res is not None:
+                self._finite_capture_proofs.pop(did, None)
+                self.audio_input.abort_waiting(res["session_id"])
+            # The stream token has not been returned. Preserve a successful
+            # ledger entry if a post-commit callback failed.
+            with suppress(sqlite3.Error, OSError), self.db:
+                if (self.request(rid) or {}).get("status") == "pending":
+                    self._finish_request(
+                        rid,
+                        "failed",
+                        exc.code if isinstance(exc, Fault) else "cancelled",
+                    )
             if prepared:
                 restore_task = self._spawn_restore(did)
                 if not isinstance(exc, asyncio.CancelledError):
                     with suppress(TimeoutError, Exception):
                         await asyncio.wait([restore_task], timeout=6)
             raise
-        finally:
-            self._pending_ai_requests.discard(rid)
 
     async def handle_audio_input_stream(
         self, r: web.Request, session_id: str, *, authorized: Callable[[], bool]

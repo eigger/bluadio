@@ -279,7 +279,7 @@ async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restar
             async def capture(**changes):
                 return await client.post(
                     server.make_url("/v1/audio-input/sessions"),
-                    json={**request, **changes, "request_id": str(uuid4())},
+                    json={**request, "request_id": str(uuid4()), **changes},
                     headers=headers,
                     ssl=pin,
                 )
@@ -334,10 +334,11 @@ async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restar
             assert svc.devices.profiles.get(did).state == "idle"
 
             # Without pause_confirmed -> 409 pause_not_confirmed
+            rejected_id = str(uuid4())
             r_nopause = await client.post(
                 server.make_url("/v1/audio-input/sessions"),
                 json={
-                    "request_id": str(uuid4()),
+                    "request_id": rejected_id,
                     "device_id": did,
                     "same_headset": True,
                     "pause_confirmed": False,
@@ -348,17 +349,28 @@ async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restar
             assert r_nopause.status == 409
             assert (await r_nopause.json())["error_code"] == "pause_not_confirmed"
 
+            assert svc.devices.request(rejected_id)["status"] == "failed"
+
+            prof.fail_target = HFP_PROFILE
+            failed_id = str(uuid4())
+            failed = await capture(request_id=failed_id)
+            assert (await failed.json())["error_code"] == "profile_switch_failed"
+            assert svc.devices.request(failed_id)["status"] == "failed"
+            assert svc.devices.get_device(did)["profile_transition"] == "idle"
+            prof.fail_target = None
+
             # Pause switch in mid-flight: preparing holds link (suppresses idle disconnect)
             # and blocks new audio playback; never reports "capturing" yet!
             entered = asyncio.Event()
             gate = asyncio.Event()
             prof.switch_entered = entered
             prof.switch_gate = gate
+            creating_id = str(uuid4())
             create_task = asyncio.create_task(
                 client.post(
                     server.make_url("/v1/audio-input/sessions"),
                     json={
-                        "request_id": str(uuid4()),
+                        "request_id": creating_id,
                         "device_id": did,
                         "same_headset": True,
                         "pause_confirmed": True,
@@ -368,6 +380,15 @@ async def test_d9_opt_in_transition_restore_failure_explicit_recovery_and_restar
                 )
             )
             await asyncio.wait_for(entered.wait(), 1)
+            assert svc.devices.request(creating_id)["status"] == "pending"
+            conflict = await client.post(
+                server.make_url("/v1/audio-input/cancel-missing"),
+                json={"request_id": creating_id, "device_id": did},
+                headers=headers,
+                ssl=pin,
+            )
+            assert conflict.status == 409
+            assert svc.devices.request(creating_id)["status"] == "pending"
             assert svc.devices.get_device(did)["profile_transition"] == "preparing"
             assert svc.devices.is_link_held(ADAPTER_ID, DEV_ADDR) is True
             assert ADAPTER_ID in svc.devices.busy_adapters()
