@@ -1,0 +1,1255 @@
+"""Sendspin automatic switching coordinator for the Bluadio proxy service.
+
+Enforces:
+- Default OFF; never auto-enables on startup or update.
+- Approved server URL + server_id only; persistent opaque UUID client_id per speaker.
+- Idle server connections hold zero playback leases.
+- First-frame timestamp lead-time gate and bounded pre-approval memory buffer.
+- Conditional handoff protection (no preemption of group/unknown/paused/announce/capture).
+- Individual volume/mute control with echo suppression; group commands blocked unless
+  execution-time single-target scope is proven.
+- Privacy: secrets, server URLs, pairing PSKs, MAC addresses, and track metadata are
+  excluded from logs and diagnostics.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import deque
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import uuid4
+
+from aiohttp import web
+from yarl import URL
+
+from .ledger import Fault, require, uuid
+from .runtime import (
+    Database,
+    SendspinOutputStream,
+    SendspinTransportBackend,
+)
+
+MAX_PREBUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_PREBUFFER_SECONDS = 5.0
+MIN_IDLE_LEAD_MS = 150.0
+MIN_PREEMPT_LEAD_MS = 600.0
+APPROVAL_TIMEOUT_S = 4.0
+DEFAULT_OUTPUT_DELAY_MS = 50.0
+
+GROUP_COMMANDS = (
+    "play",
+    "pause",
+    "stop",
+    "next",
+    "previous",
+    "seek",
+    "seek_relative",
+    "repeat_off",
+    "repeat_one",
+    "repeat_all",
+    "shuffle",
+    "unshuffle",
+)
+
+
+def validate_server_url(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or ord(ch) < 32 for ch in value)
+        or "#" in value
+    ):
+        raise Fault("invalid_argument", 422)
+    url = URL(value)
+    if (
+        url.scheme not in ("ws", "wss")
+        or not url.host
+        or url.user is not None
+        or url.password is not None
+    ):
+        raise Fault("invalid_argument", 422)
+    return str(url)
+
+
+def _validate_speaker_cfg(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        raise Fault("invalid_argument", 422)
+    enabled = raw.get("enabled", False)
+    require(type(enabled) is bool)
+    route_id = raw.get("route_id")
+    if enabled:
+        require(isinstance(route_id, str))
+        assert isinstance(route_id, str)
+        uuid(route_id)
+    elif route_id is not None:
+        require(isinstance(route_id, str))
+        assert isinstance(route_id, str)
+        uuid(route_id)
+    allow_ha = raw.get("allow_ha_preempt_sendspin", False)
+    allow_ss = raw.get("allow_sendspin_preempt_ha", False)
+    require(type(allow_ha) is bool and type(allow_ss) is bool)
+    return {
+        "enabled": enabled,
+        "route_id": route_id,
+        "allow_ha_preempt_sendspin": allow_ha,
+        "allow_sendspin_preempt_ha": allow_ss,
+    }
+
+
+@dataclass
+class _SpeakerSession:
+    speaker_id: str
+    client_id: str
+    state: str = "idle"  # idle | awaiting_approval | starting | playing | draining
+    stream_generation: int = 0
+    connection_epoch: str = field(default_factory=lambda: str(uuid4()))
+    connected_to_server: bool = False
+    available_reported: bool | None = None
+    audio_format: dict | None = None
+    prebuffer: deque[tuple[int, bytes, dict]] = field(default_factory=deque)
+    prebuffer_bytes: int = 0
+    prebuffer_started_at: float | None = None
+    pending_request: dict | None = None
+    active_lease: dict | None = None
+    output: SendspinOutputStream | None = None
+    group_id: str | None = None
+    group_scope: str = "unknown"  # single | group | unknown
+    server_playback_state: str | None = None
+    controller_active: bool = False
+    supported_commands: list[str] = field(default_factory=list)
+    metadata: dict | None = None
+    volume: float = 0.5
+    muted: bool = False
+    last_sent_volume: int | None = None
+    last_sent_muted: bool | None = None
+    failure_reason: str | None = None
+    draining_until_end: bool = False
+    writer_task: asyncio.Task | None = None
+    write_queue: asyncio.Queue[bytes | None] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=256)
+    )
+
+
+class SendspinManager:
+    """Coordinates optional Sendspin playback on the Bluadio proxy."""
+
+    def __init__(
+        self,
+        db: Database,
+        clock: Callable[[], float],
+        *,
+        transport: SendspinTransportBackend | None,
+        output_factory: Callable[[], SendspinOutputStream] | None,
+        proxy_provider: Callable[[], Any],
+        has_subscribers: Callable[[], bool],
+        is_maintenance: Callable[[], bool],
+        audio_input_busy: Callable[[str], bool] | None = None,
+        epoch: str = "",
+    ) -> None:
+        self._db = db
+        self._clock = clock
+        self._transport = transport
+        self._output_factory = output_factory
+        self._proxy_provider = proxy_provider
+        self._has_subscribers = has_subscribers
+        self._is_maintenance = is_maintenance
+        self._audio_input_busy = audio_input_busy
+        self._epoch = epoch or str(uuid4())
+        self._enabled = False
+        self._server: dict | None = None
+        self._speakers_cfg: dict[str, dict] = {}
+        self._sessions: dict[str, _SpeakerSession] = {}
+        self._clients: set[web.WebSocketResponse] = set()
+        self._queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
+        self._seq = 0
+        self._stream_tasks: dict[str, asyncio.Task] = {}
+        self._load_config()
+
+    def _load_config(self) -> None:
+        enabled, body = self._db.sendspin_config()
+        self._enabled = bool(enabled)
+        server = body.get("server")
+        if isinstance(server, dict) and server.get("url") and server.get("server_id"):
+            self._server = {
+                "url": str(server["url"]),
+                "server_id": str(server["server_id"]),
+            }
+        else:
+            self._server = None
+        raw_speakers = body.get("speakers", {})
+        self._speakers_cfg = {}
+        if isinstance(raw_speakers, dict):
+            for sid, cfg in raw_speakers.items():
+                if isinstance(sid, str) and isinstance(cfg, dict):
+                    self._speakers_cfg[sid] = {
+                        "enabled": bool(cfg.get("enabled", False)),
+                        "route_id": cfg.get("route_id"),
+                        "allow_ha_preempt_sendspin": bool(
+                            cfg.get("allow_ha_preempt_sendspin", False)
+                        ),
+                        "allow_sendspin_preempt_ha": bool(
+                            cfg.get("allow_sendspin_preempt_ha", False)
+                        ),
+                    }
+
+    def _save_config(self) -> None:
+        self._db.save_sendspin_config(
+            self._enabled,
+            {
+                "server": self._server,
+                "speakers": self._speakers_cfg,
+            },
+        )
+
+    def _session(self, sid: str) -> _SpeakerSession:
+        sess = self._sessions.get(sid)
+        if sess is None:
+            sess = _SpeakerSession(
+                speaker_id=sid,
+                client_id=self._db.sendspin_client_id(sid),
+            )
+            self._sessions[sid] = sess
+        return sess
+
+    def _route_for(self, sid: str) -> tuple[dict, str] | None:
+        row = self._db.db.execute(
+            "SELECT body, address FROM routes WHERE sid=?", (sid,)
+        ).fetchone()
+        if not row:
+            return None
+        return json.loads(row[0]), str(row[1])
+
+    def _active_lease_for(self, sid: str) -> dict | None:
+        proxy = self._proxy_provider()
+        if proxy is None:
+            return None
+        book = getattr(proxy, "book", None)
+        if book is None:
+            return None
+        for lease in book.live():
+            if lease.get("speaker_id") == sid:
+                return lease
+        return None
+
+    def _output_delay_ms(self, sess: _SpeakerSession) -> float:
+        if sess.output is not None:
+            return float(sess.output.output_delay_ms())
+        return DEFAULT_OUTPUT_DELAY_MS
+
+    def _compute_ready(self, sid: str) -> tuple[bool, str | None]:
+        if not self._enabled or not self._server:
+            return False, "disabled"
+        cfg = self._speakers_cfg.get(sid)
+        if not cfg or not cfg.get("enabled"):
+            return False, "disabled"
+        if not self._has_subscribers():
+            return False, "no_controller"
+        if self._is_maintenance():
+            return False, "maintenance"
+        found = self._route_for(sid)
+        if not found:
+            return False, "route_missing"
+        route, address = found
+        if cfg.get("route_id") != route.get("route_id"):
+            return False, "route_mismatch"
+        proxy = self._proxy_provider()
+        if proxy is None:
+            return False, "proxy_unavailable"
+        adapter = route["adapter_id"]
+        scans = getattr(proxy, "scans", None)
+        if scans is None or adapter not in scans.available():
+            return False, "adapter_unavailable"
+        if adapter in getattr(proxy, "removing", set()) or adapter in getattr(
+            proxy, "local", set()
+        ):
+            return False, "busy"
+        if self._audio_input_busy and self._audio_input_busy(sid):
+            return False, "busy"
+        if not adapter.startswith("pw-"):
+            linked = proxy.linked(adapter, address)
+            if linked is not True:
+                return False, "not_connected"
+        return True, None
+
+    def _compute_available(self, sid: str) -> bool:
+        ready, _ = self._compute_ready(sid)
+        if not ready:
+            return False
+        sess = self._session(sid)
+        if sess.state == "draining":
+            return False
+        lease = self._active_lease_for(sid)
+        if lease is None:
+            # Check adapter capacity / other speaker using the same adapter.
+            proxy = self._proxy_provider()
+            found = self._route_for(sid)
+            if not proxy or not found:
+                return False
+            adapter = found[0]["adapter_id"]
+            if adapter in proxy.busy():
+                return False
+            return True
+        if lease.get("purpose") != "playback":
+            return False
+        if lease.get("source") == "sendspin":
+            return True
+        # Active mpv lease: only report available when preemption is opted in & safe.
+        cfg = self._speakers_cfg.get(sid, {})
+        if not cfg.get("allow_sendspin_preempt_ha"):
+            return False
+        return self._mpv_preemptable(lease)
+
+    def _mpv_preemptable(self, lease: dict) -> bool:
+        proxy = self._proxy_provider()
+        if proxy is None:
+            return False
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        adapter = lease["adapter_id"]
+        if lease.get("status") != "active":
+            return False
+        if lid in getattr(proxy, "finite_holds", {}):
+            return False
+        if getattr(proxy, "announcements", {}).get(lid):
+            return False
+        audio = getattr(getattr(proxy, "runtime", None), "audio", None)
+        if audio and sid in getattr(audio, "overlays", {}):
+            return False
+        if self._audio_input_busy and self._audio_input_busy(sid):
+            return False
+        speaker_state = getattr(proxy, "speakers", {}).get(sid, {})
+        if speaker_state.get("playback") == "paused":
+            return False
+        if not adapter.startswith("pw-"):
+            found = self._route_for(sid)
+            if not found or not found[0].get("keep_connected"):
+                return False
+            if speaker_state.get("connection") != "connected":
+                return False
+        return True
+
+    def public_config(self) -> dict:
+        """Return configuration with no secrets or pairing keys."""
+        server = (
+            {"server_id": self._server["server_id"], "configured": True}
+            if self._server
+            else None
+        )
+        return {
+            "enabled": self._enabled,
+            "server": server,
+            "speakers": {
+                sid: {
+                    "enabled": cfg["enabled"],
+                    "route_id": cfg["route_id"],
+                    "allow_ha_preempt_sendspin": cfg["allow_ha_preempt_sendspin"],
+                    "allow_sendspin_preempt_ha": cfg["allow_sendspin_preempt_ha"],
+                }
+                for sid, cfg in self._speakers_cfg.items()
+            },
+        }
+
+    def _public_speaker_state(self, sid: str) -> dict:
+        cfg = self._speakers_cfg.get(sid, {})
+        sess = self._session(sid)
+        ready, reason = self._compute_ready(sid)
+        lease = self._active_lease_for(sid)
+        owner_source = (
+            lease.get("source", "mpv")
+            if lease and lease.get("purpose") == "playback"
+            else None
+        )
+        pending = None
+        if sess.pending_request is not None:
+            pending = {
+                k: sess.pending_request[k]
+                for k in (
+                    "request_id",
+                    "speaker_id",
+                    "route_id",
+                    "adapter_id",
+                    "device_key",
+                    "server_id",
+                    "stream_generation",
+                    "connection_epoch",
+                    "lead_time_ms",
+                    "preempting",
+                    "group_scope",
+                )
+            }
+            pending["expires_in_s"] = max(
+                0.0, round(sess.pending_request["deadline"] - self._clock(), 3)
+            )
+        return {
+            "speaker_id": sid,
+            "client_id": sess.client_id,
+            "enabled": bool(cfg.get("enabled", False)),
+            "route_id": cfg.get("route_id"),
+            "connected_to_server": sess.connected_to_server,
+            "ready": ready,
+            "ready_reason": reason,
+            "available": self._compute_available(sid),
+            "state": sess.state,
+            "stream_generation": sess.stream_generation,
+            "connection_epoch": sess.connection_epoch,
+            "lease_id": lease["lease_id"] if lease else None,
+            "lease_generation": lease["generation"] if lease else None,
+            "owner_source": owner_source,
+            "group_id": sess.group_id,
+            "group_scope": sess.group_scope,
+            "server_playback_state": sess.server_playback_state,
+            "controller_active": sess.controller_active,
+            "supported_commands": list(sess.supported_commands),
+            "metadata": dict(sess.metadata) if sess.metadata else None,
+            "volume": sess.volume,
+            "muted": sess.muted,
+            "failure_reason": sess.failure_reason,
+            "pending_request": pending,
+        }
+
+    def state(self) -> dict:
+        sids = set(self._speakers_cfg) | set(self._sessions)
+        return {
+            "enabled": self._enabled,
+            "server_id": self._server["server_id"] if self._server else None,
+            "speakers": [self._public_speaker_state(sid) for sid in sorted(sids)],
+        }
+
+    def _emit(self, event_type: str, data: dict, speaker_id: str | None = None) -> None:
+        self._seq += 1
+        msg = {
+            "epoch": self._epoch,
+            "sequence": self._seq,
+            "type": event_type,
+            "data": data,
+        }
+        if speaker_id is not None:
+            msg["speaker_id"] = speaker_id
+        for ws, queue in tuple(self._queues.items()):
+            if queue.full():
+                del self._queues[ws]
+                asyncio.create_task(ws.close(code=1013))
+            else:
+                queue.put_nowait(msg)
+
+    async def handle_ws(
+        self, request: web.Request, *, authorized: Callable[[], bool]
+    ) -> web.StreamResponse:
+        ws = web.WebSocketResponse(heartbeat=30, timeout=2)
+        await ws.prepare(request)
+        if not authorized():
+            await ws.close(code=1008)
+            return ws
+        self._clients.add(ws)
+        queue: asyncio.Queue = asyncio.Queue(128)
+        self._queues[ws] = queue
+        self._seq += 1
+        queue.put_nowait(
+            {
+                "epoch": self._epoch,
+                "sequence": self._seq,
+                "type": "sendspin.snapshot",
+                "data": self.state(),
+            }
+        )
+        sender = asyncio.create_task(self._send_loop(ws, queue))
+        try:
+            async for _ in ws:
+                await ws.close(code=1008)
+        finally:
+            self._clients.discard(ws)
+            self._queues.pop(ws, None)
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        return ws
+
+    async def _send_loop(self, ws: web.WebSocketResponse, queue: asyncio.Queue) -> None:
+        try:
+            while True:
+                await ws.send_json(await queue.get())
+        except (ConnectionError, RuntimeError):
+            await ws.close()
+
+    async def apply_config(self, body: dict) -> dict:
+        enabled = body.get("enabled", False)
+        require(type(enabled) is bool)
+        server_raw = body.get("server")
+        new_server: dict | None = None
+        if server_raw is not None:
+            require(isinstance(server_raw, dict))
+            url = validate_server_url(server_raw.get("url"))
+            server_id = server_raw.get("server_id")
+            require(
+                isinstance(server_id, str)
+                and 1 <= len(server_id) <= 256
+                and not any(ord(c) < 32 for c in server_id)
+            )
+            new_server = {"url": url, "server_id": server_id}
+        elif self._server is not None and body.get("keep_server", False):
+            new_server = dict(self._server)
+        if enabled and new_server is None:
+            raise Fault("sendspin_unapproved", 422)
+        speakers_raw = body.get("speakers", {})
+        require(isinstance(speakers_raw, dict))
+        new_speakers: dict[str, dict] = {}
+        for sid, raw_cfg in speakers_raw.items():
+            require(isinstance(sid, str))
+            uuid(sid)
+            new_speakers[sid] = _validate_speaker_cfg(raw_cfg)
+        removed_or_disabled = [
+            sid
+            for sid in set(self._speakers_cfg) | set(self._sessions)
+            if not enabled
+            or not new_speakers.get(sid, {}).get("enabled")
+            or new_speakers.get(sid, {}).get("route_id")
+            != self._speakers_cfg.get(sid, {}).get("route_id")
+            or new_server != self._server
+        ]
+        self._enabled = enabled
+        self._server = new_server
+        self._speakers_cfg = new_speakers
+        self._save_config()
+        for sid in removed_or_disabled:
+            await self._teardown_speaker(sid, release_lease=True)
+        await self._sync_connections()
+        self._emit("sendspin.state_changed", self.state())
+        return self.public_config()
+
+    async def _sync_connections(self) -> None:
+        if not self._transport or not self._enabled or not self._server:
+            return
+        for sid, cfg in list(self._speakers_cfg.items()):
+            if not cfg.get("enabled"):
+                continue
+            found = self._route_for(sid)
+            if not found or found[0].get("route_id") != cfg.get("route_id"):
+                continue
+            sess = self._session(sid)
+            if not self._transport.is_connected(sid):
+                route = found[0]
+                client_name = str(route.get("name") or "Bluadio Speaker")[:64]
+                callbacks = self._build_callbacks(sid)
+                try:
+                    await self._transport.connect(
+                        sid,
+                        sess.client_id,
+                        client_name,
+                        self._server["url"],
+                        self._server["server_id"],
+                        callbacks,
+                    )
+                    sess.connected_to_server = True
+                    sess.connection_epoch = str(uuid4())
+                    sess.available_reported = None
+                    await self._push_availability(sid, force=True)
+                except Exception:
+                    sess.connected_to_server = False
+                    sess.failure_reason = "server_connect_failed"
+                    self._emit(
+                        "sendspin.error",
+                        {"speaker_id": sid, "error_code": "server_connect_failed"},
+                        speaker_id=sid,
+                    )
+
+    def _build_callbacks(self, sid: str) -> dict[str, Callable]:
+        return {
+            "stream_start": lambda fmt: self._on_stream_start(sid, fmt),
+            "stream_clear": lambda ts: self._on_stream_clear(sid, ts),
+            "stream_end": lambda roles: self._on_stream_end(sid, roles),
+            "audio_chunk": lambda ts, payload, fmt: self._on_audio_chunk(
+                sid, ts, payload, fmt
+            ),
+            "group_update": lambda data: self._on_group_update(sid, data),
+            "metadata": lambda data: self._on_metadata(sid, data),
+            "controller_state": lambda data: self._on_controller_state(sid, data),
+            "server_command": lambda data: self._on_server_command(sid, data),
+            "disconnect": lambda: self._on_disconnect(sid),
+        }
+
+    async def _push_availability(self, sid: str, *, force: bool = False) -> None:
+        if not self._transport:
+            return
+        sess = self._session(sid)
+        avail = self._compute_available(sid)
+        if not force and sess.available_reported == avail:
+            return
+        sess.available_reported = avail
+        vol_int = max(0, min(100, round(sess.volume * 100)))
+        with suppress(Exception):
+            await self._transport.send_player_state(
+                sid, available=avail, volume=vol_int, muted=sess.muted
+            )
+
+    def _clear_prebuffer(self, sess: _SpeakerSession) -> None:
+        sess.prebuffer.clear()
+        sess.prebuffer_bytes = 0
+        sess.prebuffer_started_at = None
+
+    def _cancel_pending(self, sess: _SpeakerSession, reason: str | None = None) -> None:
+        had = sess.pending_request is not None
+        sess.pending_request = None
+        self._clear_prebuffer(sess)
+        if sess.state == "awaiting_approval":
+            sess.state = "idle"
+        if reason:
+            sess.failure_reason = reason
+        if had:
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sess.speaker_id),
+                speaker_id=sess.speaker_id,
+            )
+
+    def _on_stream_start(self, sid: str, audio_format: dict) -> None:
+        sess = self._session(sid)
+        if sess.state == "draining" or sess.draining_until_end:
+            return
+        cfg = self._speakers_cfg.get(sid)
+        if not self._enabled or not self._server or not cfg or not cfg.get("enabled"):
+            return
+        # Already playing under a Sendspin lease: in-place format change, no preemption.
+        if sess.state == "playing" and sess.active_lease is not None:
+            sess.audio_format = dict(audio_format)
+            sess.stream_generation += 1
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
+            return
+        self._cancel_pending(sess)
+        sess.stream_generation += 1
+        sess.audio_format = dict(audio_format)
+        sess.failure_reason = None
+        sess.prebuffer_started_at = self._clock()
+        sess.state = "awaiting_approval"
+
+    def _on_stream_clear(self, sid: str, from_timestamp_us: int | None) -> None:
+        sess = self._session(sid)
+        if sess.state == "draining" or sess.draining_until_end:
+            return
+        if sess.prebuffer:
+            if from_timestamp_us is None:
+                self._clear_prebuffer(sess)
+            else:
+                kept = deque(
+                    item for item in sess.prebuffer if item[0] < from_timestamp_us
+                )
+                sess.prebuffer = kept
+                sess.prebuffer_bytes = sum(len(item[1]) for item in kept)
+        if sess.output is not None:
+            asyncio.create_task(sess.output.clear())
+
+    def _on_stream_end(self, sid: str, _roles: list[str] | None) -> None:
+        sess = self._session(sid)
+        sess.draining_until_end = False
+        if sess.pending_request is not None or sess.state == "awaiting_approval":
+            self._cancel_pending(sess)
+            self._emit(
+                "sendspin.stream_ended",
+                {"speaker_id": sid, "stream_generation": sess.stream_generation},
+                speaker_id=sid,
+            )
+            return
+        if sess.active_lease is not None:
+            lease = sess.active_lease
+            proxy = self._proxy_provider()
+            if proxy is not None:
+                proxy.release(lease)
+            self._emit(
+                "sendspin.stream_ended",
+                {"speaker_id": sid, "stream_generation": sess.stream_generation},
+                speaker_id=sid,
+            )
+        else:
+            sess.state = "idle"
+            sess.metadata = None
+
+    def _on_audio_chunk(
+        self, sid: str, server_timestamp_us: int, payload: bytes, audio_format: dict
+    ) -> None:
+        sess = self._session(sid)
+        # Drop cross-arriving chunks while draining/yielding to mpv.
+        if sess.state == "draining" or sess.draining_until_end:
+            return
+        if not payload:
+            return
+        # Active Sendspin playback: forward directly to output queue.
+        if sess.state == "playing" and sess.active_lease is not None:
+            with suppress(asyncio.QueueFull):
+                sess.write_queue.put_nowait(payload)
+            return
+        if sess.state != "awaiting_approval":
+            return
+        now = self._clock()
+        if (
+            sess.prebuffer_started_at is not None
+            and now - sess.prebuffer_started_at > MAX_PREBUFFER_SECONDS
+        ) or (sess.prebuffer_bytes + len(payload) > MAX_PREBUFFER_BYTES):
+            self._cancel_pending(sess, reason="buffer_overflow")
+            self._emit(
+                "sendspin.error",
+                {"speaker_id": sid, "error_code": "buffer_overflow"},
+                speaker_id=sid,
+            )
+            return
+        if sess.pending_request is None:
+            # First valid audio chunk: evaluate lead-time budget before requesting HA.
+            ready, ready_reason = self._compute_ready(sid)
+            if not ready or not self._transport or not self._server:
+                self._cancel_pending(sess, reason=ready_reason or "sendspin_not_ready")
+                return
+            play_time_us = self._transport.compute_play_time_us(
+                sid, server_timestamp_us
+            )
+            if play_time_us is None:
+                self._cancel_pending(sess, reason="sendspin_lead_time_insufficient")
+                self._emit(
+                    "sendspin.error",
+                    {
+                        "speaker_id": sid,
+                        "error_code": "sendspin_lead_time_insufficient",
+                    },
+                    speaker_id=sid,
+                )
+                return
+            now_us = self._transport.now_us(sid)
+            raw_lead_ms = (play_time_us - now_us) / 1000.0
+            remaining_lead_ms = raw_lead_ms - self._output_delay_ms(sess)
+            lease = self._active_lease_for(sid)
+            preempting = bool(
+                lease is not None
+                and lease.get("purpose") == "playback"
+                and lease.get("source", "mpv") == "mpv"
+            )
+            if lease is not None and not preempting:
+                self._cancel_pending(sess, reason="busy")
+                return
+            if preempting:
+                cfg = self._speakers_cfg.get(sid, {})
+                assert lease is not None
+                if not cfg.get(
+                    "allow_sendspin_preempt_ha"
+                ) or not self._mpv_preemptable(lease):
+                    self._cancel_pending(sess, reason="preemption_blocked")
+                    return
+            required_lead = MIN_PREEMPT_LEAD_MS if preempting else MIN_IDLE_LEAD_MS
+            if remaining_lead_ms < required_lead:
+                self._cancel_pending(sess, reason="sendspin_lead_time_insufficient")
+                self._emit(
+                    "sendspin.error",
+                    {
+                        "speaker_id": sid,
+                        "error_code": "sendspin_lead_time_insufficient",
+                    },
+                    speaker_id=sid,
+                )
+                return
+            found = self._route_for(sid)
+            if not found:
+                self._cancel_pending(sess, reason="route_missing")
+                return
+            route = found[0]
+            deadline_offset = min(APPROVAL_TIMEOUT_S, remaining_lead_ms / 1000.0)
+            req_id = str(uuid4())
+            sess.pending_request = {
+                "request_id": req_id,
+                "speaker_id": sid,
+                "route_id": route["route_id"],
+                "adapter_id": route["adapter_id"],
+                "device_key": route["device_key"],
+                "server_id": self._server["server_id"],
+                "stream_generation": sess.stream_generation,
+                "connection_epoch": sess.connection_epoch,
+                "lead_time_ms": round(remaining_lead_ms, 1),
+                "deadline": now + deadline_offset,
+                "preempting": preempting,
+                "group_scope": sess.group_scope,
+            }
+            sess.prebuffer.append((server_timestamp_us, payload, dict(audio_format)))
+            sess.prebuffer_bytes += len(payload)
+            self._emit(
+                "sendspin.start_requested",
+                self._public_speaker_state(sid)["pending_request"],
+                speaker_id=sid,
+            )
+            return
+        sess.prebuffer.append((server_timestamp_us, payload, dict(audio_format)))
+        sess.prebuffer_bytes += len(payload)
+
+    def _on_group_update(self, sid: str, data: dict) -> None:
+        sess = self._session(sid)
+        sess.group_id = data.get("group_id")
+        scope = data.get("group_scope")
+        sess.group_scope = scope if scope in ("single", "group") else "unknown"
+        pb = data.get("playback_state")
+        sess.server_playback_state = pb if isinstance(pb, str) else None
+        if sess.server_playback_state == "stopped":
+            sess.metadata = None
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+
+    def _on_metadata(self, sid: str, data: dict | None) -> None:
+        sess = self._session(sid)
+        if data is None:
+            sess.metadata = None
+        else:
+            sess.metadata = {
+                "timestamp": data.get("timestamp"),
+                "title": data.get("title"),
+                "artist": data.get("artist"),
+                "album": data.get("album"),
+                "progress": dict(data["progress"])
+                if isinstance(data.get("progress"), dict)
+                else None,
+            }
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+
+    def _on_controller_state(self, sid: str, data: dict | None) -> None:
+        sess = self._session(sid)
+        if data is None:
+            sess.controller_active = False
+            sess.supported_commands = []
+        else:
+            sess.controller_active = bool(data.get("active", True))
+            sess.supported_commands = [
+                str(c) for c in (data.get("supported_commands") or [])
+            ]
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+
+    def _on_server_command(self, sid: str, data: dict) -> None:
+        sess = self._session(sid)
+        cmd = data.get("command")
+        if cmd == "volume":
+            raw = data.get("volume")
+            if (
+                isinstance(raw, (int, float))
+                and not isinstance(raw, bool)
+                and 0 <= raw <= 100
+            ):
+                vol_int = int(round(raw))
+                if sess.last_sent_volume == vol_int:
+                    sess.last_sent_volume = None
+                    return
+                sess.volume = round(vol_int / 100.0, 4)
+                if sess.output is not None:
+                    sess.volume = sess.output.set_volume(sess.volume)
+                self._emit(
+                    "sendspin.state_changed",
+                    self._public_speaker_state(sid),
+                    speaker_id=sid,
+                )
+        elif cmd == "mute":
+            raw = data.get("mute")
+            if type(raw) is bool:
+                if sess.last_sent_muted == raw:
+                    sess.last_sent_muted = None
+                    return
+                sess.muted = raw
+                if sess.output is not None:
+                    sess.muted = sess.output.set_mute(sess.muted)
+                self._emit(
+                    "sendspin.state_changed",
+                    self._public_speaker_state(sid),
+                    speaker_id=sid,
+                )
+
+    def _on_disconnect(self, sid: str) -> None:
+        sess = self._session(sid)
+        sess.connected_to_server = False
+        sess.available_reported = None
+        sess.metadata = None
+        sess.server_playback_state = None
+        sess.group_scope = "unknown"
+        sess.controller_active = False
+        sess.supported_commands = []
+        self._cancel_pending(sess, reason="server_disconnected")
+        if sess.active_lease is not None:
+            proxy = self._proxy_provider()
+            if proxy is not None:
+                proxy.release(sess.active_lease)
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+
+    def validate_acquire(self, lease_body: dict) -> None:
+        """Verify a Sendspin playback lease acquisition matches an active start request."""
+        sid = lease_body.get("speaker_id")
+        req_id = lease_body.get("source_request_id")
+        require(
+            isinstance(sid, str) and isinstance(req_id, str), "sendspin_unapproved", 409
+        )
+        assert isinstance(sid, str) and isinstance(req_id, str)
+        ready, reason = self._compute_ready(sid)
+        if not ready:
+            raise Fault(reason or "sendspin_not_ready", 409)
+        sess = self._session(sid)
+        pending = sess.pending_request
+        if not pending or pending["request_id"] != req_id:
+            raise Fault("sendspin_request_expired", 409)
+        if self._clock() >= pending["deadline"]:
+            self._cancel_pending(sess, reason="sendspin_request_expired")
+            raise Fault("sendspin_request_expired", 409)
+        if (
+            lease_body.get("route_id") != pending["route_id"]
+            or lease_body.get("adapter_id") != pending["adapter_id"]
+            or lease_body.get("device_key") != pending["device_key"]
+        ):
+            raise Fault("route_mismatch", 412)
+
+    def check_handoff(
+        self, lease: dict, target_source: str, target_request_id: str | None
+    ) -> None:
+        """Validate source-specific preemption opt-in and protection invariants."""
+        sid = lease["speaker_id"]
+        cfg = self._speakers_cfg.get(sid)
+        if not self._enabled or not cfg or not cfg.get("enabled"):
+            raise Fault("preemption_blocked", 409)
+        if target_source == "mpv":
+            if not cfg.get("allow_ha_preempt_sendspin"):
+                raise Fault("preemption_blocked", 409)
+            sess = self._session(sid)
+            if sess.group_scope != "single":
+                raise Fault("preemption_blocked", 409)
+            # Only allow preempting explicitly playing single-speaker output;
+            # protect paused, stopped, or ambiguous states (group/update 'stopped'
+            # cannot distinguish stopped from paused).
+            if sess.server_playback_state != "playing":
+                raise Fault("preemption_blocked", 409)
+        else:
+            if not cfg.get("allow_sendspin_preempt_ha"):
+                raise Fault("preemption_blocked", 409)
+            if not target_request_id:
+                raise Fault("sendspin_request_expired", 409)
+            sess = self._session(sid)
+            pending = sess.pending_request
+            if not pending or pending["request_id"] != target_request_id:
+                raise Fault("sendspin_request_expired", 409)
+            if self._clock() >= pending["deadline"]:
+                self._cancel_pending(sess, reason="sendspin_request_expired")
+                raise Fault("sendspin_request_expired", 409)
+
+    def activate_lease(self, lease: dict, address: str) -> None:
+        """Promote a pre-buffered Sendspin request to active PipeWire playback."""
+        sid = lease["speaker_id"]
+        sess = self._session(sid)
+        sess.active_lease = lease
+        sess.state = "playing"
+        sess.draining_until_end = False
+        sess.failure_reason = None
+        buffered = list(sess.prebuffer)
+        self._clear_prebuffer(sess)
+        sess.pending_request = None
+        sess.write_queue = asyncio.Queue(maxsize=256)
+        for _ts, chunk, _fmt in buffered:
+            with suppress(asyncio.QueueFull):
+                sess.write_queue.put_nowait(chunk)
+        task = asyncio.create_task(self._play_loop(sess, lease, address))
+        sess.writer_task = task
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+
+    async def _play_loop(
+        self, sess: _SpeakerSession, lease: dict, address: str
+    ) -> None:
+        proxy = self._proxy_provider()
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        adapter = lease["adapter_id"]
+
+        def valid() -> bool:
+            return (
+                proxy is not None
+                and proxy.book.valid(lid)
+                and sess.active_lease is not None
+                and sess.active_lease["lease_id"] == lid
+            )
+
+        def on_error(code: str) -> None:
+            sess.failure_reason = code
+            self._emit(
+                "sendspin.error",
+                {"speaker_id": sid, "error_code": code},
+                speaker_id=sid,
+            )
+            if proxy is not None and valid():
+                proxy.release(lease)
+
+        output = self._output_factory() if self._output_factory else None
+        sess.output = output
+        try:
+            if output is not None:
+                output.set_volume(sess.volume)
+                output.set_mute(sess.muted)
+                await output.start(
+                    adapter,
+                    address,
+                    sess.audio_format
+                    or {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+                    valid=valid,
+                    on_error=on_error,
+                )
+                if proxy is not None and valid():
+                    proxy.speakers.setdefault(sid, {}).update(
+                        playback="playing",
+                        connection="connected",
+                        volume=sess.volume,
+                        muted=sess.muted,
+                        lease_id=lid,
+                        generation=lease["generation"],
+                    )
+                    proxy.emit("speaker.updated", proxy.speaker(sid))
+            while valid():
+                chunk = await sess.write_queue.get()
+                if chunk is None:
+                    break
+                if output is not None:
+                    await output.write_pcm(chunk)
+        except asyncio.CancelledError:
+            raise
+        except Fault as exc:
+            on_error(exc.code)
+        except Exception:
+            on_error("playback_failed")
+        finally:
+            if output is not None:
+                confirmed = await output.stop()
+                if confirmed and sess.output is output:
+                    sess.output = None
+
+    async def stop_lease(self, lease: dict) -> bool:
+        """Stop Sendspin output and verify termination before lease release."""
+        sid = lease["speaker_id"]
+        sess = self._session(sid)
+        if (
+            sess.active_lease is None
+            or sess.active_lease["lease_id"] != lease["lease_id"]
+        ):
+            return True
+        sess.state = "draining"
+        sess.draining_until_end = True
+        self._clear_prebuffer(sess)
+        sess.pending_request = None
+        if sess.writer_task is not None and not sess.writer_task.done():
+            with suppress(asyncio.QueueFull):
+                sess.write_queue.put_nowait(None)
+            sess.writer_task.cancel()
+            await asyncio.gather(sess.writer_task, return_exceptions=True)
+        sess.writer_task = None
+        confirmed = True
+        if sess.output is not None:
+            confirmed = await sess.output.stop()
+            if confirmed:
+                sess.output = None
+        if confirmed:
+            sess.active_lease = None
+            sess.state = "idle"
+            sess.draining_until_end = False
+            sess.metadata = None
+            await self._push_availability(sid, force=True)
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
+        return confirmed
+
+    async def reject_request(self, request_id: str, reason: str | None = None) -> dict:
+        uuid(request_id)
+        for sess in self._sessions.values():
+            if (
+                sess.pending_request
+                and sess.pending_request["request_id"] == request_id
+            ):
+                code = reason if isinstance(reason, str) and reason else "rejected"
+                self._cancel_pending(sess, reason=code)
+                await self._push_availability(sess.speaker_id, force=True)
+                return {"request_id": request_id, "status": "rejected"}
+        raise Fault("not_found", 404)
+
+    async def set_volume(self, lease: dict, args: dict) -> dict:
+        """Adjust only this speaker's individual output volume; suppress server echo."""
+        sid = lease["speaker_id"]
+        sess = self._session(sid)
+        level = max(0.0, min(1.0, float(args["volume"])))
+        if sess.output is not None:
+            level = sess.output.set_volume(level)
+        sess.volume = round(level, 4)
+        vol_int = max(0, min(100, round(sess.volume * 100)))
+        sess.last_sent_volume = vol_int
+        if self._transport:
+            with suppress(Exception):
+                await self._transport.send_player_state(
+                    sid,
+                    available=self._compute_available(sid),
+                    volume=vol_int,
+                    muted=sess.muted,
+                )
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+        return {"volume": sess.volume, "muted": sess.muted}
+
+    async def set_mute(self, lease: dict, args: dict) -> dict:
+        """Adjust only this speaker's individual output mute; suppress server echo."""
+        sid = lease["speaker_id"]
+        sess = self._session(sid)
+        muted = bool(args["muted"])
+        if sess.output is not None:
+            muted = sess.output.set_mute(muted)
+        sess.muted = muted
+        sess.last_sent_muted = muted
+        if self._transport:
+            with suppress(Exception):
+                await self._transport.send_player_state(
+                    sid,
+                    available=self._compute_available(sid),
+                    volume=max(0, min(100, round(sess.volume * 100))),
+                    muted=sess.muted,
+                )
+        self._emit(
+            "sendspin.state_changed",
+            self._public_speaker_state(sid),
+            speaker_id=sid,
+        )
+        return {"volume": sess.volume, "muted": sess.muted}
+
+    async def command(self, sid: str, body: dict) -> dict:
+        uuid(sid)
+        cmd = body.get("command")
+        require(isinstance(cmd, str))
+        lease = self._active_lease_for(sid)
+        if not lease or lease.get("source") != "sendspin":
+            raise Fault("source_mismatch", 409)
+        if cmd == "volume_set":
+            require(
+                type(body.get("volume")) in (int, float) and 0 <= body["volume"] <= 1
+            )
+            return await self.set_volume(lease, body)
+        if cmd == "mute_set":
+            require(type(body.get("muted")) is bool)
+            return await self.set_mute(lease, body)
+        if cmd in GROUP_COMMANDS:
+            sess = self._session(sid)
+            if (
+                sess.group_scope != "single"
+                or not sess.controller_active
+                or cmd not in sess.supported_commands
+            ):
+                raise Fault("group_scope_blocked", 409)
+            require(self._transport is not None, "unsupported_feature", 409)
+            assert self._transport is not None
+            kwargs: dict[str, object] = {}
+            if cmd == "seek":
+                pos = body.get("position_ms")
+                require(type(pos) is int and pos >= 0)
+                kwargs["position_ms"] = pos
+            elif cmd == "seek_relative":
+                off = body.get("offset_ms")
+                require(type(off) is int)
+                kwargs["offset_ms"] = off
+            await self._transport.send_group_command(sid, cmd, **kwargs)
+            return {"status": "sent", "command": cmd}
+        raise Fault("invalid_argument", 422)
+
+    async def _teardown_speaker(self, sid: str, *, release_lease: bool) -> None:
+        sess = self._sessions.get(sid)
+        if sess is not None:
+            self._cancel_pending(sess)
+            if release_lease and sess.active_lease is not None:
+                proxy = self._proxy_provider()
+                if proxy is not None:
+                    proxy.release(sess.active_lease)
+                await self.stop_lease(sess.active_lease)
+            elif sess.output is not None:
+                await sess.output.stop()
+                sess.output = None
+            sess.connected_to_server = False
+            sess.available_reported = None
+            sess.metadata = None
+        if self._transport is not None:
+            await self._transport.disconnect(sid)
+
+    async def on_speaker_removed(self, sid: str, route_id: str) -> None:
+        cfg = self._speakers_cfg.get(sid)
+        if cfg and cfg.get("route_id") not in (None, route_id):
+            return
+        if cfg is not None:
+            self._speakers_cfg.pop(sid, None)
+            self._save_config()
+        sess = self._sessions.get(sid)
+        client_id = sess.client_id if sess else None
+        if client_id is None:
+            row = self._db.db.execute(
+                "SELECT client_id FROM sendspin_clients WHERE speaker_id=?", (sid,)
+            ).fetchone()
+            client_id = str(row[0]) if row else None
+        await self._teardown_speaker(sid, release_lease=True)
+        if client_id is not None:
+            remover = getattr(self._transport, "remove_client", None)
+            if callable(remover):
+                await remover(sid, client_id)
+            self._db.delete_sendspin_client(sid)
+        self._sessions.pop(sid, None)
+        self._emit("sendspin.state_changed", self.state())
+
+    def tick(self) -> None:
+        now = self._clock()
+        for sid, sess in list(self._sessions.items()):
+            pending = sess.pending_request
+            if pending is not None and now >= pending["deadline"]:
+                self._cancel_pending(sess, reason="sendspin_request_expired")
+                self._emit(
+                    "sendspin.error",
+                    {"speaker_id": sid, "error_code": "sendspin_request_expired"},
+                    speaker_id=sid,
+                )
+            elif (
+                sess.connected_to_server
+                and sess.available_reported != self._compute_available(sid)
+            ):
+                asyncio.create_task(self._push_availability(sid))
+
+    async def on_session_change(self, *, authorized: bool) -> None:
+        if not authorized:
+            await self.revoke()
+        elif self._enabled and self._server:
+            await self._sync_connections()
+
+    async def revoke(self) -> None:
+        for sid in list(self._sessions):
+            await self._teardown_speaker(sid, release_lease=True)
+        for ws in tuple(self._clients):
+            with suppress(Exception):
+                await ws.close(code=1008)
+        self._clients.clear()
+        self._queues.clear()
+
+    async def stop(self) -> None:
+        await self.revoke()
+        for task in list(self._stream_tasks.values()):
+            task.cancel()
+        await asyncio.gather(*self._stream_tasks.values(), return_exceptions=True)
+        self._stream_tasks.clear()

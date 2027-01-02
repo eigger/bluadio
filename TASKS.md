@@ -742,9 +742,24 @@ M1–M5 검증 기록
 - [x] Linux Docker pytest 588개 통과. tools/audio_smoke.py에서 실제 mpv와 PipeWire 가상 출력으로 두 시험음 혼합과 원래 음량 복원 확인. 변경 Python 파일 Ruff와 서비스 두 모듈 mypy 통과. HA 교차 시험 6개 통과.
 - [ ] 실제 Bluetooth 및 유선 스피커의 출력과 전환 확인.
 
-## S-SS — Sendspin 자동 전환 (후속 검토, 구현 승인 전)
+## S-SS — Sendspin 자동 전환 (모의 검증 완료, 실기기 검증 대기)
 
-- [ ] S-SS1 / H-SS1 — 양쪽 playback 소스 계약과 상태·오류 fixture를 맞춘다. 기존 설정 보존, 단일 경로, 유휴 임대 0건, 미승인 서버와 중복 요청 거절을 모의 시험한다.
-- [ ] S-SS2 / H-SS2 — 연결된 출력에서 HA↔Sendspin 전환, 선점 허용·거절, 동시 요청, 그룹 변경, 지연 승인·만료·재시작·해제 응답 유실을 검증한다. 중복 출력과 과거 요청 재실행은 0건이어야 한다. 첫 프레임 지연, 반환 시 연결 해제, 전환 중 그룹 가입·일시정지·안내 시작 경합에서 보호 조건을 검증한다.
-- [ ] S-SS3 / H-SS3 — 실제 MA와 Bluetooth에서 첫 음절, 시작 지연, 개별 음량·물리 버튼, 그룹 보호, 다른 방 오출력 0건을 확인한다. 미연결 준비와 정밀 동기화는 재연결·장시간 음향 측정 후 별도 결정한다.
-- [ ] S-SS4 / H-SS4 — MA 직접 방송·조건부 위임·로컬 혼합을 각각 시험한다. 그룹 내 개별 대상, 취소·음량 변경·복원, 미확정 시 중복 방송 0건을 확인한다. 설치·첫 사용·문제 해결·업데이트·제거 안내와 독립 리뷰 근거를 기록한다.
+- [x] S-SS1 / H-SS1 — `aiosendspin>=14.0,<15`(14.0.2, 의존성 7종 라이선스 파일 확인), SQLite schema v8(`sendspin_config`·`sendspin_clients`), 불투명 UUID `client_id`와 CSPRNG Noise 정적 키, `FileClientPairingStore`(0600, 삭제 시 정리), `v1.json["sendspin"]` 계약 fixture, 기본 꺼짐·유휴 임대 0건·미승인 서버 거절을 구현하고 모의 시험했다. 기존 23개 핵심 API 계약과 `v7→v8` 기존 데이터 보존을 유지한다.
+- [x] S-SS2 / H-SS2 — `purpose=playback`의 선택 `source`/`source_request_id`, 조건부 전환(`POST /v1/leases/{id}/handoff`, 전체 임대 식별 필드 반환), 양방향 선점 기본 꺼짐, 보호 상태(그룹·범위 불명·일시정지·stopped/모호·안내 방송·마이크 수음/restore_failed·draining·`keep_connected=false`) 차단, 첫 프레임 타임스탬프 리드타임 검사, 4 MiB/5초 메모리 선버퍼, 미확인 종료 시 `draining` 격리(`PipeWireSendspinOutput.stop()` 재호출 시 오판 수정), 교차 도착 청크 차단을 구현·모의 시험했다.
+- [ ] S-SS3 / H-SS3 — 개별 음량·음소거 에코 억제 및 `group_scope != "single"` 제어 차단은 모의 시험 완료. 실제 Music Assistant 서버 및 Bluetooth A2DP에서 첫 음절, 시작 지연, `aiosendspin 14.0.2` `GroupUpdatePayload` 범위 정보 협상, 개별 음량·물리 버튼, 장시간 공존과 다른 방 오출력 0건 확인이 남아 있다.
+- [ ] S-SS4 / H-SS4 — Sendspin 임대 중 `announce` 거절 및 `sendspin_local_announce` 미광고는 모의 시험 완료. 실제 MA 직접 방송·조건부 위임·로컬 혼합 실측은 남아 있다. 한·영 README를 갱신했다.
+
+### S-SS 검증 및 독립 리뷰 (GOV-05)
+
+- **대상:** `feat/sendspin` 브랜치 미커밋 작업본 (`main` 대비 `cfce786` 기준). 구현: Gemini Neon / Execution.
+- **독립 리뷰:** 구현에 참여하지 않은 읽기 전용 별도 서브에이전트(`GOV-05 Sendspin Reviewer`, `pro`)가 양쪽 저장소 변경분 검토. 1차 `REQUEST_CHANGES` (차단 7건):
+  1. `PipeWireSendspinOutput.stop()` 타임아웃 후 재호출 시 `self._process` 조기 해제로 인한 오판 → `returncode is not None` 확인 전까지 유지하도록 수정 및 회귀 시험 추가.
+  2. `_persistent_identity()`의 `client_id` 기반 결정론적 키 유도 → `os.urandom(32)` CSPRNG 시드로 교체 및 회귀 시험 추가.
+  3. `check_handoff()`의 `stopped`/`None` 허용 → `server_playback_state != "playing"` 전면 차단 및 회귀 시험 추가.
+  4. `audio_input_busy()`의 `audio_input.state == "capturing"` 및 `restore_failed` 누락 → 조건 보강.
+  5. HA MA 위임 URL/대상 검증 부재(아래 `hass-bluadio/TASKS.md` 참조).
+  6. HA Sendspin 중 `assist`/`next`/`previous`/`sound_mode` 우회(아래 참조).
+  7. HA `BridgeError.code` 기본값 누락(아래 참조).
+  비차단 보완: `on_speaker_removed()` 고아 정리, `set_volume`/`set_mute` 상태 이벤트, `_push_availability` 에코 키 오염 제거, `handoff` 타임아웃 시 `draining` 기록, `api.py` `and` 조건, `FileClientPairingStore` 0600 적용.
+- **재검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .` 통과, `ruff format --check` 통과, `mypy src` 36개 파일 통과, `python -m pip check` 통과, `python -m pytest -q` **602 passed in 55.77s**.
+- **미검증 범위:** 실제 MA 서버·실물 Bluetooth A2DP·실제 `pw-cat` 지연/링크 검증, `GroupUpdatePayload`의 실행 시 단일 대상 증명(현재 `aiosendspin 14.0.2`에는 `group_scope` 필드가 없어 기본 `unknown`으로 안전 차단됨). 원격 push·배포 미실시.

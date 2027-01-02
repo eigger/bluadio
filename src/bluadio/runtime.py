@@ -213,6 +213,58 @@ class ProfileBackend(Protocol):
     ) -> dict: ...
 
 
+class SendspinOutputStream(Protocol):
+    async def start(
+        self,
+        adapter_id: str,
+        address: str,
+        audio_format: dict,
+        *,
+        valid: Callable[[], bool],
+        on_error: Callable[[str], None],
+    ) -> None: ...
+    async def write_pcm(self, data: bytes) -> None: ...
+    def set_volume(self, volume: float) -> float: ...
+    def set_mute(self, muted: bool) -> bool: ...
+    async def clear(self) -> None: ...
+    async def stop(self) -> bool: ...
+    def is_running(self) -> bool: ...
+    def output_delay_ms(self) -> float: ...
+
+
+class SendspinTransportBackend(Protocol):
+    async def connect(
+        self,
+        speaker_id: str,
+        client_id: str,
+        client_name: str,
+        server_url: str,
+        server_id: str,
+        callbacks: dict[str, Callable],
+    ) -> None: ...
+    async def send_player_state(
+        self,
+        speaker_id: str,
+        *,
+        available: bool,
+        volume: int,
+        muted: bool,
+    ) -> None: ...
+    async def send_group_command(
+        self,
+        speaker_id: str,
+        command: str,
+        **kwargs: object,
+    ) -> None: ...
+    def compute_play_time_us(
+        self, speaker_id: str, server_timestamp_us: int
+    ) -> int | None: ...
+    def now_us(self, speaker_id: str) -> int: ...
+    def is_time_synchronized(self, speaker_id: str) -> bool: ...
+    def is_connected(self, speaker_id: str) -> bool: ...
+    async def disconnect(self, speaker_id: str) -> None: ...
+
+
 @dataclass(frozen=True)
 class Runtime:
     store: Store
@@ -229,6 +281,8 @@ class Runtime:
     hid: HidBackend | None = None
     audio_input: AudioCaptureBackend | None = None
     profile_switch: ProfileBackend | None = None
+    sendspin_transport: SendspinTransportBackend | None = None
+    sendspin_audio: Callable[[], SendspinOutputStream] | None = None
 
 
 class Database:
@@ -262,7 +316,7 @@ class Database:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 7:
+                if version > 8:
                     raise RuntimeError(
                         "Newer database schema. Restore the matching service version."
                     )
@@ -337,6 +391,23 @@ class Database:
                         "job TEXT UNIQUE)"
                     )
                     self.db.execute("PRAGMA user_version=7")
+                if version < 8:
+                    self.db.execute(
+                        "CREATE TABLE IF NOT EXISTS sendspin_config("
+                        "id INTEGER PRIMARY KEY CHECK(id=1), "
+                        "enabled INTEGER NOT NULL DEFAULT 0, "
+                        "body TEXT NOT NULL DEFAULT '{}')"
+                    )
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO sendspin_config(id,enabled,body) VALUES(1,0,'{}')"
+                    )
+                    self.db.execute(
+                        "CREATE TABLE IF NOT EXISTS sendspin_clients("
+                        "speaker_id TEXT PRIMARY KEY, "
+                        "client_id TEXT UNIQUE NOT NULL, "
+                        "pairing_json TEXT NOT NULL DEFAULT '{}')"
+                    )
+                    self.db.execute("PRAGMA user_version=8")
         except BaseException:
             self.db.close()
             raise
@@ -448,4 +519,65 @@ class Database:
             self.db.execute(
                 "DELETE FROM ble_bonds WHERE adapter=? AND address=?",
                 (adapter, address.upper()),
+            )
+
+    def sendspin_config(self) -> tuple[bool, dict]:
+        row = self.db.execute(
+            "SELECT enabled, body FROM sendspin_config WHERE id=1"
+        ).fetchone()
+        if not row:
+            return False, {}
+        return bool(row[0]), json.loads(row[1])
+
+    def save_sendspin_config(self, enabled: bool, body: dict) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT INTO sendspin_config(id,enabled,body) VALUES(1,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, body=excluded.body",
+                (int(enabled), json.dumps(body)),
+            )
+
+    def sendspin_client_id(self, speaker_id: str) -> str:
+        row = self.db.execute(
+            "SELECT client_id FROM sendspin_clients WHERE speaker_id=?",
+            (speaker_id,),
+        ).fetchone()
+        if row:
+            return str(row[0])
+        client_id = str(uuid4())
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO sendspin_clients(speaker_id, client_id, pairing_json) "
+                "VALUES(?,?, '{}')",
+                (speaker_id, client_id),
+            )
+        row = self.db.execute(
+            "SELECT client_id FROM sendspin_clients WHERE speaker_id=?",
+            (speaker_id,),
+        ).fetchone()
+        assert row
+        return str(row[0])
+
+    def sendspin_pairing(self, speaker_id: str) -> dict:
+        row = self.db.execute(
+            "SELECT pairing_json FROM sendspin_clients WHERE speaker_id=?",
+            (speaker_id,),
+        ).fetchone()
+        if not row or not row[0]:
+            return {}
+        return json.loads(row[0])
+
+    def save_sendspin_pairing(self, speaker_id: str, data: dict) -> None:
+        self.sendspin_client_id(speaker_id)
+        with self.db:
+            self.db.execute(
+                "UPDATE sendspin_clients SET pairing_json=? WHERE speaker_id=?",
+                (json.dumps(data), speaker_id),
+            )
+
+    def delete_sendspin_client(self, speaker_id: str) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM sendspin_clients WHERE speaker_id=?",
+                (speaker_id,),
             )

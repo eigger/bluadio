@@ -399,7 +399,7 @@ def test_db_v6_to_v7_migration_preserves_existing_data(tmp_path):
     route = _seed_v6_db(path)
     migrated = Database(path)
     try:
-        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert migrated.ble_config() == (True, {"bt-a": {"role": "dual"}})
         row = migrated.db.execute(
             "SELECT sid FROM routes WHERE device=?", (SPK_KEY,)

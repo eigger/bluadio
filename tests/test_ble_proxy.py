@@ -318,7 +318,7 @@ def test_db_migration_v5_to_v6_defaults_off(tmp_path):
         enabled, cfg = migrated.ble_config()
         assert enabled is False
         assert cfg == {}
-        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
     finally:
         migrated.db.close()
 

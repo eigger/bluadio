@@ -1,0 +1,1076 @@
+"""Contract, state machine, preemption, and privacy tests for Sendspin (S-SS1..S-SS4)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from bluadio.api import Control
+from bluadio.ledger import Fault
+from bluadio.runtime import Database, Runtime
+from bluadio.scans import device_key
+from bluadio.sendspin import validate_server_url
+from bluadio.sendspin_audio import scale_pcm
+
+ADAPTER = "adapter-demo"
+ADDRESS = "12:34:56:78:90:AB"
+KEY = device_key(b"\x01" * 32, ADDRESS)
+CONTROLLER = "00000000-0000-4000-8000-000000000002"
+SID = "00000000-0000-4000-8000-000000000003"
+ROUTE = "00000000-0000-4000-8000-000000000004"
+
+
+class FakeRadio:
+    def __init__(self) -> None:
+        self.linked_state = True
+        self.disconnected: list[tuple[str, str]] = []
+        self.removed: list[tuple[str, str]] = []
+
+    async def adapters(self) -> list[dict]:
+        return [
+            {
+                "adapter_id": ADAPTER,
+                "available": True,
+                "transport": "onboard",
+                "capacity": 1,
+                "name": "Demo adapter",
+            }
+        ]
+
+    async def power(self, _a: str) -> None:
+        pass
+
+    async def bonded(self) -> list[tuple[str, str, str, bool]]:
+        return []
+
+    def linked(self, _a: str, _addr: str) -> bool | None:
+        return self.linked_state
+
+    async def scan(self, _a: str, _obs: object) -> None:
+        await asyncio.Event().wait()
+
+    async def pair(self, _a: str, _addr: str, _valid: object) -> bool:
+        return True
+
+    async def connect(self, _a: str, _addr: str, _valid: object) -> None:
+        self.linked_state = True
+
+    async def disconnect(self, a: str, addr: str) -> bool:
+        self.disconnected.append((a, addr))
+        self.linked_state = False
+        return True
+
+    async def remove(self, a: str, addr: str) -> None:
+        self.removed.append((a, addr))
+
+    async def close(self) -> None:
+        pass
+
+
+class FakeAudio:
+    def __init__(self) -> None:
+        self.stopped: list[str] = []
+        self.overlays: dict = {}
+
+    async def command(
+        self, sid: str, a: str, addr: str, cmd: str, args: dict, valid, report
+    ) -> dict:
+        if cmd == "play_url":
+            return {
+                "playback": "playing",
+                "volume": args.get("volume", 0.5),
+                "muted": False,
+            }
+        if cmd == "pause":
+            return {"playback": "paused"}
+        return {}
+
+    def progress(self, _sid: str) -> dict:
+        return {}
+
+    async def stop(self, sid: str) -> None:
+        self.stopped.append(sid)
+
+
+class FakeSendspinOutput:
+    def __init__(self) -> None:
+        self.started = False
+        self.stopped = False
+        self.chunks: list[bytes] = []
+        self.volume = 0.5
+        self.muted = False
+        self.delay_ms = 50.0
+        self.confirm_stop = True
+
+    async def start(
+        self, _adapter: str, _address: str, _fmt: dict, *, valid, on_error
+    ) -> None:
+        assert valid()
+        self.started = True
+        self.stopped = False
+
+    async def write_pcm(self, data: bytes) -> None:
+        self.chunks.append(data)
+
+    def set_volume(self, volume: float) -> float:
+        self.volume = volume
+        return self.volume
+
+    def set_mute(self, muted: bool) -> bool:
+        self.muted = muted
+        return self.muted
+
+    async def clear(self) -> None:
+        self.chunks.clear()
+
+    async def stop(self) -> bool:
+        self.started = False
+        self.stopped = True
+        return self.confirm_stop
+
+    def is_running(self) -> bool:
+        return self.started and not self.stopped
+
+    def output_delay_ms(self) -> float:
+        return self.delay_ms
+
+
+class FakeSendspinTransport:
+    def __init__(self) -> None:
+        self.connected: dict[str, dict] = {}
+        self.callbacks: dict[str, dict] = {}
+        self.states: list[tuple[str, bool, int, bool]] = []
+        self.group_commands: list[tuple[str, str, dict]] = []
+        self.now_val_us = 1_000_000
+        self.synced = True
+        self.reject_connect = False
+
+    async def connect(
+        self,
+        speaker_id: str,
+        client_id: str,
+        client_name: str,
+        server_url: str,
+        server_id: str,
+        callbacks: dict,
+    ) -> None:
+        if self.reject_connect:
+            raise RuntimeError("unapproved server")
+        self.connected[speaker_id] = {
+            "client_id": client_id,
+            "client_name": client_name,
+            "server_url": server_url,
+            "server_id": server_id,
+        }
+        self.callbacks[speaker_id] = callbacks
+
+    async def send_player_state(
+        self, speaker_id: str, *, available: bool, volume: int, muted: bool
+    ) -> None:
+        self.states.append((speaker_id, available, volume, muted))
+
+    async def send_group_command(
+        self, speaker_id: str, command: str, **kwargs: object
+    ) -> None:
+        self.group_commands.append((speaker_id, command, dict(kwargs)))
+
+    def compute_play_time_us(
+        self, _speaker_id: str, server_timestamp_us: int
+    ) -> int | None:
+        return server_timestamp_us if self.synced else None
+
+    def now_us(self, _speaker_id: str) -> int:
+        return self.now_val_us
+
+    def is_time_synchronized(self, _speaker_id: str) -> bool:
+        return self.synced
+
+    def is_connected(self, speaker_id: str) -> bool:
+        return speaker_id in self.connected
+
+    async def disconnect(self, speaker_id: str) -> None:
+        self.connected.pop(speaker_id, None)
+
+
+def _seed_route(db: Database, *, keep_connected: bool = True) -> None:
+    body = {
+        "adapter_id": ADAPTER,
+        "device_key": KEY,
+        "speaker_id": SID,
+        "route_id": ROUTE,
+        "bond_state": "paired",
+        "name_revision": 1,
+        "device_name": "Living Room",
+        "display_name": "Living Room",
+        "name": "Living Room",
+        "connection": "connected",
+        "keep_connected": keep_connected,
+        "playback": "idle",
+        "volume": 0.5,
+        "muted": False,
+        "error_code": None,
+        "lease_id": None,
+        "generation": None,
+        "command_seq": None,
+    }
+    with db.db:
+        db.db.execute(
+            "INSERT INTO routes VALUES(?,?,?,?,1)",
+            (SID, KEY, json.dumps(body), ADDRESS),
+        )
+
+
+def _make_control(tmp_path: Path, *, keep_connected: bool = True):
+    now = [100.0]
+    db = Database(tmp_path / "sendspin.sqlite")
+    _seed_route(db, keep_connected=keep_connected)
+    radio = FakeRadio()
+    audio = FakeAudio()
+    transport = FakeSendspinTransport()
+    outputs: list[FakeSendspinOutput] = []
+
+    def make_output() -> FakeSendspinOutput:
+        out = FakeSendspinOutput()
+        outputs.append(out)
+        return out
+
+    ctrl = Control(
+        Runtime(
+            db,
+            lambda: now[0],
+            radio,
+            audio,
+            sendspin_transport=transport,
+            sendspin_audio=make_output,
+        )
+    )
+    return ctrl, db, radio, audio, transport, outputs, now
+
+
+async def test_v1_sendspin_fixture_valid():
+    data = json.loads(Path("tests/fixtures/v1.json").read_text())
+    ss = data["sendspin"]
+    assert "GET /v1/sendspin/config" in ss["http"]
+    assert "POST /v1/leases/{lease_id}/handoff" in ss["http"]
+    assert ss["events"][0]["type"] == "sendspin.snapshot"
+    assert ss["events"][0]["sequence"] == 1
+    assert any(
+        e["response"]["error_code"] == "preemption_blocked" for e in ss["errors"]
+    )
+    assert (
+        validate_server_url("ws://ma.local:8927/sendspin")
+        == "ws://ma.local:8927/sendspin"
+    )
+    with pytest.raises(Fault):
+        validate_server_url("http://ma.local:8927/sendspin")
+    with pytest.raises(Fault):
+        validate_server_url("ws://user:pass@ma.local/sendspin")
+
+
+async def test_scale_pcm_volume_and_mute():
+    raw = b"\x00\x40\x00\xc0"  # +16384, -16384
+    assert scale_pcm(raw, 16, 0.5, True) == b"\x00\x00\x00\x00"
+    assert scale_pcm(raw, 16, 1.0, False) == raw
+    half = scale_pcm(raw, 16, 0.5, False)
+    assert half != raw and half != b"\x00\x00\x00\x00"
+
+
+async def test_default_off_and_idle_zero_leases(tmp_path):
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None
+    assert "sendspin" in ctrl.state()["capabilities"]
+    assert "sendspin_local_announce" not in ctrl.state()["capabilities"]
+    cfg = ctrl.sendspin.public_config()
+    assert cfg["enabled"] is False
+    assert cfg["server"] is None
+    assert ctrl.proxy.book.live() == []
+    # Persistent opaque UUID client_id (never MAC address).
+    cid1 = db.sendspin_client_id(SID)
+    cid2 = db.sendspin_client_id(SID)
+    assert cid1 == cid2 and ADDRESS.lower() not in cid1.lower()
+    # Enabling without approved server is rejected.
+    with pytest.raises(Fault) as exc:
+        await ctrl.sendspin.apply_config({"enabled": True, "speakers": {}})
+    assert exc.value.code == "sendspin_unapproved"
+    # Enabling with approved server connects idly with ZERO playback leases.
+    await ctrl.proxy.refresh()
+    res = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    assert "url" not in (res.get("server") or {})  # Never leak server URL.
+    assert SID in transport.connected
+    assert ctrl.proxy.book.live() == []
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_idle_sendspin_start_volume_echo_and_group_block(tmp_path):
+    ctrl, db, _radio, _audio, transport, outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True  # Simulate active HA WS subscriber.
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    # Insufficient lead time is rejected before creating pending_request.
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](
+        1_100_000,
+        b"\x01\x00" * 10,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+    assert (
+        ctrl.sendspin.state()["speakers"][0]["failure_reason"]
+        == "sendspin_lead_time_insufficient"
+    )
+
+    # Valid lead time produces pending_request without acquiring lease yet.
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x01\x00" * 16,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None and ctrl.proxy.book.live() == []
+
+    # Acquire Sendspin playback lease.
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    assert lease["source"] == "sendspin"
+    await asyncio.sleep(0.05)
+    assert outputs and outputs[0].is_running()
+
+    # In-place format change during active playback does NOT trigger preemption.
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 44100, "channels": 2, "bit_depth": 16}
+    )
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+
+    # TTS / announce is rejected on Sendspin lease.
+    with pytest.raises(Fault) as exc:
+        ctrl.proxy.command(
+            SID,
+            {
+                "lease_id": lease["lease_id"],
+                "generation": 10,
+                "request_id": str(uuid4()),
+                "command_seq": 1,
+                "command": "announce",
+                "args": {"url": "https://ha.example/tts.mp3"},
+            },
+        )
+    assert exc.value.code == "source_mismatch"
+
+    # Individual volume suppresses echo back from server.
+    res = await ctrl.sendspin.command(SID, {"command": "volume_set", "volume": 0.3})
+    assert res["volume"] == 0.3
+    events_before = ctrl.sendspin._seq
+    cbs["server_command"]({"command": "volume", "volume": 30})
+    assert ctrl.sendspin._seq == events_before  # Suppressed echo!
+
+    # Group command blocked when scope is unknown or group.
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
+    )
+    cbs["controller_state"]({"active": True, "supported_commands": ["pause"]})
+    with pytest.raises(Fault) as exc:
+        await ctrl.sendspin.command(SID, {"command": "pause"})
+    assert exc.value.code == "group_scope_blocked"
+
+    # Allowed only when scope is proven single + controller active + supported.
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "single", "playback_state": "playing"}
+    )
+    await ctrl.sendspin.command(SID, {"command": "pause"})
+    assert transport.group_commands == [(SID, "pause", {})]
+
+    # stream/end stops output and releases lease cleanly.
+    cbs["stream_end"](["player"])
+    await asyncio.sleep(0.05)
+    assert ctrl.proxy.book.live() == []
+    assert outputs[0].stopped
+    # Cross-arriving chunk after draining produces zero output.
+    before_chunks = len(outputs[0].chunks)
+    cbs["audio_chunk"](
+        2_500_000,
+        b"\x02\x00" * 16,
+        {"sample_rate": 44100, "channels": 2, "bit_depth": 16},
+    )
+    assert len(outputs[0].chunks) == before_chunks
+
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_handoff_protection_and_keep_connected(tmp_path):
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(
+        tmp_path, keep_connected=False
+    )
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": True,
+                    "allow_sendspin_preempt_ha": True,
+                }
+            },
+        }
+    )
+    # Start mpv lease.
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+        },
+        CONTROLLER,
+    )
+    ctrl.proxy.speakers[SID] = {"connection": "connected", "playback": "playing"}
+    # keep_connected=False blocks handoff even with preemption opted in!
+    with pytest.raises(Fault) as exc:
+        await ctrl.proxy.handoff(
+            lease["lease_id"],
+            {
+                "request_id": str(uuid4()),
+                "controller_id": CONTROLLER,
+                "device_key": KEY,
+                "generation": 10,
+                "target_source": "sendspin",
+                "target_request_id": str(uuid4()),
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "preemption_blocked"
+    assert ctrl.proxy.book.valid(lease["lease_id"])
+
+    # Enable keep_connected and confirm paused playback is still protected.
+    route_body = json.loads(
+        db.db.execute("SELECT body FROM routes WHERE sid=?", (SID,)).fetchone()[0]
+    )
+    route_body["keep_connected"] = True
+    with db.db:
+        db.db.execute(
+            "UPDATE routes SET body=? WHERE sid=?", (json.dumps(route_body), SID)
+        )
+    ctrl.proxy.speakers[SID] = {"connection": "connected", "playback": "paused"}
+    with pytest.raises(Fault) as exc:
+        await ctrl.proxy.handoff(
+            lease["lease_id"],
+            {
+                "request_id": str(uuid4()),
+                "controller_id": CONTROLLER,
+                "device_key": KEY,
+                "generation": 10,
+                "target_source": "sendspin",
+                "target_request_id": str(uuid4()),
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "preemption_blocked"
+
+    # Active playing + valid Sendspin start request with sufficient lead time succeeds.
+    ctrl.proxy.speakers[SID] = {"connection": "connected", "playback": "playing"}
+    cbs = transport.callbacks[SID]
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](
+        2_500_000,
+        b"\x01\x00" * 16,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None and pending["preempting"] is True
+
+    req_id = str(uuid4())
+    result = await ctrl.proxy.handoff(
+        lease["lease_id"],
+        {
+            "request_id": req_id,
+            "controller_id": CONTROLLER,
+            "device_key": KEY,
+            "generation": 10,
+            "target_source": "sendspin",
+            "target_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    assert result["termination_confirmed"] is True
+    assert result["link_preserved"] is True
+    assert ctrl.proxy.book.live() == []
+    # Idempotent replay returns same result.
+    replay = await ctrl.proxy.handoff(
+        lease["lease_id"],
+        {
+            "request_id": req_id,
+            "controller_id": CONTROLLER,
+            "device_key": KEY,
+            "generation": 10,
+            "target_source": "sendspin",
+            "target_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    assert replay == result
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+def test_db_v7_to_v8_migration_preserves_existing_data(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "v7.sqlite"
+    db = sqlite3.connect(path)
+    with db:
+        db.execute(
+            "CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), bridge_id TEXT UNIQUE NOT NULL, fingerprint TEXT, enabled INTEGER NOT NULL DEFAULT 1, owner_hash TEXT)"
+        )
+        db.execute("INSERT INTO identity VALUES(1, ?, NULL, 1, NULL)", (str(uuid4()),))
+        db.execute(
+            "CREATE TABLE session(id INTEGER PRIMARY KEY CHECK(id=1),controller TEXT NOT NULL,secret BLOB NOT NULL,token_hash TEXT NOT NULL,origins TEXT NOT NULL,updates INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execute(
+            "CREATE TABLE routes(sid TEXT PRIMARY KEY, device TEXT UNIQUE NOT NULL, body TEXT NOT NULL, address TEXT NOT NULL, owned INTEGER NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE removed(route TEXT PRIMARY KEY,sid TEXT NOT NULL,result TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE generations(device TEXT PRIMARY KEY, high INTEGER NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE operations(lid TEXT PRIMARY KEY, address TEXT NOT NULL, sequence INTEGER NOT NULL, rid TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE leases(id TEXT PRIMARY KEY, status TEXT NOT NULL,body TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE requests(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, job TEXT UNIQUE)"
+        )
+        db.execute(
+            "CREATE TABLE radio_pending(lid TEXT PRIMARY KEY, boot TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE ble_config(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL DEFAULT '{}')"
+        )
+        db.execute('INSERT INTO ble_config VALUES(1, 1, \'{"bt-a":{"role":"dual"}}\')')
+        db.execute(
+            "CREATE TABLE ble_bonds(adapter TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY(adapter, address))"
+        )
+        db.execute(
+            "CREATE TABLE devices(device_id TEXT PRIMARY KEY, device_key TEXT UNIQUE NOT NULL, adapter_id TEXT NOT NULL, address TEXT NOT NULL, speaker_id TEXT, owned INTEGER NOT NULL DEFAULT 0, config_revision INTEGER NOT NULL DEFAULT 1, body TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE device_removed(device_id TEXT PRIMARY KEY, result TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE device_requests(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, job TEXT UNIQUE)"
+        )
+        db.execute("PRAGMA user_version=7")
+    db.close()
+    path.chmod(0o600)
+    migrated = Database(path)
+    try:
+        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert migrated.ble_config() == (True, {"bt-a": {"role": "dual"}})
+        assert migrated.sendspin_config() == (False, {})
+        cid = migrated.sendspin_client_id(SID)
+        assert cid and migrated.sendspin_client_id(SID) == cid
+    finally:
+        migrated.db.close()
+
+
+async def test_prebuffer_overflow_expiry_and_unconfirmed_stop(tmp_path):
+    ctrl, db, _radio, _audio, transport, outputs, now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": True,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    # Pre-buffer overflow cancels pending request cleanly.
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x00" * (4 * 1024 * 1024 + 1),
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    assert ctrl.sendspin.state()["speakers"][0]["failure_reason"] == "buffer_overflow"
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+
+    # Approval deadline expiry via tick() rejects late lease acquire.
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x01\x00" * 16,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    now[0] += 10.0
+    ctrl.sendspin.tick()
+    assert (
+        ctrl.sendspin.state()["speakers"][0]["failure_reason"]
+        == "sendspin_request_expired"
+    )
+    with pytest.raises(Fault) as exc:
+        ctrl.proxy.acquire(
+            {
+                "controller_id": CONTROLLER,
+                "bridge_id": db.identity(),
+                "speaker_id": SID,
+                "device_key": KEY,
+                "adapter_id": ADAPTER,
+                "lease_id": str(uuid4()),
+                "generation": 10,
+                "purpose": "playback",
+                "route_id": ROUTE,
+                "request_id": str(uuid4()),
+                "source": "sendspin",
+                "source_request_id": pending["request_id"],
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "sendspin_request_expired"
+
+    # Unconfirmed stop leaves lease draining (never prematurely released).
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x01\x00" * 16,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    pending2 = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending2 is not None
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 11,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending2["request_id"],
+        },
+        CONTROLLER,
+    )
+    await asyncio.sleep(0.05)
+    outputs[-1].confirm_stop = False
+    ctrl.proxy.release(lease)
+    await asyncio.sleep(0.05)
+    status = ctrl.proxy.book.get(lease["lease_id"])
+    assert status["status"] == "draining"
+    assert status["termination_confirmed"] is False
+    # Allow cleanup for test teardown.
+    outputs[-1].confirm_stop = True
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_request_conflict_and_protected_handoff_states(tmp_path):
+    ctrl, db, _radio, audio, _transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": True,
+                    "allow_sendspin_preempt_ha": True,
+                }
+            },
+        }
+    )
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+        },
+        CONTROLLER,
+    )
+    ctrl.proxy.speakers[SID] = {"connection": "connected", "playback": "playing"}
+
+    # Active announcement blocks handoff.
+    audio.overlays[SID] = True
+    with pytest.raises(Fault) as exc:
+        await ctrl.proxy.handoff(
+            lease["lease_id"],
+            {
+                "request_id": str(uuid4()),
+                "controller_id": CONTROLLER,
+                "device_key": KEY,
+                "generation": 10,
+                "target_source": "sendspin",
+                "target_request_id": str(uuid4()),
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "preemption_blocked"
+    audio.overlays.clear()
+
+    # Active audio input / call blocks handoff.
+    ctrl.proxy.audio_input_busy = lambda s: s == SID
+    with pytest.raises(Fault) as exc:
+        await ctrl.proxy.handoff(
+            lease["lease_id"],
+            {
+                "request_id": str(uuid4()),
+                "controller_id": CONTROLLER,
+                "device_key": KEY,
+                "generation": 10,
+                "target_source": "sendspin",
+                "target_request_id": str(uuid4()),
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "preemption_blocked"
+    ctrl.proxy.audio_input_busy = None
+
+    # Duplicate request_id with different body yields request_conflict.
+    dup_rid = str(uuid4())
+    with pytest.raises(Fault):
+        ctrl.proxy.acquire(
+            {
+                "controller_id": CONTROLLER,
+                "bridge_id": db.identity(),
+                "speaker_id": SID,
+                "device_key": KEY,
+                "adapter_id": ADAPTER,
+                "lease_id": str(uuid4()),
+                "generation": 20,
+                "purpose": "playback",
+                "route_id": ROUTE,
+                "request_id": dup_rid,
+                "source": "sendspin",
+                "source_request_id": str(uuid4()),
+            },
+            CONTROLLER,
+        )
+    with pytest.raises(Fault) as exc:
+        ctrl.proxy.acquire(
+            {
+                "controller_id": CONTROLLER,
+                "bridge_id": db.identity(),
+                "speaker_id": SID,
+                "device_key": KEY,
+                "adapter_id": ADAPTER,
+                "lease_id": str(uuid4()),
+                "generation": 21,
+                "purpose": "playback",
+                "route_id": ROUTE,
+                "request_id": dup_rid,
+                "source": "sendspin",
+                "source_request_id": str(uuid4()),
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code in ("sendspin_request_expired", "request_conflict")
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_sendspin_http_and_ws_endpoints(tmp_path):
+    import importlib.util
+
+    from aiohttp import ClientSession
+    from aiohttp.test_utils import TestServer
+
+    spec = importlib.util.spec_from_file_location(
+        "test_devices_ssl_helper", Path("tests/test_devices.py")
+    )
+    assert spec and spec.loader
+    dev_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dev_mod)
+
+    context, fingerprint = dev_mod._make_ssl(tmp_path)
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    server = TestServer(ctrl.app())
+    await server.start_server(ssl=context)
+    try:
+        async with ClientSession() as http:
+            enrollment, _ = await dev_mod._enroll(http, server, fingerprint, ctrl)
+            headers = {"Authorization": f"Bearer {enrollment['token']}"}
+            base = str(server.make_url("/")).rstrip("/")
+            async with http.get(
+                f"{base}/v1/sendspin/config", ssl=fingerprint, headers=headers
+            ) as resp:
+                assert resp.status == 200
+                assert (await resp.json())["enabled"] is False
+            async with http.get(
+                f"{base}/v1/sendspin/state", ssl=fingerprint, headers=headers
+            ) as resp:
+                assert resp.status == 200
+                assert (await resp.json())["enabled"] is False
+            ws = await http.ws_connect(
+                f"{base}/v1/sendspin/events", ssl=fingerprint, headers=headers
+            )
+            snap = await ws.receive_json()
+            assert snap["type"] == "sendspin.snapshot"
+            assert snap["sequence"] == 1
+            async with http.put(
+                f"{base}/v1/sendspin/config",
+                ssl=fingerprint,
+                headers=headers,
+                json={
+                    "enabled": True,
+                    "server": {
+                        "url": "ws://ma.local:8927/sendspin",
+                        "server_id": "ma-1",
+                    },
+                    "speakers": {
+                        SID: {
+                            "enabled": True,
+                            "route_id": ROUTE,
+                            "allow_ha_preempt_sendspin": False,
+                            "allow_sendspin_preempt_ha": False,
+                        }
+                    },
+                },
+            ) as resp:
+                assert resp.status == 200
+                data = await resp.json()
+                assert data["enabled"] is True
+                assert "url" not in data["server"]
+            cbs = transport.callbacks[SID]
+            assert ctrl.sendspin is not None
+            ctrl.sendspin._has_subscribers = lambda: True
+            cbs["stream_start"](
+                {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+            )
+            cbs["audio_chunk"](
+                2_000_000,
+                b"\x01\x00" * 16,
+                {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+            )
+            pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+            assert pending is not None
+            async with http.post(
+                f"{base}/v1/sendspin/requests/{pending['request_id']}/reject",
+                ssl=fingerprint,
+                headers=headers,
+                json={"reason": "user_busy"},
+            ) as resp:
+                assert resp.status == 200
+                assert (await resp.json())["status"] == "rejected"
+            await ws.close()
+    finally:
+        await server.close()
+        db.db.close()
+
+
+async def test_pipewire_output_stop_keeps_process_until_exit_confirmed(monkeypatch):
+    from bluadio.sendspin_audio import PipeWireSendspinOutput
+
+    class StuckProc:
+        def __init__(self):
+            self.returncode = None
+            self.stdin = None
+            self.killed = 0
+
+        def kill(self):
+            self.killed += 1
+
+        async def wait(self):
+            if self.returncode is None:
+                await asyncio.Event().wait()
+            return self.returncode
+
+    monkeypatch.setattr("bluadio.sendspin_audio.EXIT_TIMEOUT_S", 0.02)
+    out = PipeWireSendspinOutput()
+    proc = StuckProc()
+    out._process = proc  # type: ignore[assignment]
+    out._closed = False
+    # First stop times out -> MUST return False and retain proc handle.
+    assert await out.stop() is False
+    assert out._process is proc
+    # Second stop while STILL alive -> MUST still return False (never false-positive True).
+    assert await out.stop() is False
+    # Once process actually exits -> confirms True and clears handle.
+    proc.returncode = -9
+    assert await out.stop() is True
+    assert out._process is None
+
+
+async def test_handoff_blocks_ambiguous_sendspin_playback_state(tmp_path):
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": True,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x01\x00" * 16,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "single", "playback_state": "stopped"}
+    )
+    with pytest.raises(Fault) as exc:
+        await ctrl.proxy.handoff(
+            lease["lease_id"],
+            {
+                "request_id": str(uuid4()),
+                "controller_id": CONTROLLER,
+                "device_key": KEY,
+                "generation": 10,
+                "target_source": "mpv",
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "preemption_blocked"
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+def test_persistent_identity_is_random_not_derived_from_client_id(tmp_path):
+    import hashlib
+
+    from bluadio.sendspin_client import _persistent_identity
+
+    db = Database(tmp_path / "id.sqlite")
+    cid = db.sendspin_client_id(SID)
+    ident1 = _persistent_identity(db, SID, cid)
+    ident2 = _persistent_identity(db, SID, cid)
+    assert ident1.peer_id == ident2.peer_id
+    derived = hashlib.sha256(f"bluadio-sendspin:{cid}".encode()).hexdigest()
+    assert db.sendspin_pairing(SID)["identity_seed"] != derived
+    db.db.close()

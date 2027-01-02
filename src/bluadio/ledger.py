@@ -184,6 +184,18 @@ class Ledger:
         if b["purpose"] == "playback":
             allowed.add("route_id")
             uuid(b["route_id"])
+            if "source" in b:
+                source = b["source"]
+                require(source in ("mpv", "sendspin"))
+                allowed.add("source")
+                if source == "sendspin":
+                    require("source_request_id" in b)
+                    uuid(b["source_request_id"])
+                    allowed.add("source_request_id")
+                else:
+                    require("source_request_id" not in b)
+            else:
+                require("source_request_id" not in b)
         require(b.keys() == allowed)
         fp = signature(b)
         existing = self.request(rid, fp)

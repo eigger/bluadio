@@ -21,6 +21,7 @@ from .ledger import Fault, require
 from .maintenance import Maintenance
 from .proxy import Proxy
 from .runtime import Database, Runtime, Session
+from .sendspin import SendspinManager
 from .update import failure
 
 # Enrolling already takes the fingerprint and a code from the device, and only newer
@@ -170,6 +171,51 @@ class Control:
             runtime.bluetooth.shared = self._is_link_shared
             runtime.bluetooth.bond_shared = self._is_bond_shared
 
+        self.sendspin: SendspinManager | None = None
+        if (
+            self.proxy
+            and isinstance(runtime.store, Database)
+            and runtime.sendspin_transport is not None
+            and runtime.sendspin_audio is not None
+        ):
+
+            def _audio_input_busy(sid: str) -> bool:
+                if not self.devices:
+                    return False
+                for rec in self.devices.list_devices().get("devices", []):
+                    if rec.get("speaker_id") != sid:
+                        continue
+                    if rec.get("profile_transition") in (
+                        "preparing",
+                        "capturing",
+                        "restoring",
+                        "restore_failed",
+                    ):
+                        return True
+                    audio_in = rec.get("audio_input")
+                    if (
+                        isinstance(audio_in, dict)
+                        and audio_in.get("state") == "capturing"
+                    ):
+                        return True
+                return False
+
+            self.sendspin = SendspinManager(
+                runtime.store,
+                runtime.clock,
+                transport=runtime.sendspin_transport,
+                output_factory=runtime.sendspin_audio,
+                proxy_provider=lambda: self.proxy,
+                has_subscribers=lambda: bool(
+                    self.clients and self.session and self.session.token_hash
+                ),
+                is_maintenance=lambda: bool(self.proxy and self.proxy.maintenance),
+                audio_input_busy=_audio_input_busy,
+                epoch=self.epoch,
+            )
+            self.proxy.sendspin = self.sendspin
+            self.proxy.audio_input_busy = self.sendspin._audio_input_busy
+
         self.updates = None
         self.updates_error = "update_unavailable"
         if runtime.update and self.proxy:
@@ -226,6 +272,8 @@ class Control:
             await self.ble.on_session_change(authorized=True)
         if self.devices:
             await self.devices.on_session_change(authorized=True)
+        if self.sendspin:
+            await self.sendspin.on_session_change(authorized=True)
         await self.close(r.app)
         return web.json_response(
             {
@@ -369,6 +417,8 @@ class Control:
             await self.ble.revoke()
         if self.devices:
             await self.devices.revoke()
+        if self.sendspin:
+            await self.sendspin.revoke()
         await self.disconnect_clients()
 
     async def disconnect_clients(self) -> None:
@@ -396,6 +446,8 @@ class Control:
                 capabilities.append("output_recovery")
             if self.proxy and self.proxy.finite_device_valid:
                 capabilities.append("finite_headset_resume")
+        if self.sendspin:
+            capabilities.append("sendspin")
         payload = {
             "bridge_id": self.runtime.store.identity(),
             "api_major": 1,
@@ -531,6 +583,8 @@ class Control:
             )
             if self.devices:
                 self.devices.tick()
+            if self.sendspin:
+                self.sendspin.tick()
             await asyncio.sleep(0.2)
 
     async def shutdown(self, app: web.Application) -> None:
@@ -543,6 +597,8 @@ class Control:
             await self.ble.stop()
         if self.devices:
             await self.devices.stop()
+        if self.sendspin:
+            await self.sendspin.stop()
         await self.close(app)
         if self.proxy:
             await self.proxy.radio.close()
@@ -724,6 +780,51 @@ class Control:
                 payload["request_id"] = req_id
             return web.json_response(payload, status=fault.status)
 
+    async def sendspin_http(self, r: web.Request) -> web.StreamResponse:
+        if not self.authorized(r):
+            return error(401, "unauthorized")
+        if not self.sendspin:
+            return error(404, "not_found")
+        if r.path == "/v1/sendspin/events":
+            return await self.sendspin.handle_ws(
+                r, authorized=lambda: self.authorized(r)
+            )
+        b: dict = {}
+        try:
+            if r.method in ("POST", "PUT"):
+                data = await r.json()
+                require(isinstance(data, dict))
+                b = data
+            if not self.authorized(r) or not self.session:
+                return error(401, "unauthorized")
+            if r.path == "/v1/sendspin/config":
+                if r.method == "GET":
+                    return web.json_response(self.sendspin.public_config())
+                return web.json_response(await self.sendspin.apply_config(b))
+            if r.path == "/v1/sendspin/state":
+                return web.json_response(self.sendspin.state())
+            if r.path.startswith("/v1/sendspin/requests/") and r.path.endswith(
+                "/reject"
+            ):
+                return web.json_response(
+                    await self.sendspin.reject_request(
+                        r.match_info["request_id"], b.get("reason")
+                    )
+                )
+            if r.path.startswith("/v1/sendspin/speakers/") and r.path.endswith(
+                "/commands"
+            ):
+                return web.json_response(
+                    await self.sendspin.command(r.match_info["id"], b)
+                )
+            raise Fault("not_found", 404)
+        except (ValueError, KeyError, TypeError, Fault) as exc:
+            fault = exc if isinstance(exc, Fault) else Fault("invalid_argument", 422)
+            payload: dict = {"error_code": fault.code, "retryable": fault.retryable}
+            if fault.recovery:
+                payload["recovery"] = fault.recovery
+            return web.json_response(payload, status=fault.status)
+
     async def service(self, r: web.Request) -> web.Response:
         if not self.authorized(r):
             return error(401, "unauthorized")
@@ -865,6 +966,10 @@ class Control:
                 p.scans.cancel(ident)
                 return web.Response(status=204)
             if resource == "leases":
+                if method == "POST" and r.path.endswith("/handoff"):
+                    result = await p.handoff(ident, b, self.session.controller)
+                    status = 200 if result.get("termination_confirmed") else 202
+                    return web.json_response(result, status=status)
                 if method == "POST":
                     await p.parted(b.get("adapter_id"))
                     if not self.authorized(r) or not self.session:
@@ -947,6 +1052,7 @@ class Control:
             app.router.add_get("/v1/" + name + "/{id}", self.service, allow_head=False)
             app.router.add_delete("/v1/" + name + "/{id}", self.service)
         app.router.add_put("/v1/leases/{id}", self.service)
+        app.router.add_post("/v1/leases/{id}/handoff", self.service)
         app.router.add_get("/v1/requests/{id}", self.service, allow_head=False)
         app.router.add_post("/v1/speakers/{id}/commands", self.service)
         app.router.add_delete("/v1/speakers/{id}", self.service)
@@ -991,6 +1097,14 @@ class Control:
         )
         app.router.add_delete("/v1/audio-input/sessions/{id}", self.devices_http)
         app.router.add_post("/v1/audio-input/sessions/{id}/mute", self.devices_http)
+        app.router.add_get("/v1/sendspin/config", self.sendspin_http, allow_head=False)
+        app.router.add_put("/v1/sendspin/config", self.sendspin_http)
+        app.router.add_get("/v1/sendspin/state", self.sendspin_http, allow_head=False)
+        app.router.add_get("/v1/sendspin/events", self.sendspin_http, allow_head=False)
+        app.router.add_post(
+            "/v1/sendspin/requests/{request_id}/reject", self.sendspin_http
+        )
+        app.router.add_post("/v1/sendspin/speakers/{id}/commands", self.sendspin_http)
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
         return app
