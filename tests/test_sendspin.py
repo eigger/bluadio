@@ -1868,3 +1868,112 @@ async def test_config_revision_persisted_and_distinguishes_url_only_updates(tmp_
         assert exc.value.status == 422
     await ctrl.sendspin.stop()
     db.db.close()
+
+
+async def test_apply_config_exposes_draining_until_teardown_confirmed(tmp_path):
+    """S-R12: config_revision stays old & config_status is draining until teardown ends."""
+    ctrl, db, _radio, _audio, transport, outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    res1 = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-1",
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    assert res1["config_status"] == "applied"
+    assert res1["config_revision"] == "rev-1"
+    assert SID in transport.connected
+
+    # Gate disconnect so teardown stays in progress while GET inspects public_config().
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    orig_disconnect = transport.disconnect
+
+    async def slow_disconnect(sid: str) -> None:
+        entered.set()
+        await gate.wait()
+        await orig_disconnect(sid)
+
+    transport.disconnect = slow_disconnect  # type: ignore[method-assign]
+    apply_task = asyncio.create_task(
+        ctrl.sendspin.apply_config(
+            {"enabled": False, "config_revision": "rev-2", "speakers": {}}
+        )
+    )
+    await entered.wait()
+    mid = ctrl.sendspin.public_config()
+    assert mid["config_status"] == "draining"
+    assert mid["requested_revision"] == "rev-2"
+    assert mid["config_revision"] == "rev-1"
+    assert transport.is_connected(SID) is True
+
+    gate.set()
+    done = await apply_task
+    assert done["config_status"] == "applied"
+    assert done["config_revision"] == "rev-2"
+    assert done["requested_revision"] == "rev-2"
+    assert transport.is_connected(SID) is False
+
+    # Re-enable and start playback, then verify unconfirmed output.stop() stays draining.
+    transport.disconnect = orig_disconnect  # type: ignore[method-assign]
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-3",
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](2_000_000, b"\x01\x00" * 16, fmt)
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    await asyncio.sleep(0.05)
+    outputs[-1].confirm_stop = False
+    stuck = await ctrl.sendspin.apply_config(
+        {"enabled": False, "config_revision": "rev-4", "speakers": {}}
+    )
+    assert stuck["config_status"] == "draining"
+    assert stuck["requested_revision"] == "rev-4"
+    assert stuck["config_revision"] == "rev-3"
+    outputs[-1].confirm_stop = True
+    await ctrl.sendspin.stop()
+    db.db.close()

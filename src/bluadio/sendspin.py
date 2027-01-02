@@ -177,6 +177,9 @@ class SendspinManager:
         self._server: dict | None = None
         self._speakers_cfg: dict[str, dict] = {}
         self._config_revision: str | None = None
+        self._requested_revision: str | None = None
+        self._config_status: str = "applied"
+        self._config_lock = asyncio.Lock()
         self._sessions: dict[str, _SpeakerSession] = {}
         self._clients: set[web.WebSocketResponse] = set()
         self._queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
@@ -200,6 +203,8 @@ class SendspinManager:
         self._speakers_cfg = {}
         rev = body.get("config_revision")
         self._config_revision = rev if isinstance(rev, str) and rev else None
+        self._requested_revision = self._config_revision
+        self._config_status = "applied"
         if isinstance(raw_speakers, dict):
             for sid, cfg in raw_speakers.items():
                 if isinstance(sid, str) and isinstance(cfg, dict):
@@ -362,6 +367,8 @@ class SendspinManager:
             "enabled": self._enabled,
             "server": server,
             "config_revision": self._config_revision,
+            "requested_revision": self._requested_revision,
+            "config_status": self._config_status,
             "speakers": {
                 sid: {
                     "enabled": cfg["enabled"],
@@ -521,15 +528,6 @@ class SendspinManager:
             require(isinstance(sid, str))
             uuid(sid)
             new_speakers[sid] = _validate_speaker_cfg(raw_cfg)
-        removed_or_disabled = [
-            sid
-            for sid in set(self._speakers_cfg) | set(self._sessions)
-            if not enabled
-            or not new_speakers.get(sid, {}).get("enabled")
-            or new_speakers.get(sid, {}).get("route_id")
-            != self._speakers_cfg.get(sid, {}).get("route_id")
-            or new_server != self._server
-        ]
         rev = body.get("config_revision")
         if rev is not None:
             require(
@@ -538,16 +536,47 @@ class SendspinManager:
                 and not any(ord(c) < 32 for c in rev)
             )
             assert isinstance(rev, str)
-        self._enabled = enabled
-        self._server = new_server
-        self._speakers_cfg = new_speakers
-        self._config_revision = rev
-        self._save_config()
-        for sid in removed_or_disabled:
-            await self._teardown_speaker(sid, release_lease=True)
-        await self._sync_connections()
-        self._emit("sendspin.state_changed", self.state())
-        return self.public_config()
+        async with self._config_lock:
+            removed_or_disabled = [
+                sid
+                for sid in set(self._speakers_cfg) | set(self._sessions)
+                if not enabled
+                or not new_speakers.get(sid, {}).get("enabled")
+                or new_speakers.get(sid, {}).get("route_id")
+                != self._speakers_cfg.get(sid, {}).get("route_id")
+                or new_server != self._server
+            ]
+            self._requested_revision = rev
+            self._config_status = "draining" if removed_or_disabled else "applying"
+            self._enabled = enabled
+            self._server = new_server
+            self._speakers_cfg = new_speakers
+            # Persist target config with the previous confirmed config_revision until teardown finishes.
+            self._save_config()
+            all_torn_down = True
+            teardown_failed = False
+            for sid in removed_or_disabled:
+                try:
+                    ok = await self._teardown_speaker(sid, release_lease=True)
+                except Exception:
+                    teardown_failed = True
+                    ok = False
+                all_torn_down = all_torn_down and ok
+            if teardown_failed:
+                self._config_status = "failed"
+                self._emit("sendspin.state_changed", self.state())
+                return self.public_config()
+            if not all_torn_down:
+                self._config_status = "draining"
+                self._emit("sendspin.state_changed", self.state())
+                return self.public_config()
+            self._config_status = "applying"
+            await self._sync_connections()
+            self._config_revision = rev
+            self._config_status = "applied"
+            self._save_config()
+            self._emit("sendspin.state_changed", self.state())
+            return self.public_config()
 
     def _pcm_byte_rate(self, audio_format: dict | None) -> int:
         if not isinstance(audio_format, dict):
@@ -1440,10 +1469,11 @@ class SendspinManager:
             return {"status": "sent", "command": cmd}
         raise Fault("invalid_argument", 422)
 
-    async def _teardown_speaker(self, sid: str, *, release_lease: bool) -> None:
+    async def _teardown_speaker(self, sid: str, *, release_lease: bool) -> bool:
         if rt := self._reconnect_tasks.pop(sid, None):
             rt.cancel()
             await asyncio.gather(rt, return_exceptions=True)
+        output_ok = True
         sess = self._sessions.get(sid)
         if sess is not None:
             self._cancel_pending(sess)
@@ -1451,15 +1481,20 @@ class SendspinManager:
                 proxy = self._proxy_provider()
                 if proxy is not None:
                     proxy.release(sess.active_lease)
-                await self.stop_lease(sess.active_lease)
+                output_ok = await self.stop_lease(sess.active_lease)
             elif sess.output is not None:
-                await sess.output.stop()
-                sess.output = None
-            sess.connected_to_server = False
+                output_ok = await sess.output.stop()
+                if output_ok:
+                    sess.output = None
             sess.available_reported = None
             sess.metadata = None
+        transport_ok = True
         if self._transport is not None:
             await self._transport.disconnect(sid)
+            transport_ok = not self._transport.is_connected(sid)
+        if sess is not None and transport_ok:
+            sess.connected_to_server = False
+        return output_ok and transport_ok
 
     async def on_speaker_removed(self, sid: str, route_id: str) -> None:
         cfg = self._speakers_cfg.get(sid)
