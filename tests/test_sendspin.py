@@ -531,9 +531,12 @@ async def test_handoff_protection_and_keep_connected(tmp_path):
         )
     assert exc.value.code == "preemption_blocked"
 
-    # Active playing + valid Sendspin start request with sufficient lead time succeeds.
+    # Active playing + single group scope + valid Sendspin start request succeeds.
     ctrl.proxy.speakers[SID] = {"connection": "connected", "playback": "playing"}
     cbs = transport.callbacks[SID]
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "single", "playback_state": "playing"}
+    )
     cbs["stream_start"](
         {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
     )
@@ -1073,4 +1076,430 @@ def test_persistent_identity_is_random_not_derived_from_client_id(tmp_path):
     assert ident1.peer_id == ident2.peer_id
     derived = hashlib.sha256(f"bluadio-sendspin:{cid}".encode()).hexdigest()
     assert db.sendspin_pairing(SID)["identity_seed"] != derived
+    db.db.close()
+
+
+async def test_stream_clear_active_full_and_partial(tmp_path):
+    """S-R1: Active buffer handles partial/full stream/clear and generation change."""
+    ctrl, db, _radio, _audio, transport, outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    cbs["stream_start"](
+        {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    )
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](
+        2_000_000,
+        b"\x01\x00" * 8,
+        {"sample_rate": 48000, "channels": 2, "bit_depth": 16},
+    )
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    gate = asyncio.Event()
+    cleared_calls = [0]
+
+    class GatedOutput(FakeSendspinOutput):
+        async def start(
+            self, _adapter: str, _address: str, _fmt: dict, *, valid, on_error
+        ) -> None:
+            await gate.wait()
+            await super().start(
+                _adapter, _address, _fmt, valid=valid, on_error=on_error
+            )
+
+        async def clear(self) -> None:
+            cleared_calls[0] += 1
+            await super().clear()
+
+    ctrl.sendspin._output_factory = GatedOutput
+    ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    await asyncio.sleep(0)
+    # Queue frames while output.start() is still pending (active state).
+    fmt = {"sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["audio_chunk"](2_100_000, b"\x02\x00" * 8, fmt)
+    cbs["audio_chunk"](2_200_000, b"\x03\x00" * 8, fmt)
+    # Partial clear keeps < 2_100_000 (first frame) and removes >= 2_100_000.
+    cbs["stream_clear"](2_100_000)
+    sess = ctrl.sendspin._sessions[SID]
+    assert [ts for _, ts, _ in sess.active_buffer] == [2_000_000]
+    assert cleared_calls[0] == 0
+    # Full clear drops everything and calls output.clear().
+    cbs["stream_clear"](None)
+    assert len(sess.active_buffer) == 0
+    await asyncio.sleep(0)
+    assert cleared_calls[0] >= 1
+    # Mid-playback stream/start advances generation and clears stale queue.
+    cbs["audio_chunk"](2_300_000, b"\x04\x00" * 8, fmt)
+    assert len(sess.active_buffer) == 1
+    old_gen = sess.stream_generation
+    cbs["stream_start"](fmt)
+    assert sess.stream_generation == old_gen + 1
+    assert len(sess.active_buffer) == 0
+    gate.set()
+    await asyncio.sleep(0.05)
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_active_buffer_overflow_and_stale_frame_drop(tmp_path):
+    """S-R2: Active overflow reports error and releases lease; stale frames dropped."""
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](2_000_000, b"\x01\x00" * 8, fmt)
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    await asyncio.sleep(0.05)
+    sess = ctrl.sendspin._sessions[SID]
+    # Stale frame well behind clock is dropped explicitly (counted, not output).
+    transport.now_val_us = 3_000_000
+    cbs["audio_chunk"](2_000_000, b"\x02\x00" * 8, fmt)
+    assert sess.dropped_late_frames >= 1
+
+    # Exceeding active buffer limit triggers buffer_overflow and releases lease.
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](2_000_000, b"\x00" * (4 * 1024 * 1024 + 1), fmt)
+    await asyncio.sleep(0.05)
+    assert sess.failure_reason == "buffer_overflow"
+    assert ctrl.proxy.book.live() == []
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_path):
+    """S-R3: mpv -> Sendspin preemption requires group_scope == 'single'."""
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": True,
+                    "allow_sendspin_preempt_ha": True,
+                }
+            },
+        }
+    )
+    lease = ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+        },
+        CONTROLLER,
+    )
+    ctrl.proxy.speakers[SID] = {"connection": "connected", "playback": "playing"}
+    cbs = transport.callbacks[SID]
+    fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+
+    # Unknown scope blocks preemption request and handoff.
+    cbs["stream_start"](fmt)
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+    assert (
+        ctrl.sendspin.state()["speakers"][0]["failure_reason"] == "preemption_blocked"
+    )
+    with pytest.raises(Fault) as exc:
+        await ctrl.proxy.handoff(
+            lease["lease_id"],
+            {
+                "request_id": str(uuid4()),
+                "controller_id": CONTROLLER,
+                "device_key": KEY,
+                "generation": 10,
+                "target_source": "sendspin",
+                "target_request_id": str(uuid4()),
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "preemption_blocked"
+
+    # Group scope also blocks preemption.
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
+    )
+    cbs["stream_start"](fmt)
+    cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+    assert ctrl.proxy.book.valid(lease["lease_id"])
+
+    # Single scope allows preemption request, but changing scope back before handoff blocks it!
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "single", "playback_state": "playing"}
+    )
+    cbs["stream_start"](fmt)
+    cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    cbs["group_update"](
+        {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
+    )
+    with pytest.raises(Fault) as exc:
+        await ctrl.proxy.handoff(
+            lease["lease_id"],
+            {
+                "request_id": str(uuid4()),
+                "controller_id": CONTROLLER,
+                "device_key": KEY,
+                "generation": 10,
+                "target_source": "sendspin",
+                "target_request_id": pending["request_id"],
+            },
+            CONTROLLER,
+        )
+    assert exc.value.code == "preemption_blocked"
+    assert ctrl.proxy.book.valid(lease["lease_id"])
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_first_frame_deadline_rechecked_after_output_start(tmp_path):
+    """S-R4: Late first frame after PipeWire link verify writes zero PCM and releases."""
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    created: list[FakeSendspinOutput] = []
+
+    class SlowLinkOutput(FakeSendspinOutput):
+        async def start(
+            self, _adapter: str, _address: str, _fmt: dict, *, valid, on_error
+        ) -> None:
+            await super().start(
+                _adapter, _address, _fmt, valid=valid, on_error=on_error
+            )
+            # Simulate PipeWire link verification exceeding the first-frame budget.
+            transport.now_val_us = 2_500_000
+
+    def make_slow() -> FakeSendspinOutput:
+        out = SlowLinkOutput()
+        created.append(out)
+        return out
+
+    ctrl.sendspin._output_factory = make_slow
+    cbs = transport.callbacks[SID]
+    fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    transport.now_val_us = 1_000_000
+    cbs["audio_chunk"](2_000_000, b"\x01\x00" * 16, fmt)
+    pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
+    assert pending is not None
+    ctrl.proxy.acquire(
+        {
+            "controller_id": CONTROLLER,
+            "bridge_id": db.identity(),
+            "speaker_id": SID,
+            "device_key": KEY,
+            "adapter_id": ADAPTER,
+            "lease_id": str(uuid4()),
+            "generation": 10,
+            "purpose": "playback",
+            "route_id": ROUTE,
+            "request_id": str(uuid4()),
+            "source": "sendspin",
+            "source_request_id": pending["request_id"],
+        },
+        CONTROLLER,
+    )
+    await asyncio.sleep(0.05)
+    assert created and created[0].chunks == []
+    assert (
+        ctrl.sendspin.state()["speakers"][0]["failure_reason"]
+        == "sendspin_lead_time_insufficient"
+    )
+    assert ctrl.proxy.book.live() == []
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_aiosendspin_client_negotiates_volume_mute_and_lead_time(
+    tmp_path, monkeypatch
+):
+    """S-R4 & S-R5: Real SendspinClient declares volume/mute and safe lead time."""
+    from bluadio.sendspin_client import (
+        CLIENT_MIN_BUFFER_MS,
+        CLIENT_REQUIRED_LEAD_TIME_MS,
+        HAS_AIOSENDSPIN,
+        AioSendspinTransport,
+    )
+
+    if not HAS_AIOSENDSPIN:
+        pytest.skip("aiosendspin not installed")
+    from aiosendspin.client import SendspinClient
+    from aiosendspin.models.types import PlayerCommand
+
+    captured: list[tuple[SendspinClient, str, str | None]] = []
+
+    async def fake_connect(self, url: str, *, expected_server_id: str | None = None):
+        captured.append((self, url, expected_server_id))
+
+    monkeypatch.setattr(SendspinClient, "connect", fake_connect)
+    db = Database(tmp_path / "client.sqlite")
+    transport = AioSendspinTransport(db, state_dir=tmp_path)
+    cid = db.sendspin_client_id(SID)
+    await transport.connect(
+        SID, cid, "Living Room", "ws://ma.local:8927/sendspin", "ma-1", {}
+    )
+    assert len(captured) == 1
+    client, url, expected_id = captured[0]
+    assert url == "ws://ma.local:8927/sendspin"
+    assert expected_id == "ma-1"
+    cmds = client.state_supported_commands
+    assert PlayerCommand.VOLUME in cmds and PlayerCommand.MUTE in cmds
+    assert client.required_lead_time_ms == CLIENT_REQUIRED_LEAD_TIME_MS
+    assert client.required_lead_time_ms >= 800.0
+    assert client.min_buffer_ms == CLIENT_MIN_BUFFER_MS
+    assert client.min_buffer_ms >= 500.0
+    await transport.disconnect(SID)
+    db.db.close()
+
+
+async def test_availability_failure_retries_and_disconnect_reconnects(tmp_path):
+    """S-R6: Failed state report retries; disconnect reconnects without resuming."""
+    ctrl, db, _radio, _audio, transport, _outputs, now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+
+    fail_state = [True]
+    orig_send = transport.send_player_state
+
+    async def maybe_fail_state(sid, *, available, volume, muted):
+        if fail_state[0]:
+            raise RuntimeError("transient send error")
+        await orig_send(sid, available=available, volume=volume, muted=muted)
+
+    transport.send_player_state = maybe_fail_state  # type: ignore[method-assign]
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    sess = ctrl.sendspin._sessions[SID]
+    # Cache MUST remain None after failed send_player_state.
+    assert sess.available_reported is None
+    assert sess.failure_reason == "state_report_failed"
+    # Recovery succeeds on next tick without losing availability update.
+    fail_state[0] = False
+    ctrl.sendspin.tick()
+    await asyncio.sleep(0.05)
+    assert sess.available_reported is True
+    assert sess.failure_reason is None
+
+    # Disconnect schedules reconnect after backoff and never resumes playback.
+    transport.connected.pop(SID, None)
+    transport.callbacks[SID]["disconnect"]()
+    assert sess.connected_to_server is False
+    now[0] += 5.0
+    ctrl.sendspin.tick()
+    await asyncio.sleep(0.05)
+    assert sess.connected_to_server is True
+    assert SID in transport.connected
+    assert ctrl.proxy.book.live() == []
+    await ctrl.sendspin.stop()
     db.db.close()

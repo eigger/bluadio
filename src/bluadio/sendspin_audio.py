@@ -111,6 +111,7 @@ class PipeWireSendspinOutput:
         self._muted = False
         self._bit_depth = 16
         self._delay_ms = 50.0
+        self._clear_epoch = 0
 
     def _on_graph_change(self) -> None:
         if self._closed or self._graph is None or self._sink is None:
@@ -245,7 +246,16 @@ class PipeWireSendspinOutput:
         if not self._valid():
             self._fail("disconnected")
             return
+        epoch = self._clear_epoch
         scaled = scale_pcm(data, self._bit_depth, self._volume, self._muted)
+        if (
+            self._clear_epoch != epoch
+            or self._closed
+            or self._error is not None
+            or self._process is None
+            or self._process.stdin is None
+        ):
+            return
         try:
             self._process.stdin.write(scaled)
             await self._process.stdin.drain()
@@ -261,7 +271,8 @@ class PipeWireSendspinOutput:
         return self._muted
 
     async def clear(self) -> None:
-        # Process stdin is a forward pipe; dropping buffered frames happens in manager.
+        # Advance the clear epoch so any in-flight write_pcm skips stale PCM.
+        self._clear_epoch += 1
         return None
 
     async def stop(self) -> bool:

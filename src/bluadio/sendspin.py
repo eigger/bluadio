@@ -35,10 +35,16 @@ from .runtime import (
 
 MAX_PREBUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_PREBUFFER_SECONDS = 5.0
+MAX_ACTIVE_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_ACTIVE_BUFFER_SECONDS = 6.0
+MAX_LATE_FRAME_MS = 50.0
 MIN_IDLE_LEAD_MS = 150.0
 MIN_PREEMPT_LEAD_MS = 600.0
+MIN_LINK_VERIFY_LEAD_MS = 50.0
 APPROVAL_TIMEOUT_S = 4.0
 DEFAULT_OUTPUT_DELAY_MS = 50.0
+RECONNECT_BASE_S = 1.0
+RECONNECT_MAX_S = 60.0
 
 GROUP_COMMANDS = (
     "play",
@@ -129,9 +135,14 @@ class _SpeakerSession:
     failure_reason: str | None = None
     draining_until_end: bool = False
     writer_task: asyncio.Task | None = None
-    write_queue: asyncio.Queue[bytes | None] = field(
-        default_factory=lambda: asyncio.Queue(maxsize=256)
-    )
+    active_buffer: deque[tuple[int, int, bytes]] = field(default_factory=deque)
+    active_buffer_bytes: int = 0
+    active_buffer_event: asyncio.Event = field(default_factory=asyncio.Event)
+    active_buffer_closed: bool = False
+    clear_epoch: int = 0
+    dropped_late_frames: int = 0
+    reconnect_at: float = 0.0
+    reconnect_backoff_s: float = RECONNECT_BASE_S
 
 
 class SendspinManager:
@@ -167,6 +178,7 @@ class SendspinManager:
         self._queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
         self._seq = 0
         self._stream_tasks: dict[str, asyncio.Task] = {}
+        self._reconnect_tasks: dict[str, asyncio.Task] = {}
         self._load_config()
 
     def _load_config(self) -> None:
@@ -519,41 +531,128 @@ class SendspinManager:
         self._emit("sendspin.state_changed", self.state())
         return self.public_config()
 
+    def _pcm_byte_rate(self, audio_format: dict | None) -> int:
+        if not isinstance(audio_format, dict):
+            return 48000 * 2 * 2
+        rate = int(audio_format.get("sample_rate") or 48000)
+        channels = int(audio_format.get("channels") or 2)
+        bit_depth = int(audio_format.get("bit_depth") or 16)
+        return max(1, rate * channels * max(1, bit_depth // 8))
+
+    def _remaining_lead_ms(
+        self, sess: _SpeakerSession, server_timestamp_us: int
+    ) -> float | None:
+        if self._transport is None:
+            return None
+        play_time_us = self._transport.compute_play_time_us(
+            sess.speaker_id, server_timestamp_us
+        )
+        if play_time_us is None:
+            return None
+        now_us = self._transport.now_us(sess.speaker_id)
+        return (play_time_us - now_us) / 1000.0 - self._output_delay_ms(sess)
+
+    def _is_stale_frame(self, sess: _SpeakerSession, server_timestamp_us: int) -> bool:
+        remaining_ms = self._remaining_lead_ms(sess, server_timestamp_us)
+        if remaining_ms is None:
+            return False
+        return remaining_ms < -MAX_LATE_FRAME_MS
+
+    def _clear_active_buffer(
+        self, sess: _SpeakerSession, from_timestamp_us: int | None = None
+    ) -> None:
+        if from_timestamp_us is None:
+            sess.active_buffer.clear()
+            sess.active_buffer_bytes = 0
+            sess.clear_epoch += 1
+        else:
+            kept: deque[tuple[int, int, bytes]] = deque(
+                item
+                for item in sess.active_buffer
+                if item[0] == sess.stream_generation and item[1] < from_timestamp_us
+            )
+            sess.active_buffer = kept
+            sess.active_buffer_bytes = sum(len(item[2]) for item in kept)
+        sess.active_buffer_event.set()
+
+    def _trigger_active_overflow(self, sess: _SpeakerSession) -> None:
+        sid = sess.speaker_id
+        sess.failure_reason = "buffer_overflow"
+        self._clear_active_buffer(sess, None)
+        sess.active_buffer_closed = True
+        sess.active_buffer_event.set()
+        self._emit(
+            "sendspin.error",
+            {"speaker_id": sid, "error_code": "buffer_overflow"},
+            speaker_id=sid,
+        )
+        proxy = self._proxy_provider()
+        if proxy is not None and sess.active_lease is not None:
+            proxy.release(sess.active_lease)
+
+    async def _connect_speaker(self, sid: str) -> None:
+        if not self._transport or not self._enabled or not self._server:
+            return
+        cfg = self._speakers_cfg.get(sid)
+        if not cfg or not cfg.get("enabled"):
+            return
+        found = self._route_for(sid)
+        if not found or found[0].get("route_id") != cfg.get("route_id"):
+            return
+        sess = self._session(sid)
+        if self._transport.is_connected(sid):
+            return
+        route = found[0]
+        client_name = str(route.get("name") or "Bluadio Speaker")[:64]
+        callbacks = self._build_callbacks(sid)
+        try:
+            await self._transport.connect(
+                sid,
+                sess.client_id,
+                client_name,
+                self._server["url"],
+                self._server["server_id"],
+                callbacks,
+            )
+            sess.connected_to_server = True
+            sess.connection_epoch = str(uuid4())
+            sess.available_reported = None
+            sess.reconnect_backoff_s = RECONNECT_BASE_S
+            sess.reconnect_at = 0.0
+            if sess.failure_reason == "server_connect_failed":
+                sess.failure_reason = None
+            await self._push_availability(sid, force=True)
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
+        except Exception:
+            sess.connected_to_server = False
+            sess.failure_reason = "server_connect_failed"
+            sess.reconnect_at = self._clock() + sess.reconnect_backoff_s
+            sess.reconnect_backoff_s = min(
+                sess.reconnect_backoff_s * 2, RECONNECT_MAX_S
+            )
+            self._emit(
+                "sendspin.error",
+                {"speaker_id": sid, "error_code": "server_connect_failed"},
+                speaker_id=sid,
+            )
+
+    async def _reconnect_speaker(self, sid: str) -> None:
+        try:
+            await self._connect_speaker(sid)
+        finally:
+            self._reconnect_tasks.pop(sid, None)
+
     async def _sync_connections(self) -> None:
         if not self._transport or not self._enabled or not self._server:
             return
         for sid, cfg in list(self._speakers_cfg.items()):
             if not cfg.get("enabled"):
                 continue
-            found = self._route_for(sid)
-            if not found or found[0].get("route_id") != cfg.get("route_id"):
-                continue
-            sess = self._session(sid)
-            if not self._transport.is_connected(sid):
-                route = found[0]
-                client_name = str(route.get("name") or "Bluadio Speaker")[:64]
-                callbacks = self._build_callbacks(sid)
-                try:
-                    await self._transport.connect(
-                        sid,
-                        sess.client_id,
-                        client_name,
-                        self._server["url"],
-                        self._server["server_id"],
-                        callbacks,
-                    )
-                    sess.connected_to_server = True
-                    sess.connection_epoch = str(uuid4())
-                    sess.available_reported = None
-                    await self._push_availability(sid, force=True)
-                except Exception:
-                    sess.connected_to_server = False
-                    sess.failure_reason = "server_connect_failed"
-                    self._emit(
-                        "sendspin.error",
-                        {"speaker_id": sid, "error_code": "server_connect_failed"},
-                        speaker_id=sid,
-                    )
+            await self._connect_speaker(sid)
 
     def _build_callbacks(self, sid: str) -> dict[str, Callable]:
         return {
@@ -577,12 +676,23 @@ class SendspinManager:
         avail = self._compute_available(sid)
         if not force and sess.available_reported == avail:
             return
-        sess.available_reported = avail
         vol_int = max(0, min(100, round(sess.volume * 100)))
-        with suppress(Exception):
+        try:
             await self._transport.send_player_state(
                 sid, available=avail, volume=vol_int, muted=sess.muted
             )
+        except Exception:
+            sess.available_reported = None
+            sess.failure_reason = "state_report_failed"
+            self._emit(
+                "sendspin.error",
+                {"speaker_id": sid, "error_code": "state_report_failed"},
+                speaker_id=sid,
+            )
+            return
+        sess.available_reported = avail
+        if sess.failure_reason == "state_report_failed":
+            sess.failure_reason = None
 
     def _clear_prebuffer(self, sess: _SpeakerSession) -> None:
         sess.prebuffer.clear()
@@ -615,6 +725,9 @@ class SendspinManager:
         if sess.state == "playing" and sess.active_lease is not None:
             sess.audio_format = dict(audio_format)
             sess.stream_generation += 1
+            self._clear_active_buffer(sess, None)
+            if sess.output is not None:
+                asyncio.create_task(sess.output.clear())
             self._emit(
                 "sendspin.state_changed",
                 self._public_speaker_state(sid),
@@ -641,7 +754,8 @@ class SendspinManager:
                 )
                 sess.prebuffer = kept
                 sess.prebuffer_bytes = sum(len(item[1]) for item in kept)
-        if sess.output is not None:
+        self._clear_active_buffer(sess, from_timestamp_us)
+        if sess.output is not None and from_timestamp_us is None:
             asyncio.create_task(sess.output.clear())
 
     def _on_stream_end(self, sid: str, _roles: list[str] | None) -> None:
@@ -678,10 +792,33 @@ class SendspinManager:
             return
         if not payload:
             return
-        # Active Sendspin playback: forward directly to output queue.
+        # Active Sendspin playback: bound by bytes & duration and reject stale frames.
         if sess.state == "playing" and sess.active_lease is not None:
-            with suppress(asyncio.QueueFull):
-                sess.write_queue.put_nowait(payload)
+            if sess.active_buffer_closed:
+                return
+            if self._is_stale_frame(sess, server_timestamp_us):
+                sess.dropped_late_frames += 1
+                return
+            next_bytes = sess.active_buffer_bytes + len(payload)
+            est_s = next_bytes / self._pcm_byte_rate(audio_format or sess.audio_format)
+            span_s = (
+                (server_timestamp_us - sess.active_buffer[0][1]) / 1_000_000.0
+                if sess.active_buffer
+                and server_timestamp_us >= sess.active_buffer[0][1]
+                else 0.0
+            )
+            if (
+                next_bytes > MAX_ACTIVE_BUFFER_BYTES
+                or est_s > MAX_ACTIVE_BUFFER_SECONDS
+                or span_s > MAX_ACTIVE_BUFFER_SECONDS
+            ):
+                self._trigger_active_overflow(sess)
+                return
+            sess.active_buffer.append(
+                (sess.stream_generation, server_timestamp_us, payload)
+            )
+            sess.active_buffer_bytes = next_bytes
+            sess.active_buffer_event.set()
             return
         if sess.state != "awaiting_approval":
             return
@@ -732,9 +869,11 @@ class SendspinManager:
             if preempting:
                 cfg = self._speakers_cfg.get(sid, {})
                 assert lease is not None
-                if not cfg.get(
-                    "allow_sendspin_preempt_ha"
-                ) or not self._mpv_preemptable(lease):
+                if (
+                    not cfg.get("allow_sendspin_preempt_ha")
+                    or sess.group_scope != "single"
+                    or not self._mpv_preemptable(lease)
+                ):
                     self._cancel_pending(sess, reason="preemption_blocked")
                     return
             required_lead = MIN_PREEMPT_LEAD_MS if preempting else MIN_IDLE_LEAD_MS
@@ -769,6 +908,7 @@ class SendspinManager:
                 "deadline": now + deadline_offset,
                 "preempting": preempting,
                 "group_scope": sess.group_scope,
+                "first_frame_ts_us": server_timestamp_us,
             }
             sess.prebuffer.append((server_timestamp_us, payload, dict(audio_format)))
             sess.prebuffer_bytes += len(payload)
@@ -878,6 +1018,12 @@ class SendspinManager:
         sess.group_scope = "unknown"
         sess.controller_active = False
         sess.supported_commands = []
+        if (
+            self._enabled
+            and self._server
+            and self._speakers_cfg.get(sid, {}).get("enabled")
+        ):
+            sess.reconnect_at = self._clock() + sess.reconnect_backoff_s
         self._cancel_pending(sess, reason="server_disconnected")
         if sess.active_lease is not None:
             proxy = self._proxy_provider()
@@ -888,6 +1034,23 @@ class SendspinManager:
             self._public_speaker_state(sid),
             speaker_id=sid,
         )
+
+    def _check_pending_lead_time(self, sess: _SpeakerSession, pending: dict) -> None:
+        first_ts = pending.get("first_frame_ts_us")
+        if not isinstance(first_ts, int):
+            return
+        remaining_ms = self._remaining_lead_ms(sess, first_ts)
+        if remaining_ms is None or remaining_ms < MIN_LINK_VERIFY_LEAD_MS:
+            self._cancel_pending(sess, reason="sendspin_lead_time_insufficient")
+            self._emit(
+                "sendspin.error",
+                {
+                    "speaker_id": sess.speaker_id,
+                    "error_code": "sendspin_lead_time_insufficient",
+                },
+                speaker_id=sess.speaker_id,
+            )
+            raise Fault("sendspin_lead_time_insufficient", 409)
 
     def validate_acquire(self, lease_body: dict) -> None:
         """Verify a Sendspin playback lease acquisition matches an active start request."""
@@ -907,6 +1070,7 @@ class SendspinManager:
         if self._clock() >= pending["deadline"]:
             self._cancel_pending(sess, reason="sendspin_request_expired")
             raise Fault("sendspin_request_expired", 409)
+        self._check_pending_lead_time(sess, pending)
         if (
             lease_body.get("route_id") != pending["route_id"]
             or lease_body.get("adapter_id") != pending["adapter_id"]
@@ -922,10 +1086,10 @@ class SendspinManager:
         cfg = self._speakers_cfg.get(sid)
         if not self._enabled or not cfg or not cfg.get("enabled"):
             raise Fault("preemption_blocked", 409)
+        sess = self._session(sid)
         if target_source == "mpv":
             if not cfg.get("allow_ha_preempt_sendspin"):
                 raise Fault("preemption_blocked", 409)
-            sess = self._session(sid)
             if sess.group_scope != "single":
                 raise Fault("preemption_blocked", 409)
             # Only allow preempting explicitly playing single-speaker output;
@@ -936,15 +1100,19 @@ class SendspinManager:
         else:
             if not cfg.get("allow_sendspin_preempt_ha"):
                 raise Fault("preemption_blocked", 409)
+            if sess.group_scope != "single":
+                raise Fault("preemption_blocked", 409)
+            if not self._mpv_preemptable(lease):
+                raise Fault("preemption_blocked", 409)
             if not target_request_id:
                 raise Fault("sendspin_request_expired", 409)
-            sess = self._session(sid)
             pending = sess.pending_request
             if not pending or pending["request_id"] != target_request_id:
                 raise Fault("sendspin_request_expired", 409)
             if self._clock() >= pending["deadline"]:
                 self._cancel_pending(sess, reason="sendspin_request_expired")
                 raise Fault("sendspin_request_expired", 409)
+            self._check_pending_lead_time(sess, pending)
 
     def activate_lease(self, lease: dict, address: str) -> None:
         """Promote a pre-buffered Sendspin request to active PipeWire playback."""
@@ -957,10 +1125,17 @@ class SendspinManager:
         buffered = list(sess.prebuffer)
         self._clear_prebuffer(sess)
         sess.pending_request = None
-        sess.write_queue = asyncio.Queue(maxsize=256)
-        for _ts, chunk, _fmt in buffered:
-            with suppress(asyncio.QueueFull):
-                sess.write_queue.put_nowait(chunk)
+        sess.active_buffer.clear()
+        sess.active_buffer_bytes = 0
+        sess.active_buffer_closed = False
+        sess.clear_epoch += 1
+        sess.active_buffer_event = asyncio.Event()
+        for ts, chunk, _fmt in buffered:
+            if sess.active_buffer_bytes + len(chunk) <= MAX_ACTIVE_BUFFER_BYTES:
+                sess.active_buffer.append((sess.stream_generation, ts, chunk))
+                sess.active_buffer_bytes += len(chunk)
+        if sess.active_buffer:
+            sess.active_buffer_event.set()
         task = asyncio.create_task(self._play_loop(sess, lease, address))
         sess.writer_task = task
         self._emit(
@@ -1019,11 +1194,27 @@ class SendspinManager:
                         generation=lease["generation"],
                     )
                     proxy.emit("speaker.updated", proxy.speaker(sid))
-            while valid():
-                chunk = await sess.write_queue.get()
-                if chunk is None:
-                    break
-                if output is not None:
+            # Re-verify first frame deadline after PipeWire link verification.
+            if valid() and sess.active_buffer:
+                first_ts = sess.active_buffer[0][1]
+                if self._is_stale_frame(sess, first_ts):
+                    on_error("sendspin_lead_time_insufficient")
+                    return
+            while valid() and not sess.active_buffer_closed:
+                if not sess.active_buffer:
+                    sess.active_buffer_event.clear()
+                    if not sess.active_buffer and not sess.active_buffer_closed:
+                        await sess.active_buffer_event.wait()
+                    continue
+                frame_gen, frame_ts, chunk = sess.active_buffer.popleft()
+                sess.active_buffer_bytes = max(0, sess.active_buffer_bytes - len(chunk))
+                if frame_gen != sess.stream_generation:
+                    continue
+                if self._is_stale_frame(sess, frame_ts):
+                    sess.dropped_late_frames += 1
+                    continue
+                epoch = sess.clear_epoch
+                if output is not None and valid() and epoch == sess.clear_epoch:
                     await output.write_pcm(chunk)
         except asyncio.CancelledError:
             raise
@@ -1049,10 +1240,10 @@ class SendspinManager:
         sess.state = "draining"
         sess.draining_until_end = True
         self._clear_prebuffer(sess)
+        sess.active_buffer_closed = True
+        self._clear_active_buffer(sess, None)
         sess.pending_request = None
         if sess.writer_task is not None and not sess.writer_task.done():
-            with suppress(asyncio.QueueFull):
-                sess.write_queue.put_nowait(None)
             sess.writer_task.cancel()
             await asyncio.gather(sess.writer_task, return_exceptions=True)
         sess.writer_task = None
@@ -1098,13 +1289,24 @@ class SendspinManager:
         vol_int = max(0, min(100, round(sess.volume * 100)))
         sess.last_sent_volume = vol_int
         if self._transport:
-            with suppress(Exception):
+            avail = self._compute_available(sid)
+            try:
                 await self._transport.send_player_state(
                     sid,
-                    available=self._compute_available(sid),
+                    available=avail,
                     volume=vol_int,
                     muted=sess.muted,
                 )
+            except Exception:
+                sess.available_reported = None
+                sess.failure_reason = "state_report_failed"
+                self._emit(
+                    "sendspin.error",
+                    {"speaker_id": sid, "error_code": "state_report_failed"},
+                    speaker_id=sid,
+                )
+            else:
+                sess.available_reported = avail
         self._emit(
             "sendspin.state_changed",
             self._public_speaker_state(sid),
@@ -1122,13 +1324,24 @@ class SendspinManager:
         sess.muted = muted
         sess.last_sent_muted = muted
         if self._transport:
-            with suppress(Exception):
+            avail = self._compute_available(sid)
+            try:
                 await self._transport.send_player_state(
                     sid,
-                    available=self._compute_available(sid),
+                    available=avail,
                     volume=max(0, min(100, round(sess.volume * 100))),
                     muted=sess.muted,
                 )
+            except Exception:
+                sess.available_reported = None
+                sess.failure_reason = "state_report_failed"
+                self._emit(
+                    "sendspin.error",
+                    {"speaker_id": sid, "error_code": "state_report_failed"},
+                    speaker_id=sid,
+                )
+            else:
+                sess.available_reported = avail
         self._emit(
             "sendspin.state_changed",
             self._public_speaker_state(sid),
@@ -1175,6 +1388,9 @@ class SendspinManager:
         raise Fault("invalid_argument", 422)
 
     async def _teardown_speaker(self, sid: str, *, release_lease: bool) -> None:
+        if rt := self._reconnect_tasks.pop(sid, None):
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
         sess = self._sessions.get(sid)
         if sess is not None:
             self._cancel_pending(sess)
@@ -1227,6 +1443,18 @@ class SendspinManager:
                     speaker_id=sid,
                 )
             elif (
+                not sess.connected_to_server
+                and self._enabled
+                and self._server
+                and self._transport
+                and self._speakers_cfg.get(sid, {}).get("enabled")
+                and now >= sess.reconnect_at
+                and sid not in self._reconnect_tasks
+            ):
+                self._reconnect_tasks[sid] = asyncio.create_task(
+                    self._reconnect_speaker(sid)
+                )
+            elif (
                 sess.connected_to_server
                 and sess.available_reported != self._compute_available(sid)
             ):
@@ -1239,6 +1467,13 @@ class SendspinManager:
             await self._sync_connections()
 
     async def revoke(self) -> None:
+        for rt in list(self._reconnect_tasks.values()):
+            rt.cancel()
+        if self._reconnect_tasks:
+            await asyncio.gather(
+                *self._reconnect_tasks.values(), return_exceptions=True
+            )
+        self._reconnect_tasks.clear()
         for sid in list(self._sessions):
             await self._teardown_speaker(sid, release_lease=True)
         for ws in tuple(self._clients):

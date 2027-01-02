@@ -34,6 +34,7 @@ try:
     from aiosendspin.models.types import (
         AudioCodec,
         MediaCommand,
+        PlayerCommand,
         Roles,
     )
     from aiosendspin.noise.keys import Identity
@@ -45,6 +46,10 @@ try:
     HAS_AIOSENDSPIN = True
 except ImportError:  # pragma: no cover - optional runtime guard
     HAS_AIOSENDSPIN = False
+
+# Must cover preemption lead budget (600 ms) + default output delay (50 ms) + margin.
+CLIENT_REQUIRED_LEAD_TIME_MS = 800.0
+CLIENT_MIN_BUFFER_MS = 500.0
 
 
 def _persistent_identity(db: Database, speaker_id: str, _client_id: str) -> Any:
@@ -109,7 +114,7 @@ class AioSendspinTransport:
             player_support = ClientHelloPlayerSupport(
                 supported_formats=supported_formats,
                 buffer_capacity=4 * 1024 * 1024,
-                supported_commands=[],
+                supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
             )
             client = SendspinClient(
                 identity,
@@ -120,8 +125,9 @@ class AioSendspinTransport:
                 player_support=player_support,
                 initial_volume=50,
                 initial_muted=False,
-                required_lead_time_ms=150,
-                min_buffer_ms=150,
+                state_supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
+                required_lead_time_ms=CLIENT_REQUIRED_LEAD_TIME_MS,
+                min_buffer_ms=CLIENT_MIN_BUFFER_MS,
             )
 
             start_cb = callbacks.get("stream_start")

@@ -763,3 +763,14 @@ M1–M5 검증 기록
   비차단 보완: `on_speaker_removed()` 고아 정리, `set_volume`/`set_mute` 상태 이벤트, `_push_availability` 에코 키 오염 제거, `handoff` 타임아웃 시 `draining` 기록, `api.py` `and` 조건, `FileClientPairingStore` 0600 적용.
 - **재검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .` 통과, `ruff format --check` 통과, `mypy src` 36개 파일 통과, `python -m pip check` 통과, `python -m pytest -q` **602 passed in 55.77s**.
 - **미검증 범위:** 실제 MA 서버·실물 Bluetooth A2DP·실제 `pw-cat` 지연/링크 검증, `GroupUpdatePayload`의 실행 시 단일 대상 증명(현재 `aiosendspin 14.0.2`에는 `group_scope` 필드가 없어 기본 `unknown`으로 안전 차단됨). 원격 push·배포 미실시.
+
+### PR #71 독립 리뷰 조치 (S-R1..S-R6)
+
+- **S-R1 (`stream/clear` 및 세대 전환):** `PipeWireSendspinOutput`에 `_clear_epoch`를 추가해 진행 중인 `write_pcm`이 이전 PCM을 쓰지 않도록 하고, `SendspinManager` 활성 재생 큐를 `(stream_generation, server_timestamp_us, payload)` 기반으로 전환해 전체/부분 `stream/clear`와 재생 중 `stream/start` 세대 변경 시 이전 프레임을 제거한다.
+- **S-R2 (큐 초과 및 지연 프레임):** 고정 `Queue(maxsize=256)`의 묵시적 드롭을 제거하고 바이트(4 MiB)/시간(6.0초) 상한 `active_buffer`로 교체했다. 초과 시 `sendspin.error("buffer_overflow")` 발행 및 임대 해제로 명시적 복구하며, 기한이 지난 프레임은 `dropped_late_frames`로 집계해 폐기한다.
+- **S-R3 (양방향 `group_scope` 보호):** `mpv -> sendspin` 선점 시 `_on_audio_chunk`와 `check_handoff` 모두 `group_scope == "single"`과 `_mpv_preemptable(lease)`를 실행 시점에 재검증한다.
+- **S-R4 (첫 프레임 재생 기한):** `AioSendspinTransport`의 `required_lead_time_ms=800.0`, `min_buffer_ms=500.0`으로 상향하고, `validate_acquire`·`check_handoff`·`output.start()` 직후에 `first_frame_ts_us` 기한을 재검증한다.
+- **S-R5 (음량·음소거 명령 협상):** `ClientHelloPlayerSupport.supported_commands`와 `SendspinClient(..., state_supported_commands=...)` 모두에 `[PlayerCommand.VOLUME, PlayerCommand.MUTE]`를 선언했다.
+- **S-R6 (재연결 및 상태 보고 복구):** `send_player_state` 전송 성공 뒤에만 `available_reported`를 갱신하며 실패 시 `state_report_failed` 오류 발행 후 `tick()`에서 재시도한다. 연결 실패/단절 시 지수 백오프로 재연결하되 이전 재생은 자동 재개하지 않는다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 4개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **608 passed in 49.82s**.
+- **미검증 범위:** 실제 MA 서버 협상, 실물 Bluetooth A2DP·PipeWire 출력, 장시간 재생·시계 드리프트 안정성.
