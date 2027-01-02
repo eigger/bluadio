@@ -98,6 +98,9 @@ class Proxy:
         self.ble_audio_allowed: Callable[[str], bool] | None = None
         self.ble_role: Callable[[str], str] | None = None
         self.on_adapters: Callable[[dict[str, dict]], object] | None = None
+        self.sendspin: object | None = None
+        self.handoff_locks: dict[str, asyncio.Lock] = {}
+        self.audio_input_busy: Callable[[str], bool] | None = None
 
     def sync_ble_roles(self) -> None:
         """Immediately reflect narrowed BLE roles in audio adapter availability."""
@@ -493,18 +496,224 @@ class Proxy:
             finite_ready = getattr(self.runtime.audio, "finite_ready", None)
             if self.finite_device_valid and callable(finite_ready):
                 state["finite_headset_ready"] = finite_ready(sid)
+        active_lease = next(
+            (x for x in self.book.live() if x.get("speaker_id") == sid), None
+        )
+        state["source"] = (
+            active_lease.get("source", "mpv")
+            if active_lease and active_lease.get("purpose") == "playback"
+            else None
+        )
         return state
 
     def acquire(self, b: dict, controller: str) -> dict:
         # A repeated request still gets its recorded result from the ledger.
         extra = self.device_busy() if self.device_busy else set()
         borrowed = b.get("adapter_id") in (self.local | extra)
-        if (self.maintenance or borrowed) and not self.book.request(b["request_id"]):
+        existing = self.book.request(b["request_id"])
+        if (self.maintenance or borrowed) and not existing:
             raise Fault("busy")
+        is_sendspin = b.get("purpose") == "playback" and b.get("source") == "sendspin"
+        if is_sendspin and not existing:
+            require(self.sendspin is not None, "unsupported_feature", 409)
+            validate = getattr(self.sendspin, "validate_acquire", None)
+            assert callable(validate)
+            validate(b)
         lease = self.book.acquire(b, controller, self.scans.available() - self.removing)
         self.scans.pause(lease["adapter_id"])
+        if is_sendspin and not existing:
+            sid = lease["speaker_id"]
+            lid = lease["lease_id"]
+            row = self.db.execute(
+                "SELECT address FROM routes WHERE sid=?", (sid,)
+            ).fetchone()
+            assert row
+            address = row[0]
+            with self.db:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO operations VALUES(?,?,0,?)",
+                    (lid, address, b["request_id"]),
+                )
+            activate = getattr(self.sendspin, "activate_lease", None)
+            assert callable(activate)
+            try:
+                activate(lease, address)
+            except Exception:
+                self.release(lease)
+                raise
+            self.speakers.setdefault(sid, {}).update(
+                connection="connected",
+                lease_id=lid,
+                generation=lease["generation"],
+                command_seq=0,
+                playback="buffering",
+                error_code=None,
+            )
+            self.emit("speaker.updated", self.speaker(sid))
         self.announce(lease["lease_id"])
         return lease
+
+    async def handoff(self, lid: str, b: dict, controller: str) -> dict:
+        """Conditionally release an active playback lease for switching sources.
+
+        Never stops a protected session (group/unknown scope, paused, announcement,
+        active capture/call, draining, or a Bluetooth link that would drop).
+        """
+        rid = uuid(b["request_id"])
+        require(b.get("controller_id") == controller, "forbidden", 403)
+        device_key = b["device_key"]
+        gen = integer(b["generation"])
+        target_source = b["target_source"]
+        require(target_source in ("mpv", "sendspin"))
+        target_request_id = b.get("target_request_id")
+        if target_source == "sendspin":
+            require(isinstance(target_request_id, str))
+            assert isinstance(target_request_id, str)
+            uuid(target_request_id)
+        else:
+            require(target_request_id is None)
+        fp = signature({"handoff": lid, "body": b})
+
+        def _handoff_reply(
+            lease_state: dict,
+            status: str,
+            confirmed: bool,
+            link_ok: bool,
+            err: str | None,
+        ) -> dict:
+            identity = {
+                k: lease_state[k]
+                for k in (
+                    "controller_id",
+                    "bridge_id",
+                    "speaker_id",
+                    "device_key",
+                    "adapter_id",
+                    "route_id",
+                    "purpose",
+                    "generation",
+                    "source",
+                    "source_request_id",
+                )
+                if k in lease_state
+            }
+            return {
+                **identity,
+                "lease_id": lid,
+                "request_id": rid,
+                "target_source": target_source,
+                "status": status,
+                "termination_confirmed": confirmed,
+                "link_preserved": link_ok,
+                "error_code": err,
+            }
+
+        previous = self.book.request(rid, fp)
+        if previous:
+            return _handoff_reply(
+                self.book.get(lid),
+                previous["status"],
+                previous["status"] == "released",
+                bool(previous.get("link_preserved")),
+                previous.get("error_code"),
+            )
+        async with self.handoff_locks.setdefault(lid, asyncio.Lock()):
+            previous = self.book.request(rid, fp)
+            if previous:
+                return _handoff_reply(
+                    self.book.get(lid),
+                    previous["status"],
+                    previous["status"] == "released",
+                    bool(previous.get("link_preserved")),
+                    previous.get("error_code"),
+                )
+            lease = self.book.get(lid)
+            require(
+                self.book.valid(lid)
+                and lease.get("status") == "active"
+                and lease.get("purpose") == "playback"
+                and lease.get("controller_id") == controller
+                and lease.get("device_key") == device_key
+                and lease.get("generation") == gen,
+                "lease_expired",
+                409,
+            )
+            current_source = lease.get("source", "mpv")
+            require(current_source != target_source, "preemption_blocked", 409)
+            require(self.sendspin is not None, "unsupported_feature", 409)
+            require(not self.maintenance, "preemption_blocked", 409)
+            sid = lease["speaker_id"]
+            adapter = lease["adapter_id"]
+            require(
+                adapter not in (self.removing | self.local), "preemption_blocked", 409
+            )
+            require(lid not in self.finite_holds, "preemption_blocked", 409)
+            require(not self.announcements.get(lid), "preemption_blocked", 409)
+            overlays = (
+                getattr(self.runtime.audio, "overlays", {})
+                if self.runtime.audio
+                else {}
+            )
+            require(sid not in overlays, "preemption_blocked", 409)
+            if self.audio_input_busy and self.audio_input_busy(sid):
+                raise Fault("preemption_blocked", 409)
+            speaker_state = self.speakers.get(sid, {})
+            require(
+                speaker_state.get("playback") != "paused", "preemption_blocked", 409
+            )
+            route = lookup(self.db, "SELECT body FROM routes WHERE sid=?", sid)
+            require(
+                route is not None and route.get("route_id") == lease.get("route_id"),
+                "route_mismatch",
+                412,
+            )
+            assert route is not None
+            row = self.db.execute(
+                "SELECT address FROM routes WHERE sid=?", (sid,)
+            ).fetchone()
+            require(row is not None, "route_mismatch", 412)
+            assert row is not None
+            address = row[0]
+            wired = adapter.startswith("pw-")
+            if not wired:
+                require(
+                    bool(route.get("keep_connected"))
+                    and self.speaker(sid).get("connection") == "connected",
+                    "preemption_blocked",
+                    409,
+                )
+            check = getattr(self.sendspin, "check_handoff", None)
+            assert callable(check)
+            check(lease, target_source, target_request_id)
+            with self.db:
+                self.book.record(rid, fp, "handoff", lid)
+            self.disconnecting.discard(lid)
+            self.release(lease)
+            try:
+                async with asyncio.timeout(8):
+                    while lid in self.clean:
+                        await asyncio.sleep(0.05)
+            except TimeoutError:
+                pass
+            state = self.book.get(lid)
+            confirmed = (
+                state.get("status") == "released"
+                and state.get("termination_confirmed") is True
+            )
+            link_ok = bool(confirmed and self.linked(adapter, address))
+            if confirmed:
+                with self.db:
+                    self.book.finish(rid, "released", None, link_preserved=link_ok)
+            else:
+                with self.db:
+                    self.book.finish(rid, "draining", "draining", link_preserved=False)
+            return _handoff_reply(
+                state,
+                str(state.get("status")),
+                confirmed,
+                link_ok,
+                None if confirmed else "draining",
+            )
 
     def announce(self, lid: str) -> None:
         """Quarantined leases are retried often but reported once per status."""
@@ -596,7 +805,14 @@ class Proxy:
                 with self.db:
                     self.book.finish(rid, "cancelled", "cancelled")
             if self.runtime.audio and lease["purpose"] == "playback":
-                await self.runtime.audio.stop(sid)
+                if lease.get("source") == "sendspin" and self.sendspin:
+                    stop_lease = getattr(self.sendspin, "stop_lease", None)
+                    assert callable(stop_lease)
+                    stopped = await stop_lease(lease)
+                    if not stopped:
+                        return
+                else:
+                    await self.runtime.audio.stop(sid)
             prev = self.speakers.get(sid, {})
             was_connected = prev.get("connection") == "connected"
             route = lookup(self.db, "SELECT body FROM routes WHERE sid=?", sid)
@@ -931,6 +1147,10 @@ class Proxy:
                     "UPDATE removed SET result=? WHERE route=?",
                     (json.dumps(result), match),
                 )
+        if self.sendspin is not None:
+            on_removed = getattr(self.sendspin, "on_speaker_removed", None)
+            if callable(on_removed):
+                await on_removed(sid, match)
         return result
 
     def _is_bond_shared(self, adapter: str, address: str) -> bool:
@@ -1035,6 +1255,42 @@ class Proxy:
         require(not op or seq > op[1], "stale_command", 409)
         cmd = b["command"]
         args = b["args"]
+        if lease.get("source") == "sendspin":
+            if cmd not in ("stop", "disconnect", "switch_to", "volume_set", "mute_set"):
+                raise Fault("source_mismatch", 409)
+            if cmd == "volume_set":
+                require(
+                    args.get("volume_axis", "mpv") == "mpv",
+                    "source_mismatch",
+                    409,
+                )
+                require(
+                    type(args.get("volume")) in (float, int)
+                    and 0 <= args["volume"] <= 1
+                )
+            if cmd == "mute_set":
+                require(type(args.get("muted")) is bool)
+            if cmd == "switch_to":
+                require(args["expected_active_id"] == sid, "busy", 409)
+            address = self.db.execute(
+                "SELECT address FROM routes WHERE sid=?", (sid,)
+            ).fetchone()[0]
+            with self.db:
+                self.book.record(rid, fp, "command", lid)
+                self.db.execute(
+                    "INSERT OR REPLACE INTO operations VALUES(?,?,?,?)",
+                    (lid, address, seq, rid),
+                )
+            if cmd in ("stop", "disconnect", "switch_to"):
+                if cmd in ("disconnect", "switch_to"):
+                    self.disconnecting.add(lid)
+                self.stopping[lid] = (b, sid)
+                self.release(lease)
+                return {"request_id": rid}
+            assert self.sendspin is not None
+            task = asyncio.create_task(self._sendspin_command(lease, b))
+            self.track(lid, task, b, sid)
+            return {"request_id": rid}
         require(
             isinstance(args, dict)
             and cmd
@@ -1231,6 +1487,45 @@ class Proxy:
                 },
             ),
         )
+
+    async def _sendspin_command(self, lease: dict, b: dict) -> None:
+        lid = lease["lease_id"]
+        sid = lease["speaker_id"]
+        cmd = b["command"]
+        args = b["args"]
+        try:
+            assert self.sendspin is not None
+            if cmd == "volume_set":
+                setter = getattr(self.sendspin, "set_volume", None)
+                assert callable(setter)
+                changes = await setter(lease, args)
+            else:
+                setter = getattr(self.sendspin, "set_mute", None)
+                assert callable(setter)
+                changes = await setter(lease, args)
+            if self.book.valid(lid):
+                state = self.speakers.setdefault(sid, {})
+                state.update(
+                    {
+                        k: v
+                        for k, v in changes.items()
+                        if k in ("volume", "muted", "playback")
+                    }
+                )
+                state.update(
+                    connection="connected",
+                    lease_id=lid,
+                    generation=lease["generation"],
+                    command_seq=b["command_seq"],
+                )
+                self.emit("speaker.updated", self.speaker(sid))
+            self.finish_command(b, sid, None)
+        except asyncio.CancelledError:
+            self.finish_command(b, sid, "cancelled")
+        except Fault as exc:
+            self.finish_command(b, sid, exc.code)
+        except Exception:
+            self.finish_command(b, sid, "playback_failed")
 
     async def serial(self, lease: dict, address: str, b: dict) -> None:
         async with self.locks.setdefault(lease["lease_id"], asyncio.Lock()):

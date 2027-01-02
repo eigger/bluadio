@@ -32,6 +32,8 @@ from .profile_switch import PipeWireProfileBackend
 from .quality import silent, supported
 from .release import trust
 from .runtime import Database, Runtime
+from .sendspin_audio import PipeWireSendspinOutput
+from .sendspin_client import HAS_AIOSENDSPIN, AioSendspinTransport
 from .terminal import LOCAL, converse, debug, logs
 from .tls import server_context
 from .update import FINAL, Updater, installed
@@ -221,6 +223,18 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
             ble_radio = BleBlueZ()
             hid_backend = LinuxHidEvdevBackend()
             audio_input_backend, profile_backend = _headset_backends(radio)
+            sendspin_transport = (
+                AioSendspinTransport(store, state_dir=path)
+                if HAS_AIOSENDSPIN
+                and shutil.which("pw-cat")
+                and shutil.which("pw-dump")
+                else None
+            )
+            sendspin_audio = (
+                (lambda: PipeWireSendspinOutput(lambda a: radio.paths.get(a)))
+                if sendspin_transport is not None
+                else None
+            )
 
             def origins() -> list[str]:
                 session = store.session()
@@ -272,6 +286,8 @@ async def run(path: Path, action: str, host: str, port: int) -> None:
                     hid=hid_backend,
                     audio_input=audio_input_backend,
                     profile_switch=profile_backend,
+                    sendspin_transport=sendspin_transport,
+                    sendspin_audio=sendspin_audio,
                 ),
                 stop,
                 path,

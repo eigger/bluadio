@@ -742,9 +742,77 @@ M1–M5 검증 기록
 - [x] Linux Docker pytest 588개 통과. tools/audio_smoke.py에서 실제 mpv와 PipeWire 가상 출력으로 두 시험음 혼합과 원래 음량 복원 확인. 변경 Python 파일 Ruff와 서비스 두 모듈 mypy 통과. HA 교차 시험 6개 통과.
 - [ ] 실제 Bluetooth 및 유선 스피커의 출력과 전환 확인.
 
-## S-SS — Sendspin 자동 전환 (후속 검토, 구현 승인 전)
+## S-SS — Sendspin 자동 전환 (모의 검증 완료, 실기기 검증 대기)
 
-- [ ] S-SS1 / H-SS1 — 양쪽 playback 소스 계약과 상태·오류 fixture를 맞춘다. 기존 설정 보존, 단일 경로, 유휴 임대 0건, 미승인 서버와 중복 요청 거절을 모의 시험한다.
-- [ ] S-SS2 / H-SS2 — 연결된 출력에서 HA↔Sendspin 전환, 선점 허용·거절, 동시 요청, 그룹 변경, 지연 승인·만료·재시작·해제 응답 유실을 검증한다. 중복 출력과 과거 요청 재실행은 0건이어야 한다. 첫 프레임 지연, 반환 시 연결 해제, 전환 중 그룹 가입·일시정지·안내 시작 경합에서 보호 조건을 검증한다.
-- [ ] S-SS3 / H-SS3 — 실제 MA와 Bluetooth에서 첫 음절, 시작 지연, 개별 음량·물리 버튼, 그룹 보호, 다른 방 오출력 0건을 확인한다. 미연결 준비와 정밀 동기화는 재연결·장시간 음향 측정 후 별도 결정한다.
-- [ ] S-SS4 / H-SS4 — MA 직접 방송·조건부 위임·로컬 혼합을 각각 시험한다. 그룹 내 개별 대상, 취소·음량 변경·복원, 미확정 시 중복 방송 0건을 확인한다. 설치·첫 사용·문제 해결·업데이트·제거 안내와 독립 리뷰 근거를 기록한다.
+- [x] S-SS1 / H-SS1 — `aiosendspin>=14.0,<15`(14.0.2, 의존성 7종 라이선스 파일 확인), SQLite schema v8(`sendspin_config`·`sendspin_clients`), 불투명 UUID `client_id`와 CSPRNG Noise 정적 키, `FileClientPairingStore`(0600, 삭제 시 정리), `v1.json["sendspin"]` 계약 fixture, 기본 꺼짐·유휴 임대 0건·미승인 서버 거절을 구현하고 모의 시험했다. 기존 23개 핵심 API 계약과 `v7→v8` 기존 데이터 보존을 유지한다.
+- [x] S-SS2 / H-SS2 — `purpose=playback`의 선택 `source`/`source_request_id`, 조건부 전환(`POST /v1/leases/{id}/handoff`, 전체 임대 식별 필드 반환), 양방향 선점 기본 꺼짐, 보호 상태(그룹·범위 불명·일시정지·stopped/모호·안내 방송·마이크 수음/restore_failed·draining·`keep_connected=false`) 차단, 첫 프레임 타임스탬프 리드타임 검사, 4 MiB/5초 메모리 선버퍼, 미확인 종료 시 `draining` 격리(`PipeWireSendspinOutput.stop()` 재호출 시 오판 수정), 교차 도착 청크 차단을 구현·모의 시험했다.
+- [ ] S-SS3 / H-SS3 — 개별 음량·음소거 에코 억제 및 `group_scope != "single"` 제어 차단은 모의 시험 완료. 실제 Music Assistant 서버 및 Bluetooth A2DP에서 첫 음절, 시작 지연, `aiosendspin 14.0.2` `GroupUpdatePayload` 범위 정보 협상, 개별 음량·물리 버튼, 장시간 공존과 다른 방 오출력 0건 확인이 남아 있다.
+- [ ] S-SS4 / H-SS4 — Sendspin 임대 중 `announce` 거절 및 `sendspin_local_announce` 미광고는 모의 시험 완료. 실제 MA 직접 방송·조건부 위임·로컬 혼합 실측은 남아 있다. 한·영 README를 갱신했다.
+
+### S-SS 검증 및 독립 리뷰 (GOV-05)
+
+- **대상:** `feat/sendspin` 브랜치 미커밋 작업본 (`main` 대비 `cfce786` 기준). 구현: Gemini Neon / Execution.
+- **독립 리뷰:** 구현에 참여하지 않은 읽기 전용 별도 서브에이전트(`GOV-05 Sendspin Reviewer`, `pro`)가 양쪽 저장소 변경분 검토. 1차 `REQUEST_CHANGES` (차단 7건):
+  1. `PipeWireSendspinOutput.stop()` 타임아웃 후 재호출 시 `self._process` 조기 해제로 인한 오판 → `returncode is not None` 확인 전까지 유지하도록 수정 및 회귀 시험 추가.
+  2. `_persistent_identity()`의 `client_id` 기반 결정론적 키 유도 → `os.urandom(32)` CSPRNG 시드로 교체 및 회귀 시험 추가.
+  3. `check_handoff()`의 `stopped`/`None` 허용 → `server_playback_state != "playing"` 전면 차단 및 회귀 시험 추가.
+  4. `audio_input_busy()`의 `audio_input.state == "capturing"` 및 `restore_failed` 누락 → 조건 보강.
+  5. HA MA 위임 URL/대상 검증 부재(아래 `hass-bluadio/TASKS.md` 참조).
+  6. HA Sendspin 중 `assist`/`next`/`previous`/`sound_mode` 우회(아래 참조).
+  7. HA `BridgeError.code` 기본값 누락(아래 참조).
+  비차단 보완: `on_speaker_removed()` 고아 정리, `set_volume`/`set_mute` 상태 이벤트, `_push_availability` 에코 키 오염 제거, `handoff` 타임아웃 시 `draining` 기록, `api.py` `and` 조건, `FileClientPairingStore` 0600 적용.
+- **재검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .` 통과, `ruff format --check` 통과, `mypy src` 36개 파일 통과, `python -m pip check` 통과, `python -m pytest -q` **602 passed in 55.77s**.
+- **미검증 범위:** 실제 MA 서버·실물 Bluetooth A2DP·실제 `pw-cat` 지연/링크 검증, `GroupUpdatePayload`의 실행 시 단일 대상 증명(현재 `aiosendspin 14.0.2`에는 `group_scope` 필드가 없어 기본 `unknown`으로 안전 차단됨). 원격 push·배포 미실시.
+
+### PR #71 독립 리뷰 조치 (S-R1..S-R6)
+
+- **S-R1 (`stream/clear` 및 세대 전환):** `PipeWireSendspinOutput`에 `_clear_epoch`를 추가해 진행 중인 `write_pcm`이 이전 PCM을 쓰지 않도록 하고, `SendspinManager` 활성 재생 큐를 `(stream_generation, server_timestamp_us, payload)` 기반으로 전환해 전체/부분 `stream/clear`와 재생 중 `stream/start` 세대 변경 시 이전 프레임을 제거한다.
+- **S-R2 (큐 초과 및 지연 프레임):** 고정 `Queue(maxsize=256)`의 묵시적 드롭을 제거하고 바이트(4 MiB)/시간(6.0초) 상한 `active_buffer`로 교체했다. 초과 시 `sendspin.error("buffer_overflow")` 발행 및 임대 해제로 명시적 복구하며, 기한이 지난 프레임은 `dropped_late_frames`로 집계해 폐기한다.
+- **S-R3 (양방향 `group_scope` 보호):** `mpv -> sendspin` 선점 시 `_on_audio_chunk`와 `check_handoff` 모두 `group_scope == "single"`과 `_mpv_preemptable(lease)`를 실행 시점에 재검증한다.
+- **S-R4 (첫 프레임 재생 기한):** `AioSendspinTransport`의 `required_lead_time_ms=800.0`, `min_buffer_ms=500.0`으로 상향하고, `validate_acquire`·`check_handoff`·`output.start()` 직후에 `first_frame_ts_us` 기한을 재검증한다.
+- **S-R5 (음량·음소거 명령 협상):** `ClientHelloPlayerSupport.supported_commands`와 `SendspinClient(..., state_supported_commands=...)` 모두에 `[PlayerCommand.VOLUME, PlayerCommand.MUTE]`를 선언했다.
+- **S-R6 (재연결 및 상태 보고 복구):** `send_player_state` 전송 성공 뒤에만 `available_reported`를 갱신하며 실패 시 `state_report_failed` 오류 발행 후 `tick()`에서 재시도한다. 연결 실패/단절 시 지수 백오프로 재연결하되 이전 재생은 자동 재개하지 않는다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 4개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **608 passed in 49.82s**.
+- **미검증 범위:** 실제 MA 서버 협상, 실물 Bluetooth A2DP·PipeWire 출력, 장시간 재생·시계 드리프트 안정성.
+
+### PR #71 2차 독립 리뷰 조치 (S-R7..S-R9)
+
+- **S-R7 (`stream/clear` 이후 승인 대기 요청 무효화):** 전체 `stream/clear` 및 첫 프레임을 제거하는 부분 `stream/clear` 수신 시 `pending_request`를 폐기하고 `stream_generation`을 올려 이후 도착한 새 프레임에서 새 `request_id`와 기한을 재발급한다. `validate_acquire`·`check_handoff`에서도 `prebuffer` 선두 타임스탬프 일치를 강제해 이전 요청 ID 승인을 차단한다.
+- **S-R8 (실제 프로토콜 Client ID 분리 노출):** 기존 SQLite `client_id`와 Noise `identity_seed`·페어링 파일은 보존하고, `SendspinTransportBackend.protocol_client_id()`와 공개 상태의 `protocol_client_id` 필드로 실제 `identity.peer_id`를 별도 제공한다.
+- **S-R9 (실제 PipeWire 출력 버퍼 초기화):** `PipeWireSendspinOutput`에 `_io_lock`을 도입해 `clear()` 시 `_clear_epoch`를 선증가해 대기 중인 `write_pcm`을 건너뛰고, 기존 `pw-cat` 프로세스를 종료 확인한 뒤 같은 검증 싱크에 새 `pw-cat`을 재기동한다(종료 미확인 시 중복 실행 없이 `sink_missing` 실패). `_play_loop`가 `pending_output_clear_epoch`를 직렬 실행한다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 5개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **611 passed in 41.53s**.
+- **미검증 범위:** 실제 MA 서버 협상, 실물 Bluetooth A2DP·호스트 PipeWire 출력(`pw-cat` 재기동 시 실제 오디오 끊김·지연 실측 포함), 장시간 재생·시계 드리프트 안정성.
+
+### PR #71 3차 독립 리뷰 조치 (S-R10)
+
+- **S-R10 (`config_revision` 영속 저장 및 공개 응답):** `PUT /v1/sendspin/config`에 선택적 `config_revision`(문자열 1..128자, 제어 문자 금지)을 받아 SQLite에 영속 저장하고 `GET`/`PUT` 응답(`public_config()`)에 포함했다. 서버 URL은 계속 노출하지 않는다. 양쪽 `v1.json`의 `GET`/`PUT /v1/sendspin/config` 응답에 `config_revision: null`을 추가했다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 2개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **612 passed in 53.07s**.
+- **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
+
+### PR #71 4차 독립 리뷰 조치 (S-R12)
+
+- **S-R12 (설정 트랜잭션 직렬화 및 완료 확인):** `apply_config()`를 `_config_lock`으로 직렬화하고 `requested_revision`·`config_revision`(적용 완료본)·`config_status`(`applied`/`applying`/`draining`/`failed`)를 분리했다. 기존 출력·연결 종료(`_teardown_speaker()`)가 모두 확인된 뒤에만 `config_revision`을 갱신하고 `config_status="applied"`로 전환한다. 종료 미확인 시 `draining`, 예외 시 `failed`를 반환하고 이전 `config_revision`을 유지한다. 양쪽 `v1.json`을 동기화했다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 2개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **613 passed in 50.28s**.
+- **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
+
+### PR #71 5차 독립 리뷰 조치 (S-R13..S-R15)
+
+- **S-R13 (종료 실패 후 재시도 보호):** 적용 완료 설정과 변경 요청 설정(`_requested_config`)을 분리하고 미확정 종료 대상(`_pending_teardown`)을 유지한다. 재시도 시 미확정 종료 대상의 종료를 재확인하고, `_SpeakerSession` 및 `transport.connected_server()`가 요청과 다른 서버·경로를 가리키면 `config_status="failed"`로 막아 잘못된 서버가 `applied`로 처리되지 않도록 했다.
+- **S-R14 (설정 트랜잭션 영속화):** SQLite `sendspin_config` 본문에 `requested_revision`, `requested_config`, `config_status`, `pending_teardown`을 함께 저장하고 `_load_config()`가 미완료(`failed`/`draining`/`applying`) 상태를 재시작 후에도 `applied`로 덮어쓰지 않고 보존한다.
+- **S-R15 (전송 계층 연결 종료 확인):** `AioSendspinTransport._disconnect_unlocked()`에서 `disconnect()` 성공과 `client.connected is False`를 확인할 때까지 `_clients` 참조를 유지하고 예외를 상위로 전파하도록 수정했다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 3개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **616 passed in 61.39s**.
+- **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
+
+### PR #71 6차 독립 리뷰 조치 (S-R16, S-R17)
+
+- **공통 연결 허용 게이트 도입:** `_pending_disables_or_changes_speaker()`와 `_can_connect_speaker()`를 단일 기준점으로 추가하고 `_connect_epoch`·`has_session`·`_revoked`·`_inflight_connects`·`_teardown_tasks`를 도입해 최초 연결, 자동 재연결(`tick()`·`_on_disconnect()`), 설정 변경, 서비스 재시작, 인증 복구(`on_session_change()`), 준비 판정(`_compute_ready()`) 경로가 모두 같은 허용 조건을 검사하도록 통합했다.
+- **S-R16 (비활성화 실패 후 재시작 재연결 차단):** `_pending_teardown` 대상 및 미완료 요청이 비활성화/변경하려는 스피커의 신규·자동 재연결을 금지하고, 미완료 정리를 `tick()`·`on_session_change(authorized=True)`에서 우선 재시도한다. 다른 정상 스피커의 연결·재생은 유지한다(`_pending_disables_or_changes_speaker()`).
+- **S-R17 (HA 권한 철회 후 재연결 차단):** `api.py`에서 `has_session`을 연결하고 `revoke()` 시 `_revoked=True` 및 `_connect_epoch` 선증가, `_reconnect_tasks`·`_inflight_connects`·`_teardown_tasks` 취소·수거, 미확인 종료 대상 영속화를 수행한다. 인증 복구(`has_session() == True` 및 `on_session_change(authorized=True)`) 전까지 신규 연결을 차단하며, 진행 중이던 연결이 완료 직후 무효화되면 즉시 해제한다. 사용자 설정과 페어링 키는 보존한다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 3개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **618 passed in 48.05s**. 상대 `hass-bluadio` Docker 교차 검증도 현재 HA **617 passed in 51.87s**, 최소 HA **617 passed in 50.63s** 통과.
+- **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
+
+### PR #71 7차 독립 리뷰 조치 (S-R18, S-R19)
+
+- S-R18 — 권한 철회 후 백그라운드 또는 재등록 중 종료가 확인되고 남은 출력·임대·연결이 없을 때만 종료 대기 기록을 삭제하고 저장한다. 미완료 설정의 비활성화·경로 변경 보호는 유지한다.
+- S-R19 — 설정 변경, 종료 재시도, 재등록과 장치 제거가 같은 잠금을 사용한다. 이전 세대의 재시도는 폐기한다. 종료와 서버 교체가 겹쳐도 새 연결을 취소하지 않는다.
+- 추가 회귀 3건은 수정 전 실패하고 수정 후 통과했다. Linux Docker Python 3.14 비root 환경에서 Ruff·mypy 및 서비스 전체 621건 통과. 첫 전체 실행에서 CLI 경로 누락으로 1건 실패 후 가상환경을 활성화해 전체 재검증했다. HA 2026.8.0·2026.10.4에서 각 25건의 Sendspin 시험(서비스 교차 시험 포함)이 통과했다. 별도 검토자 1명이 변경분을 검토해 차단 결함을 발견하지 못했다. 실제 MA·Bluetooth·PipeWire 출력은 미검증이다.

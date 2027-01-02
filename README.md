@@ -88,3 +88,7 @@ For Assist during playback on the same headset, allow microphone capture and pro
 ### Bluetooth HID
 
 Saving a new input device enables standard keys, buttons, the D-pad and wheel. Mouse and trackball movement and analog gamepad axes start off. Use **Input devices → Configure → device → Keys and buttons** to enable movement or individual axes, or exclude keys. Existing approvals and disabled states are preserved.
+
+## Sendspin automatic switching (optional)
+
+Sendspin is **disabled by default** and never enables itself on startup or upgrade. Configure an approved server (`ws://` or `wss://` URL and server ID) and bind each speaker to a single approved route via Home Assistant. Idle server connections hold zero playback leases and use persistent opaque UUID client IDs. Bidirectional preemption is off by default; when enabled, group playback, unknown scope, paused playback, announcements, calls/microphone capture, draining states, and routes without `keep_connected` are always protected. Group transport commands are blocked unless single-target scope is verified at execution time. Local TTS mixing into Sendspin (`sendspin_local_announce`) is not advertised until real-output verified. Disabling or removing Sendspin stops only Sendspin output and keeps existing Bluetooth pairings and Music Assistant entities.
