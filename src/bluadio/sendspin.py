@@ -143,6 +143,9 @@ class _SpeakerSession:
     pending_output_clear_epoch: int = 0
     applied_output_clear_epoch: int = 0
     protocol_client_id: str | None = None
+    connected_server_url: str | None = None
+    connected_server_id: str | None = None
+    connected_route_id: str | None = None
     dropped_late_frames: int = 0
     reconnect_at: float = 0.0
     reconnect_backoff_s: float = RECONNECT_BASE_S
@@ -178,6 +181,8 @@ class SendspinManager:
         self._speakers_cfg: dict[str, dict] = {}
         self._config_revision: str | None = None
         self._requested_revision: str | None = None
+        self._requested_config: dict | None = None
+        self._pending_teardown: set[str] = set()
         self._config_status: str = "applied"
         self._config_lock = asyncio.Lock()
         self._sessions: dict[str, _SpeakerSession] = {}
@@ -203,8 +208,27 @@ class SendspinManager:
         self._speakers_cfg = {}
         rev = body.get("config_revision")
         self._config_revision = rev if isinstance(rev, str) and rev else None
-        self._requested_revision = self._config_revision
-        self._config_status = "applied"
+        if "requested_revision" in body:
+            req_rev = body.get("requested_revision")
+            self._requested_revision = (
+                req_rev if isinstance(req_rev, str) and req_rev else None
+            )
+        else:
+            self._requested_revision = self._config_revision
+        status = body.get("config_status")
+        self._config_status = (
+            status
+            if status in ("applied", "applying", "draining", "failed")
+            else "applied"
+        )
+        req_cfg = body.get("requested_config")
+        self._requested_config = dict(req_cfg) if isinstance(req_cfg, dict) else None
+        raw_pending = body.get("pending_teardown")
+        self._pending_teardown = (
+            {str(s) for s in raw_pending if isinstance(s, str)}
+            if isinstance(raw_pending, list)
+            else set()
+        )
         if isinstance(raw_speakers, dict):
             for sid, cfg in raw_speakers.items():
                 if isinstance(sid, str) and isinstance(cfg, dict):
@@ -226,6 +250,10 @@ class SendspinManager:
                 "server": self._server,
                 "speakers": self._speakers_cfg,
                 "config_revision": self._config_revision,
+                "requested_revision": self._requested_revision,
+                "config_status": self._config_status,
+                "requested_config": self._requested_config,
+                "pending_teardown": sorted(self._pending_teardown),
             },
         )
 
@@ -537,42 +565,106 @@ class SendspinManager:
             )
             assert isinstance(rev, str)
         async with self._config_lock:
-            removed_or_disabled = [
-                sid
-                for sid in set(self._speakers_cfg) | set(self._sessions)
-                if not enabled
-                or not new_speakers.get(sid, {}).get("enabled")
-                or new_speakers.get(sid, {}).get("route_id")
-                != self._speakers_cfg.get(sid, {}).get("route_id")
-                or new_server != self._server
-            ]
+            to_teardown: set[str] = set(self._pending_teardown)
+            all_sids = set(self._speakers_cfg) | set(self._sessions) | set(new_speakers)
+            for sid in all_sids:
+                sess = self._sessions.get(sid)
+                is_conn = bool(
+                    (sess is not None and sess.connected_to_server)
+                    or (
+                        self._transport is not None
+                        and self._transport.is_connected(sid)
+                    )
+                )
+                target_spk = new_speakers.get(sid, {})
+                prev_spk = self._speakers_cfg.get(sid, {})
+                if (
+                    not enabled
+                    or not target_spk.get("enabled")
+                    or target_spk.get("route_id") != prev_spk.get("route_id")
+                    or new_server != self._server
+                    or (
+                        is_conn
+                        and sess is not None
+                        and (
+                            sess.connected_server_url != (new_server or {}).get("url")
+                            or sess.connected_server_id
+                            != (new_server or {}).get("server_id")
+                            or sess.connected_route_id != target_spk.get("route_id")
+                        )
+                    )
+                ):
+                    to_teardown.add(sid)
+
+            # Phase 1: Persist requested transaction BEFORE mutating applied state.
             self._requested_revision = rev
-            self._config_status = "draining" if removed_or_disabled else "applying"
-            self._enabled = enabled
-            self._server = new_server
-            self._speakers_cfg = new_speakers
-            # Persist target config with the previous confirmed config_revision until teardown finishes.
+            self._requested_config = {
+                "enabled": enabled,
+                "server": new_server,
+                "speakers": new_speakers,
+            }
+            self._pending_teardown.update(to_teardown)
+            self._config_status = "draining" if self._pending_teardown else "applying"
             self._save_config()
-            all_torn_down = True
+
+            # Phase 2: Confirm teardown of every pending/affected speaker.
             teardown_failed = False
-            for sid in removed_or_disabled:
+            for sid in sorted(list(self._pending_teardown)):
                 try:
                     ok = await self._teardown_speaker(sid, release_lease=True)
                 except Exception:
                     teardown_failed = True
                     ok = False
-                all_torn_down = all_torn_down and ok
+                if ok:
+                    self._pending_teardown.discard(sid)
             if teardown_failed:
                 self._config_status = "failed"
+                self._save_config()
                 self._emit("sendspin.state_changed", self.state())
                 return self.public_config()
-            if not all_torn_down:
+            if self._pending_teardown:
                 self._config_status = "draining"
+                self._save_config()
                 self._emit("sendspin.state_changed", self.state())
                 return self.public_config()
+
+            # Phase 3: Apply target config & connect approved routes.
             self._config_status = "applying"
+            self._enabled = enabled
+            self._server = new_server
+            self._speakers_cfg = new_speakers
+            self._save_config()
             await self._sync_connections()
+
+            # Phase 4: Verify no live connection targets a stale/unapproved server.
+            for sid, sess in list(self._sessions.items()):
+                if self._transport is None or not self._transport.is_connected(sid):
+                    continue
+                target_spk = self._speakers_cfg.get(sid, {})
+                srv_getter = getattr(self._transport, "connected_server", None)
+                actual_target = srv_getter(sid) if callable(srv_getter) else None
+                expected_target = (
+                    (self._server["url"], self._server["server_id"])
+                    if self._server is not None
+                    else None
+                )
+                if (
+                    not self._enabled
+                    or not target_spk.get("enabled")
+                    or self._server is None
+                    or sess.connected_server_url != self._server["url"]
+                    or sess.connected_server_id != self._server["server_id"]
+                    or (actual_target is not None and actual_target != expected_target)
+                ):
+                    self._pending_teardown.add(sid)
+                    self._config_status = "failed"
+                    self._save_config()
+                    self._emit("sendspin.state_changed", self.state())
+                    return self.public_config()
+
+            # Phase 5: Commit applied revision.
             self._config_revision = rev
+            self._requested_config = None
             self._config_status = "applied"
             self._save_config()
             self._emit("sendspin.state_changed", self.state())
@@ -662,6 +754,9 @@ class SendspinManager:
                 callbacks,
             )
             sess.connected_to_server = True
+            sess.connected_server_url = self._server["url"]
+            sess.connected_server_id = self._server["server_id"]
+            sess.connected_route_id = cfg.get("route_id")
             getter = getattr(self._transport, "protocol_client_id", None)
             pid = getter(sid) if callable(getter) else None
             sess.protocol_client_id = pid if isinstance(pid, str) and pid else None
@@ -1078,6 +1173,9 @@ class SendspinManager:
     def _on_disconnect(self, sid: str) -> None:
         sess = self._session(sid)
         sess.connected_to_server = False
+        sess.connected_server_url = None
+        sess.connected_server_id = None
+        sess.connected_route_id = None
         sess.available_reported = None
         sess.metadata = None
         sess.server_playback_state = None
@@ -1494,6 +1592,9 @@ class SendspinManager:
             transport_ok = not self._transport.is_connected(sid)
         if sess is not None and transport_ok:
             sess.connected_to_server = False
+            sess.connected_server_url = None
+            sess.connected_server_id = None
+            sess.connected_route_id = None
         return output_ok and transport_ok
 
     async def on_speaker_removed(self, sid: str, route_id: str) -> None:
@@ -1563,7 +1664,8 @@ class SendspinManager:
             )
         self._reconnect_tasks.clear()
         for sid in list(self._sessions):
-            await self._teardown_speaker(sid, release_lease=True)
+            with suppress(Exception):
+                await self._teardown_speaker(sid, release_lease=True)
         for ws in tuple(self._clients):
             with suppress(Exception):
                 await ws.close(code=1008)

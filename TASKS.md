@@ -794,3 +794,11 @@ M1–M5 검증 기록
 - **S-R12 (설정 트랜잭션 직렬화 및 완료 확인):** `apply_config()`를 `_config_lock`으로 직렬화하고 `requested_revision`·`config_revision`(적용 완료본)·`config_status`(`applied`/`applying`/`draining`/`failed`)를 분리했다. 기존 출력·연결 종료(`_teardown_speaker()`)가 모두 확인된 뒤에만 `config_revision`을 갱신하고 `config_status="applied"`로 전환한다. 종료 미확인 시 `draining`, 예외 시 `failed`를 반환하고 이전 `config_revision`을 유지한다. 양쪽 `v1.json`을 동기화했다.
 - **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 2개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **613 passed in 50.28s**.
 - **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.
+
+### PR #71 5차 독립 리뷰 조치 (S-R13..S-R15)
+
+- **S-R13 (종료 실패 후 재시도 보호):** 적용 완료 설정과 변경 요청 설정(`_requested_config`)을 분리하고 미확정 종료 대상(`_pending_teardown`)을 유지한다. 재시도 시 미확정 종료 대상의 종료를 재확인하고, `_SpeakerSession` 및 `transport.connected_server()`가 요청과 다른 서버·경로를 가리키면 `config_status="failed"`로 막아 잘못된 서버가 `applied`로 처리되지 않도록 했다.
+- **S-R14 (설정 트랜잭션 영속화):** SQLite `sendspin_config` 본문에 `requested_revision`, `requested_config`, `config_status`, `pending_teardown`을 함께 저장하고 `_load_config()`가 미완료(`failed`/`draining`/`applying`) 상태를 재시작 후에도 `applied`로 덮어쓰지 않고 보존한다.
+- **S-R15 (전송 계층 연결 종료 확인):** `AioSendspinTransport._disconnect_unlocked()`에서 `disconnect()` 성공과 `client.connected is False`를 확인할 때까지 `_clients` 참조를 유지하고 예외를 상위로 전파하도록 수정했다.
+- **검증 (Linux Docker `python:3.14-slim`, 비root `tester`, `dbus-daemon`·`openssl`·`curl`):** `ruff check .`, `ruff format --check`(변경 3개 파일), `mypy src`(36개 파일), `pip check`, `pytest -q` **616 passed in 61.39s**.
+- **후속 범위:** `S-R11`(부분 `stream/clear`의 PipeWire 미래 프레임 회수), 실시간 동기화·자연 종료·포맷 변경, 실제 MA·Bluetooth·로컬 TTS 혼합 실측.

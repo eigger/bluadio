@@ -72,6 +72,7 @@ class AioSendspinTransport:
         self._db = db
         self._state_dir = state_dir
         self._clients: dict[str, Any] = {}
+        self._connected_targets: dict[str, tuple[str, str]] = {}
         self._protocol_ids: dict[str, str] = {}
         self._connect_locks: dict[str, asyncio.Lock] = {}
 
@@ -302,6 +303,7 @@ class AioSendspinTransport:
 
             await client.connect(server_url, expected_server_id=server_id)
             self._clients[speaker_id] = client
+            self._connected_targets[speaker_id] = (server_url, server_id)
             self._protocol_ids[speaker_id] = str(identity.peer_id)
 
     async def send_player_state(
@@ -359,6 +361,11 @@ class AioSendspinTransport:
         client = self._clients.get(speaker_id)
         return bool(client is not None and client.connected)
 
+    def connected_server(self, speaker_id: str) -> tuple[str, str] | None:
+        if not self.is_connected(speaker_id):
+            return None
+        return self._connected_targets.get(speaker_id)
+
     def protocol_client_id(self, speaker_id: str) -> str | None:
         cached = self._protocol_ids.get(speaker_id)
         if cached:
@@ -377,10 +384,15 @@ class AioSendspinTransport:
         return None
 
     async def _disconnect_unlocked(self, speaker_id: str) -> None:
-        client = self._clients.pop(speaker_id, None)
-        if client is not None:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+        client = self._clients.get(speaker_id)
+        if client is None:
+            self._connected_targets.pop(speaker_id, None)
+            return
+        await client.disconnect()
+        if client.connected:
+            raise RuntimeError("Sendspin client remained connected after disconnect")
+        self._clients.pop(speaker_id, None)
+        self._connected_targets.pop(speaker_id, None)
 
     async def disconnect(self, speaker_id: str) -> None:
         lock = self._connect_locks.setdefault(speaker_id, asyncio.Lock())

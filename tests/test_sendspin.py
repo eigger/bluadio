@@ -1977,3 +1977,176 @@ async def test_apply_config_exposes_draining_until_teardown_confirmed(tmp_path):
     outputs[-1].confirm_stop = True
     await ctrl.sendspin.stop()
     db.db.close()
+
+
+async def test_disconnect_failure_retry_never_applies_with_wrong_server(tmp_path):
+    """S-R13: Failed disconnect on A->B keeps server A & blocks retry until disconnected."""
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    res1 = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-1",
+            "server": {"url": "ws://a.local:8927/sendspin", "server_id": "srv-a"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    assert res1["config_status"] == "applied"
+    assert transport.connected[SID]["server_id"] == "srv-a"
+
+    fail_disconnect = [True]
+    disconnect_calls = [0]
+    orig_disconnect = transport.disconnect
+
+    async def flaky_disconnect(sid: str) -> None:
+        disconnect_calls[0] += 1
+        if fail_disconnect[0]:
+            raise RuntimeError("socket stuck")
+        await orig_disconnect(sid)
+
+    transport.disconnect = flaky_disconnect  # type: ignore[method-assign]
+    srv_b_body = {
+        "enabled": True,
+        "config_revision": "rev-2",
+        "server": {"url": "ws://b.local:8927/sendspin", "server_id": "srv-b"},
+        "speakers": {
+            SID: {
+                "enabled": True,
+                "route_id": ROUTE,
+                "allow_ha_preempt_sendspin": False,
+                "allow_sendspin_preempt_ha": False,
+            }
+        },
+    }
+    first = await ctrl.sendspin.apply_config(srv_b_body)
+    assert first["config_status"] == "failed"
+    assert first["config_revision"] == "rev-1"
+    assert first["requested_revision"] == "rev-2"
+    assert first["server"]["server_id"] == "srv-a"
+    assert transport.connected[SID]["server_id"] == "srv-a"
+    assert disconnect_calls[0] == 1
+
+    # Retrying identical B while disconnect STILL fails MUST NOT report applied!
+    retry = await ctrl.sendspin.apply_config(srv_b_body)
+    assert retry["config_status"] == "failed"
+    assert retry["config_revision"] == "rev-1"
+    assert retry["server"]["server_id"] == "srv-a"
+    assert transport.connected[SID]["server_id"] == "srv-a"
+    assert disconnect_calls[0] == 2
+
+    # Once disconnect succeeds, retry connects to srv-b and commits applied.
+    fail_disconnect[0] = False
+    ok = await ctrl.sendspin.apply_config(srv_b_body)
+    assert ok["config_status"] == "applied"
+    assert ok["config_revision"] == "rev-2"
+    assert ok["server"]["server_id"] == "srv-b"
+    assert transport.connected[SID]["server_id"] == "srv-b"
+    assert disconnect_calls[0] == 3
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+async def test_failed_config_transaction_survives_sqlite_restart(tmp_path):
+    """S-R14: Unfinished/failed config transaction persists across DB reopen."""
+    from bluadio.sendspin import SendspinManager
+
+    ctrl, db, _radio, _audio, transport, _outputs, _now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-1",
+            "server": {"url": "ws://a.local:8927/sendspin", "server_id": "srv-a"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+
+    async def boom_disconnect(_sid: str) -> None:
+        raise RuntimeError("disconnect failed")
+
+    transport.disconnect = boom_disconnect  # type: ignore[method-assign]
+    failed = await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "config_revision": "rev-2",
+            "server": {"url": "ws://b.local:8927/sendspin", "server_id": "srv-b"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    assert failed["config_status"] == "failed"
+    db_path = tmp_path / "sendspin.sqlite"
+    db.db.close()
+
+    # Reopen SQLite and verify failed transaction state is preserved verbatim.
+    db2 = Database(db_path)
+    reloaded = SendspinManager(
+        db2,
+        lambda: 100.0,
+        transport=FakeSendspinTransport(),
+        output_factory=None,
+        proxy_provider=lambda: None,
+        has_subscribers=lambda: False,
+        is_maintenance=lambda: False,
+    )
+    pub = reloaded.public_config()
+    assert pub["config_status"] == "failed"
+    assert pub["config_revision"] == "rev-1"
+    assert pub["requested_revision"] == "rev-2"
+    assert pub["server"]["server_id"] == "srv-a"
+    assert SID in reloaded._pending_teardown
+    db2.db.close()
+
+
+async def test_aiosendspin_transport_disconnect_keeps_client_on_error(tmp_path):
+    """S-R15: disconnect() keeps client ref & propagates error until truly disconnected."""
+    from bluadio.sendspin_client import AioSendspinTransport
+
+    class StuckClient:
+        def __init__(self):
+            self.connected = True
+            self.fail = True
+
+        async def disconnect(self):
+            if self.fail:
+                raise RuntimeError("close timeout")
+            self.connected = False
+
+    db = Database(tmp_path / "disc.sqlite")
+    transport = AioSendspinTransport(db, state_dir=tmp_path)
+    client = StuckClient()
+    transport._clients[SID] = client
+    transport._connected_targets[SID] = ("ws://a.local/sendspin", "srv-a")
+
+    with pytest.raises(RuntimeError, match="close timeout"):
+        await transport.disconnect(SID)
+    assert transport.is_connected(SID) is True
+    assert transport.connected_server(SID) == ("ws://a.local/sendspin", "srv-a")
+
+    client.fail = False
+    await transport.disconnect(SID)
+    assert transport.is_connected(SID) is False
+    assert transport.connected_server(SID) is None
+    db.db.close()
