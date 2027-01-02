@@ -383,11 +383,20 @@ async def test_idle_sendspin_start_volume_echo_and_group_block(
     )
 
     fmt = {"sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    # A second stream before the rejected start is reported cannot acquire.
+    cbs["stream_start"](fmt)
+    cbs["audio_chunk"](2_000_000, b"N" * 16, fmt)
+    assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
+    ctrl.sendspin.tick()
+    await asyncio.sleep(0.01)
+    assert transport.states[-1][1] is False
     cbs["stream_start"](fmt)
     cbs["audio_chunk"](86_400_000_000, b"F" * 16, fmt)
     assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
     assert ctrl.sendspin.state()["speakers"][0]["failure_reason"] == "buffer_overflow"
 
+    ctrl.sendspin.tick()
+    await asyncio.sleep(0.01)
     # Valid lead time produces pending_request without acquiring lease yet.
     cbs["stream_start"](
         {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
@@ -773,6 +782,9 @@ async def test_prebuffer_overflow_expiry_and_unconfirmed_stop(tmp_path):
     assert ctrl.sendspin.state()["speakers"][0]["failure_reason"] == "buffer_overflow"
     assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
 
+    await ctrl.sendspin._push_availability(SID)
+    assert transport.states[-1][1] is False
+
     # Approval deadline expiry via tick() rejects late lease acquire.
     cbs["stream_start"](
         {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
@@ -809,6 +821,9 @@ async def test_prebuffer_overflow_expiry_and_unconfirmed_stop(tmp_path):
             CONTROLLER,
         )
     assert exc.value.code == "sendspin_request_expired"
+
+    await ctrl.sendspin._push_availability(SID)
+    assert transport.states[-1][1] is False
 
     # Unconfirmed stop leaves lease draining (never prematurely released).
     cbs["stream_start"](
@@ -1395,6 +1410,7 @@ async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_pat
     fmt = {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}
 
     # Unknown scope blocks preemption request and handoff.
+    assert not ctrl.sendspin.state()["speakers"][0]["available"]
     cbs["stream_start"](fmt)
     transport.now_val_us = 1_000_000
     cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
@@ -1417,6 +1433,9 @@ async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_pat
         )
     assert exc.value.code == "preemption_blocked"
 
+    await ctrl.sendspin._push_availability(SID)
+    assert transport.states[-1][1] is False
+
     # Group scope also blocks preemption.
     cbs["group_update"](
         {"group_id": "g1", "group_scope": "group", "playback_state": "playing"}
@@ -1426,10 +1445,14 @@ async def test_mpv_to_sendspin_preemption_blocks_unknown_and_group_scope(tmp_pat
     assert ctrl.sendspin.state()["speakers"][0]["pending_request"] is None
     assert ctrl.proxy.book.valid(lease["lease_id"])
 
+    await ctrl.sendspin._push_availability(SID)
+    assert transport.states[-1][1] is False
+
     # Single scope allows preemption request, but changing scope back before handoff blocks it!
     cbs["group_update"](
         {"group_id": "g1", "group_scope": "single", "playback_state": "playing"}
     )
+    assert ctrl.sendspin.state()["speakers"][0]["available"]
     cbs["stream_start"](fmt)
     cbs["audio_chunk"](2_500_000, b"\x01\x00" * 16, fmt)
     pending = ctrl.sendspin.state()["speakers"][0]["pending_request"]
@@ -1621,7 +1644,65 @@ async def test_availability_failure_retries_and_disconnect_reconnects(tmp_path):
     await asyncio.sleep(0.05)
     assert sess.connected_to_server is True
     assert SID in transport.connected
+    assert sess.failure_reason is None
     assert ctrl.proxy.book.live() == []
+    await ctrl.sendspin.stop()
+    db.db.close()
+
+
+@pytest.mark.parametrize("retry", [False, True, "timeout"])
+async def test_rejection_reports_unavailable_before_recovery(
+    tmp_path, retry, monkeypatch
+):
+    ctrl, db, _radio, _audio, transport, _outputs, now = _make_control(tmp_path)
+    assert ctrl.sendspin is not None and ctrl.proxy is not None
+    await ctrl.proxy.refresh()
+    ctrl.sendspin._has_subscribers = lambda: True
+
+    await ctrl.sendspin.apply_config(
+        {
+            "enabled": True,
+            "server": {"url": "ws://ma.local:8927/sendspin", "server_id": "ma-1"},
+            "speakers": {
+                SID: {
+                    "enabled": True,
+                    "route_id": ROUTE,
+                    "allow_ha_preempt_sendspin": False,
+                    "allow_sendspin_preempt_ha": False,
+                }
+            },
+        }
+    )
+    cbs = transport.callbacks[SID]
+    fmt = {"sample_rate": 48000, "channels": 2, "bit_depth": 16}
+    cbs["stream_start"](fmt)
+    cbs["audio_chunk"](2_000_000, b"A" * 16, fmt)
+    sess = ctrl.sendspin._sessions[SID]
+    pending = sess.pending_request
+    assert pending
+    send = transport.send_player_state
+    if retry:
+        monkeypatch.setattr("bluadio.sendspin.STATE_REPORT_TIMEOUT_S", 0.01)
+
+        async def fail(*args, **kwargs):
+            if retry == "timeout":
+                await asyncio.Event().wait()
+            raise ConnectionError
+
+        transport.send_player_state = fail
+    await ctrl.sendspin.reject_request(pending["request_id"], "busy")
+    if retry:
+        assert sess.available_reported is None
+        transport.send_player_state = send
+        ctrl.sendspin.tick()
+        await asyncio.sleep(0.01)
+
+    assert transport.states[-1][1] is False
+    assert sess.pending_request is None and not sess.prebuffer
+    ctrl.sendspin.tick()
+    await asyncio.sleep(0.01)
+    assert transport.states[-1][1] is True
+    assert not ctrl.proxy.book.live()
     await ctrl.sendspin.stop()
     db.db.close()
 
@@ -2280,6 +2361,8 @@ async def test_aiosendspin_transport_disconnect_keeps_client_on_error(tmp_path):
     await transport.disconnect(SID)
     assert transport.is_connected(SID) is False
     assert transport.connected_server(SID) is None
+    with pytest.raises(RuntimeError, match="not connected"):
+        await transport.send_player_state(SID, available=False, volume=50, muted=False)
     db.db.close()
 
 

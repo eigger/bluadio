@@ -837,3 +837,16 @@ M1–M5 검증 기록
 - `ruff check src/bluadio/runtime.py src/bluadio/sendspin*.py tests/test_sendspin.py`, 동일 경로에 `ruff format --check`
 - `mypy src/bluadio/runtime.py src/bluadio/sendspin.py src/bluadio/sendspin_audio.py`
 - HA `BLUADIO_TEST_SERVICE=../bluadio PYTHONPATH=.:../bluadio/src python -m pytest tests/components/bluadio/test_sendspin*.py -q`
+
+### Sendspin 제어 채널과 상태 보고 복구
+
+- [x] 개인 스냅샷은 공유 이벤트 순번을 유지한다. 일반 이벤트와 Sendspin 이벤트 중 하나라도 구독자가 없으면 시작을 허용하지 않는다. 재구독해도 미승인 요청을 복원하지 않는다. 서버 재연결 성공 시 이전 단절 오류를 해제한다.
+- [x] 시작 거절·만료 후 참여 불가를 알린 뒤 다음 점검에서 가용성을 재평가한다. 미전송 거절이 남아 있으면 새 스트림을 받지 않는다. 연결이 없거나 2초 내 상태 보고에 실패하면 성공으로 기록하지 않는다. 양방향 선점은 단일 대상 검증 조건을 유지하고 mpv 재생 중 범위가 불명확하면 참여 가능으로 광고하지 않는다.
+- [x] 독립 정적 리뷰 1명이 지적한 새 재생과 이전 거절 보고 간 경합, 상태 보고 무기한 대기를 수정했다. 해당 조건과 실패 후 재시도, 단절 후 전송 실패 시험을 추가했다. 재검토에서 추가 차단 결함은 발견되지 않았다.
+- [ ] 실제 Music Assistant와 PipeWire·Bluetooth에서 단절·재연결, 음향 지연, 그룹 전환과 오출력 여부를 확인한다. 현재 group/update에는 구성원 수가 없으므로 단일 대상 전환을 검증하려면 서버 지원이 필요하다.
+
+검증은 WSL의 양쪽 로컬 작업본으로 진행했다. MA 서버·무선 장치·오디오 출력은 모의 구현이다.
+
+- 서비스 Python 3.14.7, aiosendspin 14.0.2에서 `python -m pytest -q` 628건 통과(Sendspin 38건 포함). `ruff check src tests`, `ruff format --check src tests`, `mypy src` 통과.
+- HA 2026.8.0과 2026.10.4에서 `BLUADIO_TEST_SERVICE=../bluadio PYTHONPATH=.:../bluadio/src python -m pytest -q tests/components/bluadio` 각각 627건 통과(Sendspin 교차 시험 11건 포함). `ruff check custom_components tests`, `ruff format --check custom_components tests` 통과.
+- 독립 정적 리뷰에서 이전 거절 보고와 신규 시작 간 경합, 상태 보고 대기 상한 누락을 발견해 수정했다. 재검토에서 추가 차단 결함은 발견되지 않았다.

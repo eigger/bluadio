@@ -39,6 +39,7 @@ MAX_ACTIVE_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_ACTIVE_BUFFER_SECONDS = 6.0
 MAX_LATE_FRAME_MS = 50.0
 OUTPUT_TIMEOUT_S = 10.0
+STATE_REPORT_TIMEOUT_S = 2.0
 CLOCK_RECHECK_S = 0.05
 MAX_CLOCK_WAIT_S = MAX_ACTIVE_BUFFER_SECONDS
 MIN_IDLE_LEAD_MS = 150.0
@@ -118,6 +119,8 @@ class _SpeakerSession:
     connection_epoch: str = field(default_factory=lambda: str(uuid4()))
     connected_to_server: bool = False
     available_reported: bool | None = None
+    report_rejection: bool = False
+    availability_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     audio_format: dict | None = None
     prebuffer: deque[tuple[int, bytes, dict]] = field(default_factory=deque)
     prebuffer_bytes: int = 0
@@ -222,7 +225,7 @@ class SendspinManager:
         self._sessions: dict[str, _SpeakerSession] = {}
         self._clients: set[web.WebSocketResponse] = set()
         self._queues: dict[web.WebSocketResponse, asyncio.Queue] = {}
-        self._seq = 0
+        self._seq = 1
         self._stream_tasks: dict[str, asyncio.Task] = {}
         self._reconnect_tasks: dict[str, asyncio.Task] = {}
         self._inflight_connects: dict[str, asyncio.Task] = {}
@@ -410,7 +413,7 @@ class SendspinManager:
         if not ready:
             return False
         sess = self._session(sid)
-        if sess.state == "draining":
+        if sess.state == "draining" or sess.report_rejection:
             return False
         lease = self._active_lease_for(sid)
         if lease is None:
@@ -431,7 +434,7 @@ class SendspinManager:
         cfg = self._speakers_cfg.get(sid, {})
         if not cfg.get("allow_sendspin_preempt_ha"):
             return False
-        return self._mpv_preemptable(lease)
+        return sess.group_scope == "single" and self._mpv_preemptable(lease)
 
     def _mpv_preemptable(self, lease: dict) -> bool:
         proxy = self._proxy_provider()
@@ -570,6 +573,24 @@ class SendspinManager:
             else:
                 queue.put_nowait(msg)
 
+    @property
+    def has_event_subscribers(self) -> bool:
+        return bool(self._queues)
+
+    def controller_changed(self) -> None:
+        """Invalidate unapproved starts when either control channel disappears."""
+        for sid, sess in tuple(self._sessions.items()):
+            if not self._has_subscribers() and sess.state == "awaiting_approval":
+                self._cancel_pending(sess)
+            elif self._has_subscribers() and sess.failure_reason == "no_controller":
+                sess.failure_reason = None
+            if self.has_event_subscribers:
+                self._emit(
+                    "sendspin.state_changed",
+                    self._public_speaker_state(sid),
+                    speaker_id=sid,
+                )
+
     async def handle_ws(
         self, request: web.Request, *, authorized: Callable[[], bool]
     ) -> web.StreamResponse:
@@ -581,7 +602,11 @@ class SendspinManager:
         self._clients.add(ws)
         queue: asyncio.Queue = asyncio.Queue(128)
         self._queues[ws] = queue
-        self._seq += 1
+        if len(self._queues) == 1 and self._has_subscribers():
+            for sess in self._sessions.values():
+                if sess.failure_reason == "no_controller":
+                    sess.failure_reason = None
+        # A private snapshot must not create a gap for existing subscribers.
         queue.put_nowait(
             {
                 "epoch": self._epoch,
@@ -597,6 +622,8 @@ class SendspinManager:
         finally:
             self._clients.discard(ws)
             self._queues.pop(ws, None)
+            if not self._queues:
+                self.controller_changed()
             sender.cancel()
             await asyncio.gather(sender, return_exceptions=True)
         return ws
@@ -905,10 +932,11 @@ class SendspinManager:
         pid = getter(sid) if callable(getter) else None
         sess.protocol_client_id = pid if isinstance(pid, str) and pid else None
         sess.connection_epoch = str(uuid4())
+        sess.report_rejection = False
         sess.available_reported = None
         sess.reconnect_backoff_s = RECONNECT_BASE_S
         sess.reconnect_at = 0.0
-        if sess.failure_reason == "server_connect_failed":
+        if sess.failure_reason in ("server_connect_failed", "server_disconnected"):
             sess.failure_reason = None
         await self._push_availability(sid, force=True)
         self._emit(
@@ -948,15 +976,26 @@ class SendspinManager:
         if not self._transport:
             return
         sess = self._session(sid)
+        async with sess.availability_lock:
+            if self._sessions.get(sid) is sess and sess.connected_to_server:
+                await self._report_availability(sess, force)
+
+    async def _report_availability(self, sess: _SpeakerSession, force: bool) -> None:
+        assert self._transport is not None
+        sid = sess.speaker_id
+        epoch = sess.connection_epoch
         avail = self._compute_available(sid)
-        if not force and sess.available_reported == avail:
+        if not force and not sess.report_rejection and sess.available_reported == avail:
             return
         vol_int = max(0, min(100, round(sess.volume * 100)))
         try:
-            await self._transport.send_player_state(
-                sid, available=avail, volume=vol_int, muted=sess.muted
-            )
+            async with asyncio.timeout(STATE_REPORT_TIMEOUT_S):
+                await self._transport.send_player_state(
+                    sid, available=avail, volume=vol_int, muted=sess.muted
+                )
         except Exception:
+            if epoch != sess.connection_epoch or not sess.connected_to_server:
+                return
             sess.available_reported = None
             sess.failure_reason = "state_report_failed"
             self._emit(
@@ -965,9 +1004,21 @@ class SendspinManager:
                 speaker_id=sid,
             )
             return
+        if epoch != sess.connection_epoch or not sess.connected_to_server:
+            return
         sess.available_reported = avail
-        if sess.failure_reason == "state_report_failed":
+        recovered = sess.failure_reason == "state_report_failed"
+        rejected = not avail and sess.report_rejection
+        if rejected:
+            sess.report_rejection = False
+        if recovered:
             sess.failure_reason = None
+        if recovered or rejected:
+            self._emit(
+                "sendspin.state_changed",
+                self._public_speaker_state(sid),
+                speaker_id=sid,
+            )
 
     def _clear_prebuffer(self, sess: _SpeakerSession) -> None:
         sess.prebuffer.clear()
@@ -979,6 +1030,8 @@ class SendspinManager:
         sess.pending_request = None
         self._clear_prebuffer(sess)
         if sess.state == "awaiting_approval":
+            if reason and sess.connected_to_server and reason != "no_controller":
+                sess.report_rejection = True
             sess.state = "idle"
         if reason:
             sess.failure_reason = reason
@@ -995,6 +1048,9 @@ class SendspinManager:
             return
         cfg = self._speakers_cfg.get(sid)
         if not self._enabled or not self._server or not cfg or not cfg.get("enabled"):
+            return
+        # A delayed unavailable report must never stop a newer stream.
+        if sess.report_rejection:
             return
         sess.ending = False
         # Already playing under a Sendspin lease: in-place format change, no preemption.
@@ -1685,25 +1741,7 @@ class SendspinManager:
         sess.volume = round(level, 4)
         vol_int = max(0, min(100, round(sess.volume * 100)))
         sess.last_sent_volume = vol_int
-        if self._transport:
-            avail = self._compute_available(sid)
-            try:
-                await self._transport.send_player_state(
-                    sid,
-                    available=avail,
-                    volume=vol_int,
-                    muted=sess.muted,
-                )
-            except Exception:
-                sess.available_reported = None
-                sess.failure_reason = "state_report_failed"
-                self._emit(
-                    "sendspin.error",
-                    {"speaker_id": sid, "error_code": "state_report_failed"},
-                    speaker_id=sid,
-                )
-            else:
-                sess.available_reported = avail
+        await self._push_availability(sid, force=True)
         self._emit(
             "sendspin.state_changed",
             self._public_speaker_state(sid),
@@ -1720,25 +1758,7 @@ class SendspinManager:
             muted = sess.output.set_mute(muted)
         sess.muted = muted
         sess.last_sent_muted = muted
-        if self._transport:
-            avail = self._compute_available(sid)
-            try:
-                await self._transport.send_player_state(
-                    sid,
-                    available=avail,
-                    volume=max(0, min(100, round(sess.volume * 100))),
-                    muted=sess.muted,
-                )
-            except Exception:
-                sess.available_reported = None
-                sess.failure_reason = "state_report_failed"
-                self._emit(
-                    "sendspin.error",
-                    {"speaker_id": sid, "error_code": "state_report_failed"},
-                    speaker_id=sid,
-                )
-            else:
-                sess.available_reported = avail
+        await self._push_availability(sid, force=True)
         self._emit(
             "sendspin.state_changed",
             self._public_speaker_state(sid),
@@ -1909,7 +1929,11 @@ class SendspinManager:
                 )
             elif (
                 sess.connected_to_server
-                and sess.available_reported != self._compute_available(sid)
+                and not sess.availability_lock.locked()
+                and (
+                    sess.report_rejection
+                    or sess.available_reported != self._compute_available(sid)
+                )
             ):
                 asyncio.create_task(self._push_availability(sid))
 
