@@ -1594,6 +1594,11 @@ async def test_active_buffer_overflow_and_stale_frame_drop(tmp_path):
     ctrl.sendspin._cancel_pending(sess, "sendspin_request_expired")
     assert sess.last_error["code"] == "sendspin_request_expired"
     assert ctrl.proxy.book.live() == []
+    # Once approved, a disconnect has no pending request but still interrupts audio.
+    sess.active_lease = {"lease_id": str(uuid4())}
+    ctrl.sendspin._cancel_pending(sess, "server_disconnected")
+    assert sess.last_error["code"] == "server_disconnected"
+    sess.active_lease = None
     await ctrl.sendspin.stop()
     db.db.close()
 

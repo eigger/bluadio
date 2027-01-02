@@ -1246,7 +1246,7 @@ class SendspinManager:
             sess.state = "idle"
         if reason:
             sess.failure_reason = reason
-            if had or reason != "server_disconnected":
+            if had or sess.active_lease is not None or reason != "server_disconnected":
                 sess.last_error = {
                     "at": time.time(),
                     "code": reason
