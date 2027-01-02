@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Speakers can lower music during announcements with a configurable fade and announcement volume. Update both Bluadio and hass-bluadio to enable these options. Pausing remains the default.
+
 ## 0.15.0 · 2027-01-01 · API v1
 
 Mouse and trackball movement is optional and disabled by default. With hass-bluadio 0.14.0, add movement under Input exclusions and additions. Relative counts are summed every 250 ms by default (100–5000 ms). No screen coordinates are sent. Existing approvals are unchanged.

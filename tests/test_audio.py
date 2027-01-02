@@ -677,3 +677,86 @@ def test_hardware_sink_identity(profile, kind):
     assert g.sink(key, key).id == 3
     device["info"]["props"]["device.name"] = "other"
     assert not g.sink(key, key)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "failure", "cancel", "paused", "nested"]
+)
+async def test_duck_volume_is_temporary(monkeypatch, outcome):
+    started = asyncio.Event()
+
+    async def play(self):
+        self.values["pause"] = outcome == "paused"
+        if self.args["url"] == "speech":
+            assert self.args["volume"] == 0.8 and self.args["muted"]
+            assert self.preference == "auto"
+            started.set()
+            if outcome == "failure":
+                raise Fault("unsupported_media")
+        self.start()
+        if self.args["url"] == "music" or outcome == "cancel":
+            await asyncio.Event().wait()
+
+    player, _, send = backend(monkeypatch, play)
+    opts = {"announcement_volume": 0.1} if outcome == "nested" else {}
+    await send(
+        "play_url",
+        volume=0.6,
+        muted=True,
+        url="music",
+        output_preference="quality",
+        **opts,
+    )
+    original = player.active["s"]
+    original.call = AsyncMock()
+    task = asyncio.create_task(
+        send(
+            "announce",
+            url="speech",
+            mode="duck",
+            duck_ratio=0.2,
+            fade_ms=0,
+            announcement_volume=0.8,
+        )
+    )
+    await asyncio.wait_for(started.wait(), 1)
+    if outcome == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif outcome == "failure":
+        with pytest.raises(Fault, match="unsupported_media"):
+            await task
+    else:
+        await task
+    assert not player.overlays and original.snapshot()["volume"] == 0.6
+    assert original.temporary_volume == (outcome == "nested")
+    if outcome == "paused":
+        original.call.assert_not_awaited()
+    elif outcome == "nested":
+        original.call.assert_awaited_with("set_property", "pause", False)
+    else:
+        assert [call.args for call in original.call.await_args_list] == [
+            ("set_property", "volume", 12),
+            ("set_property", "volume", 60),
+        ]
+    await player.stop("s")
+
+
+async def test_announcement_validation(lab):  # noqa: F811
+    x = await lab()
+    grant, _, _ = await playing(x)
+    sid = grant["speaker_id"]
+    assert x.p.speaker(sid)["announcement_options"] == 1
+    for invalid in (
+        {"mode": "mix"},
+        {"duck_ratio": True},
+        {"fade_ms": 2001},
+        {"announcement_volume": -1},
+    ):
+        speech = command(grant, 2, "announce")
+        speech["args"] = {"url": "https://ha.example/speech", **invalid}
+        with pytest.raises(Fault):
+            x.p.command(sid, speech)
+    x.p.release(grant)
+    await wait_released(x.p, grant["lease_id"])
