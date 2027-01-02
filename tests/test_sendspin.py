@@ -2802,6 +2802,9 @@ async def test_output_delay_measurement_and_lead_time_sync(tmp_path):
     sess.startup_ms = 520.0
     manager.tick()
     assert lead_updates[-1] == (SID, 1075.0)
+    manager._cancel_pending(sess, reason="sendspin_request_expired")
+    assert lead_updates[-1] == (SID, 2755.0)
+    sess.startup_ms = 520.0
     sess.startup_route = "other"
     manager.tick()
     assert lead_updates[-1] == (SID, 2755.0)

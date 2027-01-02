@@ -1201,6 +1201,9 @@ class SendspinManager:
         sess.prebuffer_started_at = None
 
     def _cancel_pending(self, sess: _SpeakerSession, reason: str | None = None) -> None:
+        if reason in ("sendspin_request_expired", "sendspin_lead_time_insufficient"):
+            sess.startup_ms = None
+            self._sync_lead_time(sess.speaker_id)
         had = sess.pending_request is not None
         sess.pending_request = None
         self._clear_prebuffer(sess)
@@ -1939,6 +1942,9 @@ class SendspinManager:
             )
 
         def on_error(code: str) -> None:
+            if code == "sendspin_lead_time_insufficient" and valid():
+                sess.startup_ms = None
+                self._sync_lead_time(sid)
             sess.failure_reason = code
             self._emit(
                 "sendspin.error",
