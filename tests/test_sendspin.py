@@ -1590,6 +1590,9 @@ async def test_active_buffer_overflow_and_stale_frame_drop(tmp_path):
     cbs["audio_chunk"](2_000_000, b"\x00" * (4 * 1024 * 1024 + 1), fmt)
     await asyncio.sleep(0.05)
     assert sess.failure_reason == "buffer_overflow"
+    assert sess.last_error and sess.last_error["code"] == "buffer_overflow"
+    ctrl.sendspin._cancel_pending(sess, "sendspin_request_expired")
+    assert sess.last_error["code"] == "sendspin_request_expired"
     assert ctrl.proxy.book.live() == []
     await ctrl.sendspin.stop()
     db.db.close()

@@ -491,6 +491,9 @@ async def test_slow_connect_with_renewals(lab):
     assert (await p.wait_release(lid))["termination_confirmed"]
     assert p.book.request(play["request_id"])["error_code"] == "timeout"
     assert p.speaker(grant["speaker_id"])["error_code"] == "timeout"
+    failure = p.speaker(grant["speaker_id"])["last_error"]
+    assert failure["code"] == "timeout"
+    assert failure["at"] > 0
     assert not x.radio.plays
 
 

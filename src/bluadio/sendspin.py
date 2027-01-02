@@ -5,9 +5,8 @@ Enforces:
 - Approved server URL + server_id only; persistent opaque UUID client_id per speaker.
 - Idle server connections hold zero playback leases.
 - First-frame timestamp lead-time gate and bounded pre-approval memory buffer.
-- Conditional handoff protection (no preemption of group/unknown/paused/announce/capture).
-- Individual volume/mute control with echo suppression; group commands blocked unless
-  execution-time single-target scope is proven.
+- Conditional handoff protection for paused playback, announcements and capture.
+- Individual volume/mute control with echo suppression and group-bound transport.
 - Privacy: secrets, server URLs, pairing PSKs, MAC addresses, and track metadata are
   excluded from logs and diagnostics.
 """
@@ -18,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import math
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -201,6 +201,7 @@ class _SpeakerSession:
     connected_server_id: str | None = None
     connected_route_id: str | None = None
     dropped_late_frames: int = 0
+    last_error: dict | None = None
     reconnect_at: float = 0.0
     reconnect_backoff_s: float = RECONNECT_BASE_S
 
@@ -717,6 +718,7 @@ class SendspinManager:
             "mute_revision": sess.mute_revision,
             "muted": sess.muted,
             "failure_reason": sess.failure_reason,
+            **({"last_error": dict(sess.last_error)} if sess.last_error else {}),
             "pending_request": pending,
         }
 
@@ -729,6 +731,15 @@ class SendspinManager:
         }
 
     def _emit(self, event_type: str, data: dict, speaker_id: str | None = None) -> None:
+        if event_type == "sendspin.error" and speaker_id in self._sessions:
+            assert speaker_id is not None
+            error = {
+                "at": time.time(),
+                "code": data.get("error_code"),
+                "operation": "sendspin",
+            }
+            self._sessions[speaker_id].last_error = error
+            data = {**data, "last_error": error}
         self._seq += 1
         msg = {
             "epoch": self._epoch,
@@ -1235,6 +1246,25 @@ class SendspinManager:
             sess.state = "idle"
         if reason:
             sess.failure_reason = reason
+            if had or reason != "server_disconnected":
+                sess.last_error = {
+                    "at": time.time(),
+                    "code": reason
+                    if reason
+                    in {
+                        "busy",
+                        "preemption_blocked",
+                        "no_controller",
+                        "route_missing",
+                        "sendspin_request_expired",
+                        "sendspin_lead_time_insufficient",
+                        "sendspin_not_ready",
+                        "server_disconnected",
+                        "buffer_overflow",
+                    }
+                    else "rejected",
+                    "operation": "sendspin",
+                }
         if had:
             self._emit(
                 "sendspin.state_changed",
@@ -1878,7 +1908,11 @@ class SendspinManager:
             raise Fault("route_mismatch", 412)
 
     def check_handoff(
-        self, lease: dict, target_source: str, target_request_id: str | None
+        self,
+        lease: dict,
+        target_source: str,
+        target_request_id: str | None,
+        group_id: str | None = None,
     ) -> None:
         """Validate source-specific preemption opt-in and protection invariants."""
         sid = lease["speaker_id"]
@@ -1890,6 +1924,12 @@ class SendspinManager:
             raise Fault("preemption_blocked", 409)
         if target_source == "mpv":
             if not cfg.get("allow_ha_preempt_sendspin"):
+                raise Fault("preemption_blocked", 409)
+            # A group handoff must identify the intended group even when
+            # membership count is unknown. A solo receiver can hand off directly.
+            if (group_id is not None or sess.group_scope != "single") and (
+                not group_id or group_id != sess.group_id
+            ):
                 raise Fault("preemption_blocked", 409)
             # Only allow preempting explicitly playing output;
             # protect paused, stopped, or ambiguous states (group/update 'stopped'

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -60,6 +61,8 @@ class Proxy:
         self.work: dict[str, asyncio.Task] = {}
         self.clean: dict[str, asyncio.Task] = {}
         self.speakers: dict[str, dict] = {}
+        self.last_errors: dict[str, dict] = {}
+        self.reported_errors: dict[str, str] = {}
         self.removing: set[str] = set()
         self.ready = False
         self.maintenance = False
@@ -139,7 +142,28 @@ class Proxy:
             setter(adapter_id, status)
 
     def emit(self, kind: str, data: dict) -> None:
+        sid = data.get("speaker_id")
+        code = data.get("error_code")
+        if (
+            sid
+            and kind in ("command.finished", "speaker.updated")
+            and code
+            and code != "cancelled"
+        ):
+            if kind == "command.finished" or self.reported_errors.get(sid) != code:
+                self.reported_errors[sid] = code
+                self.last_errors[sid] = {
+                    "at": time.time(),
+                    "code": code,
+                    "operation": "command"
+                    if kind == "command.finished"
+                    else "playback",
+                }
         if kind in ("speaker.added", "speaker.updated"):
+            if sid and not code:
+                self.reported_errors.pop(sid, None)
+            if sid in self.last_errors:
+                data = {**data, "last_error": dict(self.last_errors[sid])}
             if "connection" in data:
                 self.told[data["speaker_id"]] = data["connection"]
                 self.reported_output[data["speaker_id"]] = (
@@ -505,6 +529,8 @@ class Proxy:
             if active_lease and active_lease.get("purpose") == "playback"
             else None
         )
+        if sid in self.last_errors:
+            state["last_error"] = dict(self.last_errors[sid])
         if state["source"] == "sendspin" and active_lease:
             metrics = getattr(self.sendspin, "playback_metrics", None)
             if metrics:
@@ -692,7 +718,7 @@ class Proxy:
             is_announcing = getattr(self.sendspin, "is_announcing", None)
             if callable(is_announcing) and is_announcing(sid):
                 raise Fault("preemption_blocked", 409)
-            check(lease, target_source, target_request_id)
+            check(lease, target_source, target_request_id, b.get("group_id"))
             with self.db:
                 self.book.record(rid, fp, "handoff", lid)
             self.disconnecting.discard(lid)
@@ -1132,6 +1158,8 @@ class Proxy:
             )
             self.db.execute("DELETE FROM routes WHERE sid=?", (sid,))
         self.speakers.pop(sid, None)
+        self.last_errors.pop(sid, None)
+        self.reported_errors.pop(sid, None)
         self._sync_avrcp_playback(a)
         self.emit("speaker.removed", {"speaker_id": sid, "route_id": match})
         if unpair and owned and not shared:
